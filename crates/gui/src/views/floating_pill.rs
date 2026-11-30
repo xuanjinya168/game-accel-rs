@@ -13,6 +13,7 @@ use eframe::egui::{
 use std::time::{Duration, Instant};
 
 const CARD_W: f32 = 98.0;
+const CARD_W_COMPACT: f32 = 80.0;
 const CARD_H: f32 = 44.0;
 const CARD_RADIUS: f32 = 8.0;
 
@@ -104,32 +105,43 @@ impl GameAccelApp {
         }
 
         let ppp = ctx.pixels_per_point().max(1.0);
+        let light_animated = self.cfg.floating_pill_light != PillLightStyle::Off;
+        let card_w = if light_animated {
+            CARD_W
+        } else {
+            CARD_W_COMPACT
+        };
         // Only used when the window is (re)created; must stay constant afterwards.
         let saved_pos = self.cfg.floating_pill_pos;
         let init_pos = *self.floating_pill_spawn_pos.get_or_insert_with(|| {
             saved_pos
                 .map(|[x, y]| Pos2::new(x, y))
-                .unwrap_or_else(|| default_card_pos(ppp))
+                .unwrap_or_else(|| default_card_pos(ppp, card_w))
         });
 
         let now_secs = ctx.input(|i| i.time);
 
         // Speed-reactive breathing LED. Advance phases by `dt * rate` instead of computing
         // `sin(t * rate)`, so a changing rate speeds the LED up/down smoothly with no jump.
-        let dt = (now_secs - self.floating_pill_led_last).clamp(0.0, 0.25);
-        self.floating_pill_led_last = now_secs;
-        let target_k = led_activity(self.telemetry.tx_speed_bps + self.telemetry.rx_speed_bps);
-        // Ease activity over ~0.6s so the 1s speed samples don't make the rate step.
-        let ease = 1.0 - (-dt / 0.6).exp();
-        self.floating_pill_led_k += (target_k - self.floating_pill_led_k) * ease as f32;
-        let activity = self.floating_pill_led_k;
-        let period = if self.state == ConnState::Connecting {
-            1.15
+        let (activity, phase) = if light_animated {
+            let dt = (now_secs - self.floating_pill_led_last).clamp(0.0, 0.25);
+            self.floating_pill_led_last = now_secs;
+            let target_k = led_activity(self.telemetry.tx_speed_bps + self.telemetry.rx_speed_bps);
+            // Ease activity over ~0.6s so the 1s speed samples don't make the rate step.
+            let ease = 1.0 - (-dt / 0.6).exp();
+            self.floating_pill_led_k += (target_k - self.floating_pill_led_k) * ease as f32;
+            let activity = self.floating_pill_led_k;
+            let period = if self.state == ConnState::Connecting {
+                1.15
+            } else {
+                3.0 - 1.5 * f64::from(activity)
+            };
+            self.floating_pill_led_phase = (self.floating_pill_led_phase + dt / period).fract();
+            (activity, self.floating_pill_led_phase as f32)
         } else {
-            3.0 - 1.5 * f64::from(activity)
+            self.floating_pill_led_last = now_secs;
+            (0.0, 0.0)
         };
-        self.floating_pill_led_phase = (self.floating_pill_led_phase + dt / period).fract();
-        let phase = self.floating_pill_led_phase as f32;
         let anim_interval = self.pill_anim_interval();
         let force_raise = if self.floating_pill_raise_frames > 0 {
             self.floating_pill_raise_frames -= 1;
@@ -158,13 +170,23 @@ impl GameAccelApp {
                 .with_always_on_top()
                 .with_taskbar(false)
                 .with_resizable(false)
-                .with_inner_size([CARD_W, CARD_H])
+                .with_inner_size([card_w, CARD_H])
                 .with_position([init_pos.x, init_pos.y]),
             |vctx, _class| {
                 let vppp = vctx.pixels_per_point().max(1.0);
+                if let Some(inner) = vctx.input(|i| i.viewport().inner_rect)
+                    && ((inner.width() - card_w).abs() > 1.5
+                        || (inner.height() - CARD_H).abs() > 1.5)
+                {
+                    vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                        card_w, CARD_H,
+                    )));
+                    vctx.request_repaint();
+                }
                 set_taskbar_guard(always_on_top && !fs_hidden);
                 ensure_floating_card_window(
                     vppp,
+                    card_w,
                     always_on_top,
                     fs_hidden,
                     force_raise,
@@ -177,7 +199,7 @@ impl GameAccelApp {
 
                 // Drive the breathing LED animation when visible & active (20fps, 30fps when
                 // the LED is breathing fast under heavy traffic).
-                if !fs_hidden && self.state != ConnState::Disconnected {
+                if !fs_hidden && self.state != ConnState::Disconnected && light_animated {
                     vctx.request_repaint_after(anim_interval);
                 }
 
@@ -235,25 +257,25 @@ impl GameAccelApp {
                             )
                         };
 
-                        // Left breathing status LED
-                        let led_center = Pos2::new(rect.left() + 13.0, cy);
-                        if self.state == ConnState::Disconnected {
-                            painter.circle_filled(led_center, 2.7, p.border_strong);
-                        } else {
-                            let connecting = self.state == ConnState::Connecting;
-                            draw_light(
-                                painter,
-                                led_center,
-                                self.cfg.floating_pill_light,
-                                phase,
-                                if connecting { 0.3 } else { activity },
-                                if connecting { up_col } else { down_col },
-                            );
+                        // Left breathing status LED (completely hidden when set to `Off`)
+                        if light_animated {
+                            let led_center = Pos2::new(rect.left() + 13.0, cy);
+                            if self.state == ConnState::Disconnected {
+                                painter.circle_filled(led_center, 2.7, p.border_strong);
+                            } else {
+                                let connecting = self.state == ConnState::Connecting;
+                                draw_light(
+                                    painter,
+                                    led_center,
+                                    self.cfg.floating_pill_light,
+                                    phase,
+                                    if connecting { 0.3 } else { activity },
+                                    if connecting { up_col } else { down_col },
+                                );
+                            }
                         }
 
-                        // Two crisp stacked rows: upload (top) & download (bottom)
-                        let arrow_x = rect.left() + 25.5;
-                        let text_x = rect.left() + 33.5;
+                        // Two crisp stacked rows: upload (top) & download (bottom).
                         let up_y = cy - 8.5;
                         let down_y = cy + 8.5;
 
@@ -265,7 +287,6 @@ impl GameAccelApp {
                         let up_tint = up_col.gamma_multiply(alpha_mul);
                         let down_tint = down_col.gamma_multiply(alpha_mul);
 
-                        draw_arrow(painter, Pos2::new(arrow_x, up_y), true, up_tint);
                         let up_galley = ui.fonts(|f| {
                             f.layout_no_wrap(
                                 format_card_speed(self.telemetry.tx_speed_bps),
@@ -273,6 +294,37 @@ impl GameAccelApp {
                                 up_tint,
                             )
                         });
+                        let down_galley = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                format_card_speed(self.telemetry.rx_speed_bps),
+                                FontId::proportional(12.5),
+                                down_tint,
+                            )
+                        });
+
+                        // When the status LED is hidden, optically center the `[arrow + speed]`
+                        // block horizontally so left and right margins match exactly.
+                        let (arrow_x, text_x) = if light_animated {
+                            (rect.left() + 25.5, rect.left() + 33.5)
+                        } else {
+                            let galley_ink_w = |g: &egui::Galley| {
+                                if g.mesh_bounds.is_positive() {
+                                    g.mesh_bounds.max.x
+                                } else {
+                                    g.size().x
+                                }
+                            };
+                            const ARROW_LEFT_INK: f32 = 2.6 + 0.675; // wing + half stroke
+                            const ARROW_TO_TEXT: f32 = 8.0;
+                            let max_text_w =
+                                galley_ink_w(&up_galley).max(galley_ink_w(&down_galley));
+                            let block_w = ARROW_LEFT_INK + ARROW_TO_TEXT + max_text_w;
+                            let left_margin = ((rect.width() - block_w) * 0.5).max(5.0);
+                            let ax = rect.left() + left_margin + ARROW_LEFT_INK;
+                            (ax, ax + ARROW_TO_TEXT)
+                        };
+
+                        draw_arrow(painter, Pos2::new(arrow_x, up_y), true, up_tint);
                         let up_ty = if up_galley.mesh_bounds.is_positive() {
                             up_y - up_galley.mesh_bounds.center().y
                         } else {
@@ -281,13 +333,6 @@ impl GameAccelApp {
                         painter.galley(Pos2::new(text_x, up_ty), up_galley, up_tint);
 
                         draw_arrow(painter, Pos2::new(arrow_x, down_y), false, down_tint);
-                        let down_galley = ui.fonts(|f| {
-                            f.layout_no_wrap(
-                                format_card_speed(self.telemetry.rx_speed_bps),
-                                FontId::proportional(12.5),
-                                down_tint,
-                            )
-                        });
                         let down_ty = if down_galley.mesh_bounds.is_positive() {
                             down_y - down_galley.mesh_bounds.center().y
                         } else {
@@ -312,21 +357,21 @@ impl GameAccelApp {
                     && !self.floating_menu_open
                     && self.floating_pill_last_hover.elapsed() >= Duration::from_millis(420);
                 if want_tuck && !self.floating_pill_edge_tucked {
-                    if let Some([tx, ty]) = compute_tucked_pos(ppp) {
-                        move_floating_card_physical(ppp, tx, ty);
+                    if let Some([tx, ty]) = compute_tucked_pos(ppp, card_w) {
+                        move_floating_card_physical(ppp, card_w, tx, ty);
                         self.floating_pill_edge_tucked = true;
                         moved_this_frame = true;
                     }
                 } else if !want_tuck && self.floating_pill_edge_tucked {
-                    if let Some([ux, uy]) = compute_untucked_pos(ppp) {
-                        move_floating_card_physical(ppp, ux, uy);
+                    if let Some([ux, uy]) = compute_untucked_pos(ppp, card_w) {
+                        move_floating_card_physical(ppp, card_w, ux, uy);
                     }
                     self.floating_pill_edge_tucked = false;
                     moved_this_frame = true;
                 }
             } else if self.floating_pill_edge_tucked {
-                if let Some([ux, uy]) = compute_untucked_pos(ppp) {
-                    move_floating_card_physical(ppp, ux, uy);
+                if let Some([ux, uy]) = compute_untucked_pos(ppp, card_w) {
+                    move_floating_card_physical(ppp, card_w, ux, uy);
                 }
                 self.floating_pill_edge_tucked = false;
                 moved_this_frame = true;
@@ -363,7 +408,7 @@ impl GameAccelApp {
         }
 
         if let Some((card_vppp, card_outer)) = open_menu {
-            let (logical_pos, phys_pos) = compute_card_menu_pos(card_vppp, card_outer);
+            let (logical_pos, phys_pos) = compute_card_menu_pos(card_vppp, card_w, card_outer);
             self.floating_menu_pos = logical_pos;
             self.floating_menu_phys_pos = phys_pos;
             self.floating_menu_ever_focused = false;
@@ -653,6 +698,7 @@ fn draw_light(
     use std::f32::consts::{PI, TAU};
     let angle = phase * TAU;
     match style {
+        PillLightStyle::Off => {}
         PillLightStyle::Glow => {
             let radius = 6.0 + 1.5 * (1.0 - angle.cos());
             for layer in (1..=8).rev() {
@@ -729,7 +775,7 @@ fn format_card_speed(bytes_per_sec: f64) -> String {
     }
 }
 
-fn default_card_pos(ppp: f32) -> Pos2 {
+fn default_card_pos(ppp: f32, card_w: f32) -> Pos2 {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "user32")]
@@ -740,11 +786,11 @@ fn default_card_pos(ppp: f32) -> Pos2 {
         let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         if screen_w > 0 {
             let logical_w = screen_w as f32 / ppp.max(1.0);
-            let x = (logical_w - CARD_W - 28.0).max(20.0);
+            let x = (logical_w - card_w - 28.0).max(20.0);
             return Pos2::new(x, 36.0);
         }
     }
-    let _ = ppp;
+    let _ = (ppp, card_w);
     Pos2::new(960.0, 36.0)
 }
 
@@ -807,14 +853,17 @@ fn place_menu_outside_card(
 /// remains completely unobstructed while the menu is open.
 fn compute_card_menu_pos(
     card_vppp: f32,
+    card_w: f32,
     fallback_outer: Option<egui::Rect>,
 ) -> (Pos2, Option<[i32; 2]>) {
     let ppp = card_vppp.max(1.0);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (ppp, card_w);
     #[cfg(target_os = "windows")]
     {
         if let Some((hwnd, cx, cy, cw, ch)) = find_own_window_by_size(
             &CARD_HWND,
-            (CARD_W * ppp).round() as i32,
+            (card_w * ppp).round() as i32,
             (CARD_H * ppp).round() as i32,
         ) && let Some((wl, wt, wr, wb)) = monitor_work_rect_for_hwnd(hwnd)
         {
@@ -1146,6 +1195,7 @@ fn find_own_window_by_size(
 /// visibility settings, and clip its Win32 region to an exact rounded rectangle.
 fn ensure_floating_card_window(
     ppp: f32,
+    card_w: f32,
     always_on_top: bool,
     fs_hidden: bool,
     force_raise: bool,
@@ -1194,7 +1244,7 @@ fn ensure_floating_card_window(
         // already having the exact expected pixel size (early frames, DPI transitions and the
         // rounded `HRGN` region all break a size match). The size probe stays as a fallback and
         // keeps `CARD_HWND` warm for the other helpers in this module.
-        let exp_w = (CARD_W * ppp).round() as i32;
+        let exp_w = (card_w * ppp).round() as i32;
         let exp_h = (CARD_H * ppp).round() as i32;
         let by_title = crate::tray::find_own_window(card_window_title());
         let found = if by_title != 0 {
@@ -1335,7 +1385,7 @@ fn ensure_floating_card_window(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (ppp, always_on_top, fs_hidden, force_raise, own_popup_open);
+        let _ = (ppp, card_w, always_on_top, fs_hidden, force_raise, own_popup_open);
     }
 }
 
@@ -1543,12 +1593,12 @@ fn monitor_work_rect_for_hwnd(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
 
 /// If the floating card is docked near the left, right, or top screen edge, return its
 /// physical tucked `[x, y]` leaving a 6px peek strip visible.
-fn compute_tucked_pos(ppp: f32) -> Option<[i32; 2]> {
+fn compute_tucked_pos(ppp: f32, card_w: f32) -> Option<[i32; 2]> {
     #[cfg(target_os = "windows")]
     {
         let (hwnd, x, y, w, h) = find_own_window_by_size(
             &CARD_HWND,
-            (CARD_W * ppp).round() as i32,
+            (card_w * ppp).round() as i32,
             (CARD_H * ppp).round() as i32,
         )?;
         let (ml, mt, mr, _mb) = monitor_work_rect_for_hwnd(hwnd)?;
@@ -1567,18 +1617,18 @@ fn compute_tucked_pos(ppp: f32) -> Option<[i32; 2]> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = ppp;
+        let _ = (ppp, card_w);
         None
     }
 }
 
 /// Restore a tucked card back inside its monitor work area.
-fn compute_untucked_pos(ppp: f32) -> Option<[i32; 2]> {
+fn compute_untucked_pos(ppp: f32, card_w: f32) -> Option<[i32; 2]> {
     #[cfg(target_os = "windows")]
     {
         let (hwnd, x, y, w, h) = find_own_window_by_size(
             &CARD_HWND,
-            (CARD_W * ppp).round() as i32,
+            (card_w * ppp).round() as i32,
             (CARD_H * ppp).round() as i32,
         )?;
         let (ml, mt, mr, mb) = monitor_work_rect_for_hwnd(hwnd)?;
@@ -1588,12 +1638,12 @@ fn compute_untucked_pos(ppp: f32) -> Option<[i32; 2]> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = ppp;
+        let _ = (ppp, card_w);
         None
     }
 }
 
-fn move_floating_card_physical(ppp: f32, x: i32, y: i32) {
+fn move_floating_card_physical(ppp: f32, card_w: f32, x: i32, y: i32) {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "user32")]
@@ -1610,7 +1660,7 @@ fn move_floating_card_physical(ppp: f32, x: i32, y: i32) {
         }
         if let Some((hwnd, _ox, _oy, _w, _h)) = find_own_window_by_size(
             &CARD_HWND,
-            (CARD_W * ppp).round() as i32,
+            (card_w * ppp).round() as i32,
             (CARD_H * ppp).round() as i32,
         ) {
             const SWP_NOSIZE: u32 = 0x0001;
@@ -1631,7 +1681,7 @@ fn move_floating_card_physical(ppp: f32, x: i32, y: i32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (ppp, x, y);
+        let _ = (ppp, card_w, x, y);
     }
 }
 

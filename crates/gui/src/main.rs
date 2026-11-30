@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use storage::{AppConfig, load_config};
+use storage::{AppConfig, PillLightStyle, load_config};
 use theme::{ThemePalette, apply_theme, build_app_icon, configure_fonts};
 use tokio::sync::{mpsc, watch};
 use tray::{TrayCmd, TrayHandle, init_tray};
@@ -536,7 +536,8 @@ impl eframe::App for GameAccelApp {
         let is_background = self.window_hidden_to_tray || is_minimized;
         let pill_animating = self.cfg.show_floating_pill
             && !self.floating_pill_fs_hidden
-            && self.state != ConnState::Disconnected;
+            && self.state != ConnState::Disconnected
+            && self.cfg.floating_pill_light != PillLightStyle::Off;
         if is_background && !self.tray_popover_open && !self.floating_menu_open && !pill_animating {
             std::thread::sleep(Duration::from_millis(24));
         }

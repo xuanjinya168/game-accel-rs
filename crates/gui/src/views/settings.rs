@@ -250,12 +250,17 @@ impl GameAccelApp {
                             "set_light_seg",
                             self.cfg.floating_pill_light,
                             &[
+                                (
+                                    PillLightStyle::Off,
+                                    "关闭",
+                                    Some("隐藏悬浮窗左侧呼吸灯，并降低后台刷新频率"),
+                                ),
                                 (PillLightStyle::Glow, "柔光", None),
                                 (PillLightStyle::Ripple, "波纹", None),
                                 (PillLightStyle::Orbit, "星轨", None),
                                 (PillLightStyle::Bars, "律动", None),
                             ],
-                            Vec2::new(228.0, 27.0),
+                            Vec2::new(284.0, 27.0),
                             FONT_XS,
                             p,
                         ) {

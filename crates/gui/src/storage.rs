@@ -20,6 +20,7 @@ pub enum TrayStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PillLightStyle {
+    Off,
     #[default]
     Glow,
     Ripple,
@@ -312,5 +313,19 @@ pub fn format_speed(bytes_per_sec: f64) -> String {
         format!("{:.1} KB/s", bytes_per_sec / KB)
     } else {
         format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PillLightStyle;
+
+    #[test]
+    fn pill_light_style_off_serde_and_default() {
+        assert_eq!(PillLightStyle::default(), PillLightStyle::Glow);
+        let json = serde_json::to_string(&PillLightStyle::Off).unwrap();
+        assert_eq!(json, "\"Off\"");
+        let parsed: PillLightStyle = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, PillLightStyle::Off);
     }
 }
