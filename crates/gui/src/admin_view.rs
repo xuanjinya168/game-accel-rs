@@ -132,10 +132,14 @@ impl GameAccelApp {
                     }
                 );
 
+                let endpoint_val = match ov.tcp_port {
+                    Some(tp) if tp > 0 => format!("UDP :{} / TCP :{}", ov.udp_port, tp),
+                    _ => format!("UDP :{}", ov.udp_port),
+                };
                 let kpis = [
                     (
                         "监听节点",
-                        format!("UDP :{}", ov.udp_port),
+                        endpoint_val,
                         host_sub,
                         host_tip,
                         ov.insecure,
@@ -419,7 +423,9 @@ impl GameAccelApp {
                             ui.set_width(ui.available_width());
 
                             aligned_row(ui, 40.0, |ui| {
-                                let right_reserve = if l.hy2_uri.is_empty() { 218.0 } else { 278.0 };
+                                let right_reserve = 218.0
+                                    + if l.hy2_uri.is_empty() { 0.0 } else { 60.0 }
+                                    + if l.anytls_uri.is_empty() { 0.0 } else { 72.0 };
                                 let left_w = (ui.available_width() - right_reserve).max(160.0);
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(left_w, 40.0),
@@ -559,6 +565,12 @@ impl GameAccelApp {
                                     if chip_btn(ui, "订阅", p, false).clicked() {
                                         ctx.copy_text(format!("{sub_base}/sub/{}", l.token));
                                         self.show_toast("已复制订阅 URL");
+                                    }
+                                    if !l.anytls_uri.is_empty()
+                                        && chip_btn(ui, "anytls://", p, false).clicked()
+                                    {
+                                        ctx.copy_text(l.anytls_uri.clone());
+                                        self.show_toast("已复制 anytls:// TCP 链接");
                                     }
                                     if !l.hy2_uri.is_empty()
                                         && chip_btn(ui, "hy2://", p, false).clicked()
@@ -1091,7 +1103,7 @@ impl GameAccelApp {
                     }
 
                     ui.add_space(8.0);
-                    ui.columns(2, |sub| {
+                    ui.columns(3, |sub| {
                         sub[0].label(
                             RichText::new("QUIC UDP 端口")
                                 .size(FONT_XS)
@@ -1112,16 +1124,35 @@ impl GameAccelApp {
                         }
 
                         sub[1].label(
-                            RichText::new("TLS 域名 (SNI)")
+                            RichText::new("AnyTLS TCP 端口")
                                 .size(FONT_XS)
                                 .color(p.text_muted),
                         );
                         let w1 = sub[1].available_width();
                         if styled_input(
                             &mut sub[1],
+                            &mut self.admin.set_tcp_port,
+                            "留空不启用",
+                            w1,
+                            false,
+                            p,
+                        )
+                        .changed()
+                        {
+                            self.admin.node_form_dirty = true;
+                        }
+
+                        sub[2].label(
+                            RichText::new("TLS 域名 (SNI)")
+                                .size(FONT_XS)
+                                .color(p.text_muted),
+                        );
+                        let w2 = sub[2].available_width();
+                        if styled_input(
+                            &mut sub[2],
                             &mut self.admin.set_sni,
                             "node.example.com",
-                            w1,
+                            w2,
                             false,
                             p,
                         )

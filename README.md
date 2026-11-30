@@ -6,9 +6,10 @@
 
 ### 1. 传输与协议 (`crates/protocol`)
 - **QUIC 双协议传输**：基于 `quinn` + `rustls` (TLS 1.3)，同一 UDP 端口原生同时支持 `gacl://` 与标准 `hysteria2://` / `hy2://` 客户端，默认启用 BBR 拥塞控制与 `initial_mtu = 1200` 防止路径分片。
-- **可选 TCP 通道 Brutal 拥塞控制**：默认关闭（`0` = BBR），开启后仅作用于 TCP 通道（游戏 UDP 通道始终保持 BBR），内置 5 秒滑窗丢包补偿（2.5× 封顶）、基于 `min_rtt` 的排队保护及有界低窗口 ProbeRTT。
+- **AnyTLS v2 TCP 传输（抗 UDP QoS）**：基于 `tokio-rustls` 实现完整 AnyTLS v2 协议（`anytls://`），支持动态 Padding Scheme 缓解 TLS-in-TLS 指纹、客户端会话池复用、`cmdSYNACK` / 心跳保活、sing-box UDP-over-TCP v2（`sp.v2.udp-over-tcp.arpa`）以及未鉴权 HTTPS 请求回落（`--tcp-fallback` 至本地 Nginx 或 `--masquerade-dir` 静态博客），兼容 `sing-box` / `mihomo` / `Shadowrocket`。
+- **可选 TCP 通道 Brutal 拥塞控制**：默认关闭（`0` = BBR），开启后仅作用于 QUIC TCP 通道（游戏 UDP 通道始终保持 BBR），内置 5 秒滑窗丢包补偿（2.5× 封顶）、基于 `min_rtt` 的排队保护及有界低窗口 ProbeRTT。
 - **游戏 UDP 通道**：通过 QUIC Datagram（RFC 9221）转发 UDP，单连接共享有界队列（`UdpDupPacer`）实时监测 QUIC 丢包率，链路健康时零冗余发包，检测到丢包（≥ 0.5%）时自动对 `< 200B` 游戏小包开启 2–5ms 抖动零拷贝双发，配合 256-bit 滑动窗口去重（支持乱序与 `u16` 回绕）。
-- **节点分享与订阅**：内置 `gacl://` 与 `hysteria2://` / `hy2://` 分享链接（支持可选 `&brutal=<mbps>`）及订阅 JSON 编解码。
+- **节点分享与订阅**：内置 `gacl://`、`hysteria2://` / `hy2://` 与 `anytls://` 分享链接（支持可选 `&brutal=<mbps>`）及订阅 JSON 编解码；服务端启用 `--tcp-listen` 后订阅自动同时下发 UDP 主节点与 AnyTLS TCP 节点。
 
 ### 2. All-in-One 服务端 (`crates/server`)
 - **Full Cone NAT (NAT1)**：按 `flow_id` 同步创建独立 UDP Socket（并发首包无竞态），支持 60s 空闲回收。

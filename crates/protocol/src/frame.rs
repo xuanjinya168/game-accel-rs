@@ -94,18 +94,13 @@ impl TargetAddr {
         }
     }
 
-    pub async fn write_tcp_open<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
+    pub async fn write_socks_addr<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
         let mut buf = BytesMut::with_capacity(64);
-        buf.put_u8(STREAM_TYPE_TCP);
         self.encode_into(&mut buf)?;
-        writer.write_all(&buf).await.context("write tcp open frame")
+        writer.write_all(&buf).await.context("write socks addr")
     }
 
-    pub async fn read_tcp_open<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-        let stream_type = reader.read_u8().await.context("read stream type")?;
-        if stream_type != STREAM_TYPE_TCP {
-            bail!("unexpected stream type: {stream_type}");
-        }
+    pub async fn read_socks_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
         let atyp = reader.read_u8().await.context("read atyp")?;
         match atyp {
             ATYP_IPV4 => {
@@ -135,6 +130,21 @@ impl TargetAddr {
             }
             other => bail!("unknown atyp: {other}"),
         }
+    }
+
+    pub async fn write_tcp_open<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
+        let mut buf = BytesMut::with_capacity(64);
+        buf.put_u8(STREAM_TYPE_TCP);
+        self.encode_into(&mut buf)?;
+        writer.write_all(&buf).await.context("write tcp open frame")
+    }
+
+    pub async fn read_tcp_open<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
+        let stream_type = reader.read_u8().await.context("read stream type")?;
+        if stream_type != STREAM_TYPE_TCP {
+            bail!("unexpected stream type: {stream_type}");
+        }
+        Self::read_socks_addr(reader).await
     }
 }
 

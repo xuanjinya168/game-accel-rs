@@ -26,13 +26,12 @@ pub(crate) fn bind_tuned_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSoc
     Ok(sock.into())
 }
 
-pub(crate) fn build_server_config(
+pub(crate) fn load_or_generate_cert_key(
     cert_path: Option<&std::path::Path>,
     key_path: Option<&std::path::Path>,
     dev_domain: &str,
-    brutal_mbps: u32,
-) -> Result<ServerConfig> {
-    let (certs, key) = match (cert_path, key_path) {
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    match (cert_path, key_path) {
         (Some(c_path), Some(k_path)) => {
             info!(
                 "loading TLS certificate from {:?} and key from {:?}",
@@ -54,7 +53,7 @@ pub(crate) fn build_server_config(
             let key = rustls_pemfile::private_key(&mut key_reader)
                 .context("parse PEM private key")?
                 .with_context(|| format!("no private key found in {:?}", k_path))?;
-            (certs, key)
+            Ok((certs, key))
         }
         _ => {
             warn!(
@@ -65,10 +64,29 @@ pub(crate) fn build_server_config(
             let cert_der = CertificateDer::from(cert.cert);
             let key_der =
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
-            (vec![cert_der], key_der)
+            Ok((vec![cert_der], key_der))
         }
-    };
+    }
+}
 
+pub(crate) fn build_tcp_tls_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::ServerConfig>> {
+    let mut tls_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    // Advertise HTTP/1.1 ALPN so browsers hitting TCP 443 negotiate HTTP/1.1 for clean
+    // fallback to Nginx / static masquerade, while AnyTLS clients (no ALPN or http/1.1) also work.
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(tls_config))
+}
+
+pub(crate) fn build_server_config_from_cert(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    brutal_mbps: u32,
+) -> Result<ServerConfig> {
     let mut tls_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
@@ -103,4 +121,15 @@ pub(crate) fn build_server_config(
 
     server_config.transport_config(Arc::new(transport));
     Ok(server_config)
+}
+
+#[cfg(test)]
+pub(crate) fn build_server_config(
+    cert_path: Option<&std::path::Path>,
+    key_path: Option<&std::path::Path>,
+    dev_domain: &str,
+    brutal_mbps: u32,
+) -> Result<ServerConfig> {
+    let (certs, key) = load_or_generate_cert_key(cert_path, key_path, dev_domain)?;
+    build_server_config_from_cert(certs, key, brutal_mbps)
 }

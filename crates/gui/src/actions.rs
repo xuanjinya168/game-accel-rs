@@ -425,7 +425,7 @@ impl GameAccelApp {
         for n in nodes {
             self.probe_single_node(n);
         }
-        self.show_toast("已开始对全部节点进行 QUIC 延迟测速...");
+        self.show_toast("已开始对全部节点进行延迟测速...");
     }
 
     pub(crate) fn fetch_subscription(&mut self, url: String) {

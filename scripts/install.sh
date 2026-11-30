@@ -3,6 +3,7 @@ set -euo pipefail
 
 # GameAccel All-in-One Installer
 #   - QUIC/UDP Server (dual-protocol gacl:// + hysteria2://)
+#   - Optional AnyTLS TCP/TLS Server (anytls://, shares port 443 with Nginx fallback or custom TCP port)
 #   - Built-in tunnel-only Web Admin Panel
 #   - Automatic DNS check + Let's Encrypt cert issuance & auto-renewal (Certbot)
 #   - Automatic Nginx HTTPS + Hugo (PaperMod) static masquerade blog + HTTP/3 fallback
@@ -205,6 +206,7 @@ EOF
 
 deploy_hugo_masquerade_site() {
   local domain="$1"
+  local use_local_fallback="${2:-0}"
   local site_label
   site_label="$(echo "$domain" | sed -E 's/^www\.//; s/\..*$//' | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
   [[ -n "$site_label" ]] || site_label="DevNotes"
@@ -390,7 +392,53 @@ EOF
   chmod +x "${BLOG_SRC_DIR}/build.sh"
   "${BLOG_SRC_DIR}/build.sh"
 
-  cat >/etc/nginx/sites-available/gacl-site.conf <<EOF
+  if [[ "$use_local_fallback" == "1" ]]; then
+    cat >/etc/nginx/sites-available/gacl-site.conf <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${domain};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root ${CERTBOT_WEBROOT};
+        default_type "text/plain";
+    }
+
+    location / {
+        return 301 https://${domain}\$request_uri;
+    }
+}
+
+server {
+    listen 127.0.0.1:8080;
+    server_name ${domain};
+
+    root ${SITE_WEB_DIR};
+    index index.html;
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml text/javascript image/svg+xml;
+    gzip_min_length 256;
+
+    add_header Alt-Svc 'h3=":443"; ma=2592000' always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    location ~* \.(css|js|png|jpg|jpeg|webp|svg|ico|woff2)$ {
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+        add_header Alt-Svc 'h3=":443"; ma=2592000' always;
+        try_files \$uri =404;
+    }
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+  else
+    cat >/etc/nginx/sites-available/gacl-site.conf <<EOF
 server {
     listen 80;
     listen [::]:80;
@@ -442,10 +490,11 @@ server {
     }
 }
 EOF
+  fi
   ln -sf /etc/nginx/sites-available/gacl-site.conf /etc/nginx/sites-enabled/gacl-site.conf
   nginx -t
   systemctl reload nginx
-  ok "Nginx HTTPS 静态博客已上线: https://${domain}/（新增文章后运行 ${BLOG_SRC_DIR}/build.sh 更新）"
+  ok "Nginx 静态博客已上线: https://${domain}/（新增文章后运行 ${BLOG_SRC_DIR}/build.sh 更新）"
 }
 
 install_cli_menu() {
@@ -466,7 +515,9 @@ d = json.load(open(sys.argv[1]))
 pw_info = "(已 PBKDF2 加密存储，忘记请选 2 重置)" if str(d.get("admin_pass","")).startswith("pbkdf2$") else d.get("admin_pass","")
 print(f"后台账号: {d['admin_user']}   后台密码: {pw_info}")
 print("后台入口(连入隧道后访问，公网端口已隐藏): http://panel.gacl.local  或  http://198.18.0.1 (TUN)")
-print(f"公网节点: {d['public_host']}:{d['udp_port']}   SNI: {d['sni']}")
+tcp_port = d.get("tcp_port")
+tcp_info = f"   AnyTLS TCP: {d['public_host']}:{tcp_port}" if tcp_port else ""
+print(f"公网节点: {d['public_host']}:{d['udp_port']}{tcp_info}   SNI: {d['sni']}")
 print("------------------ 分享链接列表 ------------------")
 for l in d.get("links", []):
     st = "启用" if l.get("enabled") else "禁用"
@@ -477,8 +528,12 @@ for l in d.get("links", []):
     uri = f"gacl://{l['token']}@{d['public_host']}:{d['udp_port']}?sni={sni}&dup={dup}&insecure={ins}#{name}"
     hy2 = f"hysteria2://{l['token']}@{d['public_host']}:{d['udp_port']}/?sni={sni}&insecure={ins}#{name}"
     print(f"[{st}] {l['name']}")
-    print(f"  GACL: {uri}")
-    print(f"  HY2 : {hy2}")
+    print(f"  GACL  : {uri}")
+    print(f"  HY2   : {hy2}")
+    if tcp_port:
+        tcp_name = urllib.parse.quote(f"{l['name']} (AnyTLS TCP)")
+        anytls = f"anytls://{l['token']}@{d['public_host']}:{tcp_port}/?sni={sni}&insecure={ins}#{tcp_name}"
+        print(f"  AnyTLS: {anytls}")
 PY
   fi
 }
@@ -500,7 +555,7 @@ PY
 echo "========================================"
 echo "       GameAccel 服务端运维菜单"
 echo "========================================"
-echo " 1. 查看服务状态、面板密码与全部 gacl:// / hysteria2:// 链接"
+echo " 1. 查看服务状态、面板密码与全部 gacl:// / hysteria2:// / anytls:// 链接"
 echo " 2. 重置 Web 管理后台密码"
 echo " 3. 重启 game-accel-server 服务"
 echo " 4. 查看实时日志 (Ctrl+C 退出)"
@@ -557,6 +612,9 @@ main() {
     read -r -p "QUIC UDP 监听端口 [${DEFAULT_UDP}]: " UDP_PORT
     UDP_PORT="${UDP_PORT:-$DEFAULT_UDP}"
 
+    read -r -p "AnyTLS TCP 监听端口（填 443 与博客同端口回落，或填其他端口 / none 禁用）[443]: " TCP_PORT
+    TCP_PORT="${TCP_PORT:-443}"
+
     read -r -p "Web 管理后台端口 [${DEFAULT_PANEL_PORT}]: " PANEL_PORT
     PANEL_PORT="${PANEL_PORT:-$DEFAULT_PANEL_PORT}"
 
@@ -571,12 +629,23 @@ main() {
     SNI_DOMAIN="${GACL_DOMAIN:-${GACL_SNI:-localhost}}"
     PUBLIC_HOST="${GACL_PUBLIC_HOST:-$([[ "$SNI_DOMAIN" != "localhost" ]] && echo "$SNI_DOMAIN" || echo "$DEFAULT_IP")}"
     UDP_PORT="${GACL_UDP_PORT:-$DEFAULT_UDP}"
+    TCP_PORT="${GACL_TCP_PORT:-443}"
     PANEL_PORT="${GACL_PANEL_PORT:-$DEFAULT_PANEL_PORT}"
     DEPLOY_SITE="${GACL_DEPLOY_SITE:-$([[ "$SNI_DOMAIN" != "localhost" ]] && echo "1" || echo "0")}"
   fi
 
   CERT_ARGS=""
   MASQ_ARGS=""
+  TCP_ARGS=""
+
+  local nginx_local_fallback="0"
+  if [[ "$TCP_PORT" != "none" && "$TCP_PORT" != "0" && -n "$TCP_PORT" ]]; then
+    TCP_ARGS="--tcp-listen 0.0.0.0:${TCP_PORT}"
+    if [[ "$TCP_PORT" == "443" && "$DEPLOY_SITE" == "1" ]]; then
+      nginx_local_fallback="1"
+      TCP_ARGS="${TCP_ARGS} --tcp-fallback 127.0.0.1:8080"
+    fi
+  fi
 
   if [[ "$SNI_DOMAIN" != "localhost" ]]; then
     check_domain_dns "$SNI_DOMAIN" "$DEFAULT_IP"
@@ -585,7 +654,7 @@ main() {
     CERT_ARGS="--cert /etc/letsencrypt/live/${SNI_DOMAIN}/fullchain.pem --key /etc/letsencrypt/live/${SNI_DOMAIN}/privkey.pem"
 
     if [[ "$DEPLOY_SITE" == "1" ]]; then
-      deploy_hugo_masquerade_site "$SNI_DOMAIN"
+      deploy_hugo_masquerade_site "$SNI_DOMAIN" "$nginx_local_fallback"
       MASQ_ARGS="--masquerade-dir ${SITE_WEB_DIR}"
     fi
   else
@@ -604,13 +673,13 @@ main() {
 
   cat >"$SERVICE_FILE" <<EOF
 [Unit]
-Description=GameAccel All-in-One QUIC/UDP Server & Web Panel
+Description=GameAccel All-in-One QUIC/UDP + AnyTLS/TCP Server & Web Panel
 After=network-online.target nginx.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_PATH} --listen 0.0.0.0:${UDP_PORT} --panel-listen 127.0.0.1:${PANEL_PORT} --data-file ${DATA_FILE} --public-host ${PUBLIC_HOST} --sni ${SNI_DOMAIN} --token ${SEED_TOKEN} ${PANEL_PASS_ARG} ${CERT_ARGS} ${MASQ_ARGS}
+ExecStart=${BIN_PATH} --listen 0.0.0.0:${UDP_PORT} ${TCP_ARGS} --panel-listen 127.0.0.1:${PANEL_PORT} --data-file ${DATA_FILE} --public-host ${PUBLIC_HOST} --sni ${SNI_DOMAIN} --token ${SEED_TOKEN} ${PANEL_PASS_ARG} ${CERT_ARGS} ${MASQ_ARGS}
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
@@ -633,7 +702,7 @@ EOF
   fi
   echo -e "  Web 管理后台 (仅监听 127.0.0.1:${PANEL_PORT}，公网不可扫描):"
   echo -e "    连入加速器后浏览器访问: ${GREEN}http://panel.gacl.local${NC}  (TUN 模式: ${GREEN}http://198.18.0.1${NC})"
-  echo -e "  随时运行 ${CYAN}gacl${NC} 打开运维菜单查看状态与全部 gacl:// / hysteria2:// 分享链接"
+  echo -e "  随时运行 ${CYAN}gacl${NC} 打开运维菜单查看状态与全部 gacl:// / hysteria2:// / anytls:// 分享链接"
   echo ""
   "$CLI_PATH" <<< "1" || true
 }

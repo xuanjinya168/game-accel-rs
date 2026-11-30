@@ -27,7 +27,7 @@ struct Args {
     #[arg(short, long, default_value = "dev-secret-token")]
     token: String,
 
-    /// Transport protocol: gacl or hysteria2 (hy2)
+    /// Transport protocol: gacl, hysteria2 (hy2), or anytls
     #[arg(long, default_value = "gacl", value_parser = parse_protocol)]
     protocol: NodeProtocol,
 
@@ -77,7 +77,10 @@ fn parse_protocol(s: &str) -> Result<NodeProtocol, String> {
     match s.to_ascii_lowercase().as_str() {
         "gacl" => Ok(NodeProtocol::Gacl),
         "hy2" | "hysteria2" => Ok(NodeProtocol::Hysteria2),
-        other => Err(format!("unknown protocol '{other}' (gacl|hy2|hysteria2)")),
+        "anytls" => Ok(NodeProtocol::AnyTls),
+        other => Err(format!(
+            "unknown protocol '{other}' (gacl|hy2|hysteria2|anytls)"
+        )),
     }
 }
 

@@ -329,6 +329,10 @@
         <input id="setPort" type="number" />
       </div>
       <div class="field">
+        <label>AnyTLS TCP 端口（留空或 0 表示未开启）</label>
+        <input id="setTcpPort" type="number" min="0" max="65535" placeholder="例如 443 或留空" />
+      </div>
+      <div class="field">
         <label>TLS 域名 (SNI)</label>
         <input id="setSni" placeholder="node.example.com" />
       </div>
@@ -590,8 +594,9 @@ async function clearAccessLogs() {
 }
 
 function renderOverview(ov) {
-  document.getElementById('subHeader').textContent = `${ov.public_host}:${ov.udp_port} · SNI ${ov.sni}`;
-  document.getElementById('kpiEndpoint').textContent = `UDP :${ov.udp_port}`;
+  const tcpTag = ov.tcp_port ? ` · TCP :${ov.tcp_port}` : '';
+  document.getElementById('subHeader').textContent = `${ov.public_host}:${ov.udp_port}${tcpTag} · SNI ${ov.sni}`;
+  document.getElementById('kpiEndpoint').textContent = ov.tcp_port ? `UDP :${ov.udp_port} / TCP :${ov.tcp_port}` : `UDP :${ov.udp_port}`;
   document.getElementById('kpiSni').textContent = `${ov.public_host} · SNI: ${ov.sni}`;
   document.getElementById('kpiOnline').textContent = ov.total_online_conns;
   document.getElementById('kpiUptime').textContent = '已运行 ' + fmtUptime(ov.uptime_secs);
@@ -601,6 +606,7 @@ function renderOverview(ov) {
 
   if (document.activeElement?.id !== 'setHost') document.getElementById('setHost').value = ov.public_host;
   if (document.activeElement?.id !== 'setPort') document.getElementById('setPort').value = ov.udp_port;
+  if (document.activeElement?.id !== 'setTcpPort') document.getElementById('setTcpPort').value = ov.tcp_port || '';
   if (document.activeElement?.id !== 'setSni') document.getElementById('setSni').value = ov.sni;
   document.getElementById('setInsecure').checked = !!ov.insecure;
 }
@@ -644,6 +650,7 @@ function renderLinks(links) {
         <div class="link-actions" data-id="${esc(l.id)}">
           <button class="btn btn-sm btn-primary" data-act="copy-share">复制 gacl://</button>
           <button class="btn btn-sm" data-act="copy-hy2">hy2://</button>
+          ${l.anytls_uri ? '<button class="btn btn-sm" data-act="copy-anytls">anytls://</button>' : ''}
           <button class="btn btn-sm" data-act="copy-sub">订阅</button>
           <div class="more-wrap">
             <button class="btn btn-sm" data-act="more-toggle">更多 ▾</button>
@@ -691,6 +698,9 @@ document.getElementById('linkList').addEventListener('click', e => {
       break;
     case 'copy-hy2':
       if (l && l.hy2_uri) copyText(l.hy2_uri, 'hysteria2:// 节点链接（小火箭/Clash 通用）');
+      break;
+    case 'copy-anytls':
+      if (l && l.anytls_uri) copyText(l.anytls_uri, 'anytls:// TCP 节点链接（抗 UDP QoS，小火箭/Clash/sing-box 通用）');
       break;
     case 'copy-sub':
       if (l) copyText(`${window.location.origin}/sub/${encodeURIComponent(l.token)}`, '订阅 URL');
@@ -801,12 +811,15 @@ async function deleteLink(id, name) {
 }
 
 async function saveNodeSettings() {
+  const tcpRaw = parseInt(document.getElementById('setTcpPort').value, 10);
+  const tcp_port = (!isNaN(tcpRaw) && tcpRaw > 0 && tcpRaw <= 65535) ? tcpRaw : null;
   try {
     await api('/api/settings/node', {
       method: 'PUT',
       body: JSON.stringify({
         public_host: document.getElementById('setHost').value.trim(),
         udp_port: parseInt(document.getElementById('setPort').value, 10) || 8443,
+        tcp_port,
         sni: document.getElementById('setSni').value.trim(),
         insecure: document.getElementById('setInsecure').checked,
       }),

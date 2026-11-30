@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use server::{ServerOptions, run_server};
 use std::net::SocketAddr;
@@ -7,12 +7,20 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(
     name = "game-accel-server",
-    about = "All-in-one QUIC/UDP game accelerator & built-in Web Admin Panel"
+    about = "All-in-one QUIC/UDP + AnyTLS/TCP game accelerator & built-in Web Admin Panel"
 )]
 struct Args {
     /// QUIC UDP listen address
     #[arg(short, long, default_value = "0.0.0.0:8443")]
     listen: SocketAddr,
+
+    /// Optional AnyTLS TCP/TLS listen address (e.g. "0.0.0.0:443" or "0.0.0.0:8444"; "none" to disable)
+    #[arg(long, default_value = "none")]
+    tcp_listen: String,
+
+    /// Optional L7 TCP fallback backend (e.g. "127.0.0.1:8080" for local Nginx) for non-AnyTLS HTTPS requests
+    #[arg(long)]
+    tcp_fallback: Option<SocketAddr>,
 
     /// Built-in Web Admin Panel TCP listen address (default loopback-only; use "none" to disable)
     #[arg(long, default_value = "127.0.0.1:9090")]
@@ -71,8 +79,22 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args = Args::parse();
 
+    let tcp_listen = if args.tcp_listen.eq_ignore_ascii_case("none")
+        || args.tcp_listen.trim().is_empty()
+    {
+        None
+    } else {
+        Some(
+            args.tcp_listen
+                .parse::<SocketAddr>()
+                .with_context(|| format!("invalid --tcp-listen address: {}", args.tcp_listen))?,
+        )
+    };
+
     run_server(ServerOptions {
         listen: args.listen,
+        tcp_listen,
+        tcp_fallback: args.tcp_fallback,
         panel_listen: args.panel_listen,
         data_file: args.data_file,
         token: args.token,

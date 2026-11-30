@@ -18,6 +18,8 @@ pub(crate) struct OverviewView {
     pub uptime_secs: u64,
     pub public_host: String,
     pub udp_port: u16,
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
     pub sni: String,
     pub insecure: bool,
     pub total_links: usize,
@@ -44,6 +46,8 @@ pub(crate) struct LinkView {
     pub share_uri: String,
     #[serde(default)]
     pub hy2_uri: String,
+    #[serde(default)]
+    pub anytls_uri: String,
     pub status: LinkStatus,
 }
 
@@ -217,6 +221,7 @@ pub(crate) struct AdminState {
     pub node_form_synced: bool,
     pub set_public_host: String,
     pub set_udp_port: String,
+    pub set_tcp_port: String,
     pub set_sni: String,
     pub set_insecure: bool,
     pub old_password: String,
@@ -252,6 +257,7 @@ impl Default for AdminState {
             node_form_synced: false,
             set_public_host: String::new(),
             set_udp_port: String::new(),
+            set_tcp_port: String::new(),
             set_sni: String::new(),
             set_insecure: false,
             old_password: String::new(),
@@ -284,6 +290,7 @@ impl AdminState {
     pub(crate) fn sync_node_form_from(&mut self, ov: &OverviewView) {
         self.set_public_host = ov.public_host.clone();
         self.set_udp_port = ov.udp_port.to_string();
+        self.set_tcp_port = ov.tcp_port.map(|p| p.to_string()).unwrap_or_default();
         self.set_sni = ov.sni.clone();
         self.set_insecure = ov.insecure;
         self.node_form_synced = true;
@@ -543,6 +550,7 @@ pub(crate) async fn api_clear_logs(
 pub(crate) struct NodeSettingsPayload {
     pub public_host: String,
     pub udp_port: u16,
+    pub tcp_port: Option<u16>,
     pub sni: String,
     pub insecure: bool,
 }

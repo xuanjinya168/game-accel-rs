@@ -331,7 +331,7 @@ impl GameAccelApp {
         app.push_log(if is_admin {
             "客户端已就绪（管理员权限，TUN 虚拟网卡可用）"
         } else {
-            "客户端已就绪，点击「开启加速」启动 QUIC/UDP 通道"
+            "客户端已就绪，点击「开启加速」启动加速通道"
         });
         // Started by `restart_as_admin(auto_connect = true)`: bring TUN up once the previous
         // instance has finished releasing the listener / system proxy.

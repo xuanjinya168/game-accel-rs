@@ -1,7 +1,7 @@
 pub use crate::audit_log::{AccessLogEntry, AccessLogService, AccessLogsResponse};
 use crate::auth_guard::PanelSessionGuard;
 pub use crate::crypto::{generate_random_str, hash_password, verify_password};
-use crate::crypto::{PBKDF2_PREFIX, constant_time_eq};
+use crate::crypto::{PBKDF2_PREFIX, constant_time_eq, constant_time_eq_bytes};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use dashmap::DashMap;
@@ -44,6 +44,8 @@ pub struct PanelConfig {
     pub admin_pass: String,
     pub public_host: String,
     pub udp_port: u16,
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
     pub sni: String,
     pub insecure: bool,
     #[serde(default = "default_true")]
@@ -51,12 +53,37 @@ pub struct PanelConfig {
     pub links: Vec<LinkRecord>,
 }
 
+/// Transport-agnostic active connection handle so admin disable / token-reset / quota kicks
+/// terminate both QUIC (`GACL`/`Hysteria2`) and TCP (`AnyTLS`) client sessions immediately.
+#[derive(Debug)]
+pub enum ActiveConn {
+    Quic(quinn::Connection),
+    Tcp(tokio::sync::watch::Sender<bool>),
+}
+
+impl From<quinn::Connection> for ActiveConn {
+    fn from(c: quinn::Connection) -> Self {
+        Self::Quic(c)
+    }
+}
+
+impl ActiveConn {
+    pub fn close(&self) {
+        match self {
+            Self::Quic(conn) => conn.close(1u32.into(), b"link_disabled_or_reset"),
+            Self::Tcp(kick_tx) => {
+                let _ = kick_tx.send(true);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct LiveCounters {
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
     pub online_conns: AtomicU64,
-    pub active_conns: DashMap<u64, quinn::Connection>,
+    pub active_conns: DashMap<u64, ActiveConn>,
 }
 
 impl LiveCounters {
@@ -73,10 +100,18 @@ impl LiveCounters {
         let keys: Vec<u64> = self.active_conns.iter().map(|e| *e.key()).collect();
         for k in keys {
             if let Some((_, conn)) = self.active_conns.remove(&k) {
-                conn.close(1u32.into(), b"link_disabled_or_reset");
+                conn.close();
             }
         }
     }
+}
+
+/// Distinguishes unknown SHA-256 hashes (non-AnyTLS traffic -> HTTP fallback) from valid tokens
+/// belonging to disabled/expired/over-limit links (denied auth -> close without fallback).
+pub enum AnyTlsAuthResult {
+    Ok(AuthTicket),
+    Denied(anyhow::Error),
+    NotFound,
 }
 
 pub struct AuthTicket {
@@ -119,6 +154,8 @@ pub struct LinkView {
     pub created_at: String,
     pub share_uri: String,
     pub hy2_uri: String,
+    #[serde(default)]
+    pub anytls_uri: String,
     pub status: LinkStatus,
 }
 
@@ -127,6 +164,8 @@ pub struct OverviewView {
     pub uptime_secs: u64,
     pub public_host: String,
     pub udp_port: u16,
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
     pub sni: String,
     pub insecure: bool,
     pub total_links: usize,
@@ -168,6 +207,8 @@ where
 pub struct UpdateNodeSettingsInput {
     pub public_host: String,
     pub udp_port: u16,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub tcp_port: Option<Option<u16>>,
     pub sni: String,
     pub insecure: bool,
 }
@@ -188,6 +229,7 @@ pub struct InitParams {
     pub seed_token: String,
     pub public_host: String,
     pub udp_port: u16,
+    pub tcp_port: Option<u16>,
     pub sni: String,
     pub insecure: bool,
     pub initial_panel_pass: Option<String>,
@@ -201,6 +243,7 @@ impl AppState {
             let mut cfg: PanelConfig = serde_json::from_str(&text)
                 .with_context(|| format!("parse {:?}", params.data_path))?;
             cfg.udp_port = params.udp_port;
+            cfg.tcp_port = params.tcp_port.filter(|&p| p > 0);
             cfg.insecure = params.insecure;
             if let Some(pass) = params.initial_panel_pass
                 && !pass.is_empty()
@@ -234,6 +277,7 @@ impl AppState {
                 admin_pass: hash_password(&admin_pass),
                 public_host: params.public_host,
                 udp_port: params.udp_port,
+                tcp_port: params.tcp_port.filter(|&p| p > 0),
                 sni: params.sni,
                 insecure: params.insecure,
                 access_log_enabled: true,
@@ -436,7 +480,7 @@ impl AppState {
         Ok(())
     }
 
-    // ---------- QUIC Data-Plane Token Auth & Live Connection Registry ----------
+    // ---------- Data-Plane Token Auth & Live Connection Registry ----------
 
     pub fn authenticate_token(&self, token: &str) -> Result<AuthTicket> {
         let cfg = self.config.read().expect("config read lock");
@@ -467,7 +511,55 @@ impl AppState {
         }
     }
 
-    pub fn register_conn(&self, ticket: &AuthTicket, conn: quinn::Connection) -> Option<ConnGuard> {
+    /// Authenticate an AnyTLS client using the 32-byte `SHA-256(token)` prefix.
+    /// Evaluates every link with constant-time slice comparison so unknown traffic
+    /// falls back cleanly while disabled/expired/over-limit links are explicitly denied.
+    pub fn authenticate_token_sha256(&self, hash: &[u8; 32]) -> AnyTlsAuthResult {
+        let cfg = self.config.read().expect("config read lock");
+        let mut matched: Option<&LinkRecord> = None;
+        for link in &cfg.links {
+            let expected = protocol::anytls::password_sha256(&link.token);
+            if constant_time_eq_bytes(&expected, hash) {
+                matched = Some(link);
+            }
+        }
+        let Some(link) = matched else {
+            return AnyTlsAuthResult::NotFound;
+        };
+
+        let counters = self
+            .live
+            .entry(link.id.clone())
+            .or_insert_with(|| {
+                Arc::new(LiveCounters::from_persisted(link.tx_bytes, link.rx_bytes))
+            })
+            .clone();
+
+        match evaluate_link_status(link, &counters) {
+            LinkStatus::Active => AnyTlsAuthResult::Ok(AuthTicket {
+                link_id: link.id.clone(),
+                link_name: link.name.clone(),
+                token: link.token.clone(),
+                counters,
+            }),
+            LinkStatus::Disabled => {
+                AnyTlsAuthResult::Denied(anyhow::anyhow!("link '{}' is disabled", link.name))
+            }
+            LinkStatus::Expired => {
+                AnyTlsAuthResult::Denied(anyhow::anyhow!("link '{}' is expired", link.name))
+            }
+            LinkStatus::OverLimit => AnyTlsAuthResult::Denied(anyhow::anyhow!(
+                "link '{}' exceeded traffic limit",
+                link.name
+            )),
+        }
+    }
+
+    pub fn register_conn(
+        &self,
+        ticket: &AuthTicket,
+        conn: impl Into<ActiveConn>,
+    ) -> Option<ConnGuard> {
         let cfg = self.config.read().expect("config read lock");
         let link = cfg.links.iter().find(|l| l.id == ticket.link_id)?;
         if !constant_time_eq(&link.token, &ticket.token)
@@ -476,7 +568,7 @@ impl AppState {
             return None;
         }
         let cid = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        ticket.counters.active_conns.insert(cid, conn);
+        ticket.counters.active_conns.insert(cid, conn.into());
         ticket.counters.online_conns.fetch_add(1, Ordering::Relaxed);
         Some(ConnGuard {
             counters: ticket.counters.clone(),
@@ -513,6 +605,7 @@ impl AppState {
             uptime_secs: self.started_at.elapsed().as_secs(),
             public_host: cfg.public_host.clone(),
             udp_port: cfg.udp_port,
+            tcp_port: cfg.tcp_port,
             sni: cfg.sni.clone(),
             insecure: cfg.insecure,
             total_links: cfg.links.len(),
@@ -665,6 +758,9 @@ impl AppState {
         self.mutate_and_save(|cfg| {
             cfg.public_host = input.public_host.trim().to_string();
             cfg.udp_port = input.udp_port;
+            if let Some(tp) = input.tcp_port {
+                cfg.tcp_port = tp.filter(|&p| p > 0);
+            }
             cfg.sni = input.sni.trim().to_string();
             cfg.insecure = input.insecure;
             Ok(())
@@ -703,13 +799,16 @@ impl AppState {
             .traffic_limit_gb
             .map(|gb| (gb * 1024.0 * 1024.0 * 1024.0) as u64);
 
-        let node = build_node_profile(&cfg, link);
+        let mut nodes = vec![build_node_profile(&cfg, link)];
+        if let Some(tcp_node) = build_anytls_node_profile(&cfg, link) {
+            nodes.push(tcp_node);
+        }
         let payload = SubscriptionPayload {
             name: format!("GameAccel · {}", link.name),
             expire_at: link.expire_at.clone(),
             traffic_used_gb: Some((used_gb * 100.0).round() / 100.0),
             traffic_limit_gb: link.traffic_limit_gb,
-            nodes: vec![node],
+            nodes,
         };
         Ok((payload, tx, rx, total_limit_bytes))
     }
@@ -728,6 +827,7 @@ impl AppState {
         let status = evaluate_link_status(link, &counters);
         let share_uri = build_node_profile(cfg, link).to_share_uri();
         let hy2_uri = build_hy2_uri(cfg, link);
+        let anytls_uri = build_anytls_uri(cfg, link);
 
         LinkView {
             id: link.id.clone(),
@@ -743,6 +843,7 @@ impl AppState {
             created_at: link.created_at.clone(),
             share_uri,
             hy2_uri,
+            anytls_uri,
             status,
         }
     }
@@ -752,6 +853,33 @@ fn build_hy2_uri(cfg: &PanelConfig, link: &LinkRecord) -> String {
     let mut node = build_node_profile(cfg, link);
     node.protocol = protocol::share::NodeProtocol::Hysteria2;
     node.to_share_uri()
+}
+
+fn build_anytls_node_profile(cfg: &PanelConfig, link: &LinkRecord) -> Option<NodeProfile> {
+    let tcp_port = cfg.tcp_port.filter(|&p| p > 0)?;
+    let host = if cfg.public_host.contains(':') && !cfg.public_host.starts_with('[') {
+        format!("[{}]", cfg.public_host)
+    } else {
+        cfg.public_host.clone()
+    };
+    Some(NodeProfile {
+        id: format!("{}-tcp", link.id),
+        name: format!("{} (AnyTLS TCP)", link.name),
+        server: format!("{host}:{tcp_port}"),
+        sni: cfg.sni.clone(),
+        token: link.token.clone(),
+        protocol: protocol::share::NodeProtocol::AnyTls,
+        game_dup: false,
+        insecure: cfg.insecure,
+        brutal_mbps: 0,
+        source: None,
+    })
+}
+
+fn build_anytls_uri(cfg: &PanelConfig, link: &LinkRecord) -> String {
+    build_anytls_node_profile(cfg, link)
+        .map(|n| n.to_share_uri())
+        .unwrap_or_default()
 }
 
 fn build_node_profile(cfg: &PanelConfig, link: &LinkRecord) -> NodeProfile {
@@ -828,6 +956,7 @@ mod tests {
             admin_pass: "legacyPlain123".to_string(),
             public_host: "1.2.3.4".to_string(),
             udp_port: 8443,
+            tcp_port: None,
             sni: "example.com".to_string(),
             insecure: false,
             access_log_enabled: true,
@@ -850,6 +979,7 @@ mod tests {
             data_path: path.clone(),
             public_host: "1.2.3.4".to_string(),
             udp_port: 8443,
+            tcp_port: None,
             sni: "example.com".to_string(),
             insecure: false,
             seed_token: "unused".to_string(),
@@ -883,6 +1013,7 @@ mod tests {
             data_path: path.clone(),
             public_host: "1.2.3.4".to_string(),
             udp_port: 8443,
+            tcp_port: None,
             sni: "example.com".to_string(),
             insecure: false,
             seed_token: "seed-tok-123456".to_string(),
@@ -968,6 +1099,7 @@ mod tests {
             data_path: path.clone(),
             public_host: "1.2.3.4".to_string(),
             udp_port: 8443,
+            tcp_port: None,
             sni: "example.com".to_string(),
             insecure: false,
             seed_token: "seed-tok-throttle".to_string(),
@@ -1004,6 +1136,7 @@ mod tests {
             seed_token: "tok".to_string(),
             public_host: "127.0.0.1".to_string(),
             udp_port: 8443,
+            tcp_port: None,
             sni: "localhost".to_string(),
             insecure: true,
             initial_panel_pass: Some("pass123".to_string()),

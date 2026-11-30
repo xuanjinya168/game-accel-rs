@@ -1,3 +1,4 @@
+use crate::anytls::{AnyTlsRecvHalf, AnyTlsSendHalf};
 use crate::rules::Router;
 use anyhow::{Context, Result, bail};
 use dashmap::DashMap;
@@ -7,11 +8,86 @@ use protocol::domain::LinkQuality;
 use protocol::frame::{TargetAddr, UdpFrame};
 use protocol::share::NodeProtocol;
 use quinn::Connection;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+
+/// Transport-agnostic outbound proxy TCP send half (`QUIC` or `AnyTLS`).
+pub enum ProxySendStream {
+    Quic(quinn::SendStream),
+    AnyTls(AnyTlsSendHalf),
+}
+
+impl ProxySendStream {
+    pub fn finish(&mut self) {
+        match self {
+            Self::Quic(s) => {
+                let _ = s.finish();
+            }
+            Self::AnyTls(s) => s.finish(),
+        }
+    }
+}
+
+impl AsyncWrite for ProxySendStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Quic(s) => AsyncWrite::poll_write(Pin::new(s), cx, buf),
+            Self::AnyTls(s) => AsyncWrite::poll_write(Pin::new(s), cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Quic(s) => AsyncWrite::poll_flush(Pin::new(s), cx),
+            Self::AnyTls(s) => AsyncWrite::poll_flush(Pin::new(s), cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Quic(s) => AsyncWrite::poll_shutdown(Pin::new(s), cx),
+            Self::AnyTls(s) => AsyncWrite::poll_shutdown(Pin::new(s), cx),
+        }
+    }
+}
+
+/// Transport-agnostic outbound proxy TCP receive half (`QUIC` or `AnyTLS`).
+pub enum ProxyRecvStream {
+    Quic(quinn::RecvStream),
+    AnyTls(AnyTlsRecvHalf),
+}
+
+impl ProxyRecvStream {
+    pub(crate) fn anytls_dial_failed(&self) -> bool {
+        match self {
+            Self::Quic(_) => false,
+            Self::AnyTls(r) => r.dial_failed(),
+        }
+    }
+}
+
+impl AsyncRead for ProxyRecvStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Quic(r) => Pin::new(r).poll_read(cx, buf),
+            Self::AnyTls(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
 
 pub type UdpDispatchMap = Arc<DashMap<u16, mpsc::Sender<UdpFrame>>>;
 
@@ -128,23 +204,27 @@ pub(crate) async fn open_proxy_tcp_stream(
     conn: &Connection,
     protocol: NodeProtocol,
     target: &TargetAddr,
-) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+) -> Result<(ProxySendStream, ProxyRecvStream)> {
     let (mut quic_send, quic_recv) = conn.open_bi().await.context("open quic bi stream")?;
     match protocol {
         NodeProtocol::Gacl => target.write_tcp_open(&mut quic_send).await?,
         NodeProtocol::Hysteria2 => {
             protocol::hy2::write_hy2_tcp_request(&mut quic_send, target, 0).await?;
         }
+        NodeProtocol::AnyTls => bail!("AnyTLS does not use QUIC streams"),
     }
-    Ok((quic_send, quic_recv))
+    Ok((
+        ProxySendStream::Quic(quic_send),
+        ProxyRecvStream::Quic(quic_recv),
+    ))
 }
 
-/// Fast-open TCP relay over an already-opened QUIC stream whose open header has been
-/// written but whose dial status has NOT been awaited.
+/// Fast-open TCP relay over an already-opened proxy stream whose open header has been
+/// written (`GACL`, `Hysteria2`, or `AnyTLS`).
 pub(crate) async fn relay_fast_open<S>(
     stream: S,
-    mut quic_send: quinn::SendStream,
-    mut quic_recv: quinn::RecvStream,
+    mut proxy_send: ProxySendStream,
+    mut proxy_recv: ProxyRecvStream,
     protocol: NodeProtocol,
     stats: Arc<ClientStats>,
     fail_reply: Option<&'static [u8]>,
@@ -158,35 +238,102 @@ where
     let stats_u = stats.clone();
     let u = tokio::spawn(async move {
         let _ =
-            protocol::io::copy_with_counter(&mut s_read, &mut quic_send, &stats_u.tx_bytes).await;
-        let _ = quic_send.finish();
+            protocol::io::copy_with_counter(&mut s_read, &mut proxy_send, &stats_u.tx_bytes).await;
+        proxy_send.finish();
     });
 
     let stats_d = stats.clone();
     let d = tokio::spawn(async move {
         let ok = match protocol {
-            NodeProtocol::Gacl => matches!(quic_recv.read_u8().await, Ok(AUTH_OK)),
-            NodeProtocol::Hysteria2 => protocol::hy2::read_hy2_tcp_response(&mut quic_recv)
-                .await
-                .is_ok(),
-        };
-        if ok {
-            let _ =
-                protocol::io::copy_with_counter(&mut quic_recv, &mut s_write, &stats_d.rx_bytes)
+            NodeProtocol::Gacl => {
+                let ok = matches!(proxy_recv.read_u8().await, Ok(AUTH_OK));
+                if ok {
+                    let _ = protocol::io::copy_with_counter(
+                        &mut proxy_recv,
+                        &mut s_write,
+                        &stats_d.rx_bytes,
+                    )
                     .await;
-        } else if let Some(reply) = fail_reply {
-            let _ = s_write.write_all(reply).await;
-        }
+                } else if let Some(reply) = fail_reply {
+                    let _ = s_write.write_all(reply).await;
+                }
+                ok
+            }
+            NodeProtocol::Hysteria2 => {
+                let ok = protocol::hy2::read_hy2_tcp_response(&mut proxy_recv)
+                    .await
+                    .is_ok();
+                if ok {
+                    let _ = protocol::io::copy_with_counter(
+                        &mut proxy_recv,
+                        &mut s_write,
+                        &stats_d.rx_bytes,
+                    )
+                    .await;
+                } else if let Some(reply) = fail_reply {
+                    let _ = s_write.write_all(reply).await;
+                }
+                ok
+            }
+            NodeProtocol::AnyTls => {
+                let n = protocol::io::copy_with_counter(
+                    &mut proxy_recv,
+                    &mut s_write,
+                    &stats_d.rx_bytes,
+                )
+                .await;
+                let ok = !proxy_recv.anytls_dial_failed();
+                if !ok
+                    && n == 0
+                    && let Some(reply) = fail_reply
+                {
+                    let _ = s_write.write_all(reply).await;
+                }
+                ok
+            }
+        };
         let _ = s_write.shutdown().await;
         ok
     });
 
-    let ok = d.await.unwrap_or(false);
-    if ok {
-        let _ = u.await;
+    let ok = if protocol == NodeProtocol::AnyTls {
+        // AnyTLS `cmdFIN` closes the full stream (no half-close):
+        // - If server closes first (`d` finishes), abort `u` immediately so the pooled TLS session returns.
+        // - If local app closes first (`u` finishes), keep draining `d` while bytes flow and abort after
+        //   5s of silence (matching `sing`'s `CopyConn` idle-close behavior for keep-alive sockets).
+        let mut u = u;
+        let mut d = d;
+        tokio::select! {
+            d_res = &mut d => {
+                u.abort();
+                d_res.unwrap_or(false)
+            }
+            _ = &mut u => {
+                let mut last_rx = stats.rx_bytes.load(Ordering::Relaxed);
+                loop {
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), &mut d).await {
+                        Ok(d_res) => break d_res.unwrap_or(false),
+                        Err(_) => {
+                            let cur_rx = stats.rx_bytes.load(Ordering::Relaxed);
+                            if cur_rx == last_rx {
+                                d.abort();
+                                break true;
+                            }
+                            last_rx = cur_rx;
+                        }
+                    }
+                }
+            }
+        }
     } else {
-        u.abort();
-    }
+        let ok = d.await.unwrap_or(false);
+        if ok {
+            let _ = u.await;
+        } else {
+            u.abort();
+        }
+        ok
+    };
     stats.active_tcp.fetch_sub(1, Ordering::Relaxed);
     if ok {
         Ok(())

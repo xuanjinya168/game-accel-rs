@@ -146,6 +146,7 @@ impl GameAccelApp {
                                     let proto_lbl = match node.protocol {
                                         NodeProtocol::Gacl => "GACL · 双通道",
                                         NodeProtocol::Hysteria2 => "HY2 · 双通道",
+                                        NodeProtocol::AnyTls => "AnyTLS · TCP",
                                     };
                                     draw_mono_tag(ui, proto_lbl, p);
                                 }
@@ -339,7 +340,13 @@ impl GameAccelApp {
             (ConnState::Connected, ProxyMode::Manual) => {
                 format!("仅监听本地混合端口（未修改系统设置） · {routing}")
             }
-            (ConnState::Connecting, _) => "正在与目标节点协商 1-RTT QUIC 双通道加密连接…".to_string(),
+            (ConnState::Connecting, _) => {
+                if self.cfg.active_node().is_some_and(|n| n.protocol.is_tcp()) {
+                    "正在与目标节点协商 AnyTLS (TCP) 加密连接…".to_string()
+                } else {
+                    "正在与目标节点协商 1-RTT QUIC 双通道加密连接…".to_string()
+                }
+            }
             (ConnState::Disconnected, ProxyMode::Tun) => {
                 format!("开启后将接管「全局虚拟网卡 (Wintun)」 · {routing}")
             }
@@ -408,17 +415,28 @@ impl GameAccelApp {
                     ("--".to_string(), p.text_muted)
                 };
 
-                let (loss_val, loss_col) = if is_live {
+                let is_tcp_node = self.cfg.active_node().is_some_and(|n| n.protocol.is_tcp());
+                let (loss_title, loss_val, loss_col) = if is_tcp_node {
+                    (
+                        "传输通道",
+                        if is_live {
+                            "TCP 复用".to_string()
+                        } else {
+                            "--".to_string()
+                        },
+                        if is_live { p.text_primary } else { p.text_muted },
+                    )
+                } else if is_live {
                     let pct = lq.loss_percent();
                     if lq.dup_active {
-                        (format!("{pct:.1}% 双发"), p.warn_text)
+                        ("丢包双发", format!("{pct:.1}% 双发"), p.warn_text)
                     } else if pct >= 1.0 {
-                        (format!("{pct:.1}%"), p.warn_text)
+                        ("丢包双发", format!("{pct:.1}%"), p.warn_text)
                     } else {
-                        (format!("{pct:.1}%"), p.text_primary)
+                        ("丢包双发", format!("{pct:.1}%"), p.text_primary)
                     }
                 } else {
-                    ("--".to_string(), p.text_muted)
+                    ("丢包双发", "--".to_string(), p.text_muted)
                 };
 
                 let (conn_val, conn_col) = if is_live {
@@ -427,10 +445,11 @@ impl GameAccelApp {
                     ("0".to_string(), p.text_muted)
                 };
 
+                let rtt_title = if is_tcp_node { "链路延迟" } else { "游戏延迟" };
                 let cells = [
-                    ("游戏延迟", rtt_val, rtt_col),
+                    (rtt_title, rtt_val, rtt_col),
                     ("网络抖动", jit_val, jit_col),
-                    ("丢包双发", loss_val, loss_col),
+                    (loss_title, loss_val, loss_col),
                     ("活跃并发", conn_val, conn_col),
                 ];
 

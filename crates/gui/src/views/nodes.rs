@@ -70,7 +70,7 @@ impl GameAccelApp {
                 styled_multiline(
                     ui,
                     &mut self.import_text,
-                    "粘贴 gacl://、hysteria2:// 分享链接（支持多行）或订阅 JSON…",
+                    "粘贴 gacl://、hysteria2://、anytls:// 分享链接（支持多行）或订阅 JSON…",
                     5,
                     p,
                 );
@@ -223,6 +223,18 @@ impl GameAccelApp {
                                 ed.protocol = NodeProtocol::Hysteria2;
                                 ed.game_dup = false;
                             }
+                            if accent_chip_btn(
+                                ui,
+                                "AnyTLS (TCP)",
+                                p,
+                                ed.protocol == NodeProtocol::AnyTls,
+                            )
+                            .clicked()
+                            {
+                                ed.protocol = NodeProtocol::AnyTls;
+                                ed.game_dup = false;
+                                ed.brutal_mbps = "0".to_string();
+                            }
                         });
                         ui.end_row();
 
@@ -289,20 +301,22 @@ impl GameAccelApp {
                         );
                         ui.end_row();
 
-                        ui.label(
-                            RichText::new("Brutal 速率")
-                                .size(FONT_BODY)
-                                .color(p.text_secondary),
-                        );
-                        styled_input(
-                            ui,
-                            &mut ed.brutal_mbps,
-                            "0 (默认 BBR，单位 Mbps)",
-                            310.0,
-                            false,
-                            p,
-                        );
-                        ui.end_row();
+                        if !ed.protocol.is_tcp() {
+                            ui.label(
+                                RichText::new("Brutal 速率")
+                                    .size(FONT_BODY)
+                                    .color(p.text_secondary),
+                            );
+                            styled_input(
+                                ui,
+                                &mut ed.brutal_mbps,
+                                "0 (默认 BBR，单位 Mbps)",
+                                310.0,
+                                false,
+                                p,
+                            );
+                            ui.end_row();
+                        }
                     });
 
                 ui.add_space(12.0);
@@ -343,8 +357,11 @@ impl GameAccelApp {
                             } else {
                                 ed.sni.trim().to_string()
                             };
-                            let brutal_mbps =
-                                ed.brutal_mbps.trim().parse::<u32>().unwrap_or(0).min(1000);
+                            let brutal_mbps = if ed.protocol.is_tcp() {
+                                0
+                            } else {
+                                ed.brutal_mbps.trim().parse::<u32>().unwrap_or(0).min(1000)
+                            };
                             editor_save = Some(NodeProfile {
                                 id,
                                 name,
@@ -469,10 +486,16 @@ impl GameAccelApp {
                                     .color(p.text_primary),
                             );
 
-                            if node.protocol == NodeProtocol::Hysteria2 {
-                                pill(ui, "HY2", p.accent_soft, p.accent_text);
-                            } else {
-                                pill(ui, "GACL", p.tag_bg, p.text_muted);
+                            match node.protocol {
+                                NodeProtocol::Hysteria2 => {
+                                    pill(ui, "HY2", p.accent_soft, p.accent_text);
+                                }
+                                NodeProtocol::AnyTls => {
+                                    pill(ui, "AnyTLS · TCP", p.success_soft, p.success_text);
+                                }
+                                NodeProtocol::Gacl => {
+                                    pill(ui, "GACL", p.tag_bg, p.text_muted);
+                                }
                             }
                             if node.insecure {
                                 pill(ui, "跳过校验", p.warn_soft, p.warn_text);
@@ -568,7 +591,7 @@ impl GameAccelApp {
                             if node.protocol == NodeProtocol::Gacl && node.game_dup {
                                 parts.push("自适应双发".to_string());
                             }
-                            if node.brutal_mbps > 0 {
+                            if !node.protocol.is_tcp() && node.brutal_mbps > 0 {
                                 parts.push(format!("Brutal {}M", node.brutal_mbps));
                             }
                             ui.label(

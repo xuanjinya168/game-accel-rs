@@ -4,6 +4,7 @@
 //! `lib.rs` exposes cohesive server orchestration and domain services for black-box testing,
 //! while `main.rs` remains a thin CLI configuration adapter.
 
+pub(crate) mod anytls;
 pub mod audit_log;
 pub mod auth_guard;
 pub mod crypto;
@@ -15,8 +16,12 @@ pub mod panel;
 pub(crate) mod quic;
 pub mod store;
 
+use crate::anytls::AnyTlsServerOptions;
 use crate::nat::FullConeNat;
-use crate::quic::{bind_tuned_udp_socket, build_server_config};
+use crate::quic::{
+    bind_tuned_udp_socket, build_server_config_from_cert, build_tcp_tls_config,
+    load_or_generate_cert_key,
+};
 use crate::store::{AppState, InitParams, LiveCounters};
 use anyhow::{Context, Result};
 use protocol::auth::{AUTH_ERR, AUTH_MAGIC, AUTH_OK, read_auth_request_after_magic};
@@ -30,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{error, info, warn};
 
 const INTERNAL_PANEL_HOST: &str = "panel.gacl.local";
@@ -41,6 +46,8 @@ pub(crate) const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     pub listen: SocketAddr,
+    pub tcp_listen: Option<SocketAddr>,
+    pub tcp_fallback: Option<SocketAddr>,
     pub panel_listen: String,
     pub data_file: PathBuf,
     pub token: String,
@@ -119,14 +126,18 @@ pub(crate) struct TcpAuditMeta {
 }
 
 /// Shared zero-stall bidirectional TCP splice and first-packet protocol/SNI sniffer
-/// used by both `GACL` and `Hysteria2` streams.
-pub(crate) async fn splice_and_audit_tcp(
-    mut quic_send: quinn::SendStream,
-    mut quic_recv: quinn::RecvStream,
+/// used by `GACL`, `Hysteria2`, and `AnyTLS` streams.
+pub(crate) async fn splice_and_audit_tcp<W, R>(
+    mut proxy_send: W,
+    mut proxy_recv: R,
     tcp: tokio::net::TcpStream,
     meta: TcpAuditMeta,
     ctx: &StreamContext,
-) -> Result<()> {
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin + Send + 'static,
+{
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
 
     // Start reverse pipe (server -> client) IMMEDIATELY so server-first protocols
@@ -134,8 +145,8 @@ pub(crate) async fn splice_and_audit_tcp(
     let c_rx = ctx.counters.clone();
     let s2c = tokio::spawn(async move {
         let n_total =
-            protocol::io::copy_with_counter(&mut tcp_read, &mut quic_send, &c_rx.rx_bytes).await;
-        let _ = quic_send.finish();
+            protocol::io::copy_with_counter(&mut tcp_read, &mut proxy_send, &c_rx.rx_bytes).await;
+        let _ = proxy_send.shutdown().await;
         n_total
     });
 
@@ -157,7 +168,7 @@ pub(crate) async fn splice_and_audit_tcp(
         let mut n_total = 0u64;
 
         let mut first_buf = vec![0u8; 4096];
-        if let Ok(Some(first_n)) = quic_recv.read(&mut first_buf).await
+        if let Ok(first_n) = proxy_recv.read(&mut first_buf).await
             && first_n > 0
         {
             if let Some((sniffed_proto, sniffed_host)) = sniff_first_packet(&first_buf[..first_n]) {
@@ -170,7 +181,7 @@ pub(crate) async fn splice_and_audit_tcp(
                 c_tx.tx_bytes.fetch_add(first_n as u64, Ordering::Relaxed);
                 n_total += first_n as u64;
                 n_total += protocol::io::copy_with_counter(
-                    &mut quic_recv,
+                    &mut proxy_recv,
                     &mut tcp_write,
                     &c_tx.tx_bytes,
                 )
@@ -203,7 +214,7 @@ pub(crate) async fn splice_and_audit_tcp(
 }
 
 /// Bootstraps persistent state, background quota/persistence workers, optional Web Admin Panel,
-/// and the main dual-protocol (`GACL` + `Hysteria2`) QUIC accept loop.
+/// optional AnyTLS TCP listener, and the main dual-protocol (`GACL` + `Hysteria2`) QUIC accept loop.
 pub async fn run_server(opts: ServerOptions) -> Result<()> {
     let has_real_cert = opts.cert.is_some() && opts.key.is_some();
     let effective_sni = if opts.sni != "localhost" {
@@ -217,6 +228,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         seed_token: opts.token.clone(),
         public_host: opts.public_host.clone(),
         udp_port: opts.listen.port(),
+        tcp_port: opts.tcp_listen.map(|a| a.port()),
         sni: effective_sni,
         insecure: !has_real_cert,
         initial_panel_pass: opts.panel_pass.clone(),
@@ -267,12 +279,32 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         None
     };
 
-    let server_config = build_server_config(
+    let (certs, key) = load_or_generate_cert_key(
         opts.cert.as_deref(),
         opts.key.as_deref(),
         &opts.dev_domain,
-        opts.brutal_mbps,
     )?;
+    let masquerade_dir = opts.masquerade_dir.map(Arc::new);
+
+    // Optional AnyTLS TCP listener sharing the exact same cert, tokens, counters, and panel route
+    if let Some(tcp_listen) = opts.tcp_listen {
+        let tcp_tls_config = build_tcp_tls_config(certs.clone(), key.clone_key())?;
+        let anytls_opts = AnyTlsServerOptions {
+            listen: tcp_listen,
+            tls_config: tcp_tls_config,
+            state: state.clone(),
+            panel_route: panel_route.clone(),
+            fallback_addr: opts.tcp_fallback,
+            masquerade_dir: masquerade_dir.clone(),
+        };
+        tokio::spawn(async move {
+            if let Err(e) = anytls::run_anytls_server(anytls_opts).await {
+                error!("AnyTLS TCP server error: {:#}", e);
+            }
+        });
+    }
+
+    let server_config = build_server_config_from_cert(certs, key, opts.brutal_mbps)?;
     let udp_sock = bind_tuned_udp_socket(opts.listen)?;
     let endpoint = Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -280,7 +312,6 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         udp_sock,
         Arc::new(quinn::TokioRuntime),
     )?;
-    let masquerade_dir = opts.masquerade_dir.map(Arc::new);
     if let Some(dir) = &masquerade_dir {
         info!("HTTP/3 static masquerade enabled from {:?}", dir);
     }
@@ -508,6 +539,7 @@ async fn handle_tcp_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quic::build_server_config;
     use bytes::Bytes;
     use protocol::ALPN_PROTOCOL;
     use protocol::auth::write_auth_request;
@@ -571,6 +603,7 @@ mod tests {
             seed_token: "test-tok-loopback".to_string(),
             public_host: "127.0.0.1".to_string(),
             udp_port: 0,
+            tcp_port: None,
             sni: "localhost".to_string(),
             insecure: true,
             initial_panel_pass: Some("testpass123".to_string()),
@@ -670,6 +703,7 @@ mod tests {
             seed_token: "hy2-test-token-999".to_string(),
             public_host: "127.0.0.1".to_string(),
             udp_port: 8443,
+            tcp_port: None,
             sni: "localhost".to_string(),
             insecure: true,
             initial_panel_pass: Some("testpass123".to_string()),
@@ -893,6 +927,7 @@ mod tests {
             seed_token: "test-tok-route".to_string(),
             public_host: "203.0.113.10".to_string(),
             udp_port: 8443,
+            tcp_port: None,
             sni: "node.example.com".to_string(),
             insecure: true,
             initial_panel_pass: None,
@@ -941,6 +976,7 @@ mod tests {
             .update_node_settings(crate::store::UpdateNodeSettingsInput {
                 public_host: "198.51.100.7".to_string(),
                 udp_port: 8443,
+                tcp_port: None,
                 sni: "new.example.com".to_string(),
                 insecure: true,
             })
@@ -960,5 +996,292 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&data_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
+        use crate::anytls::AnyTlsServerOptions;
+        use crate::store::UpdateLinkInput;
+        use bytes::BytesMut;
+        use protocol::anytls::{
+            CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS,
+            CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING_SCHEME, UOT_V2_MAGIC_HOST, UotRequest,
+            decode_string_map, encode_auth_header, encode_frame, encode_string_map,
+            encode_uot_packet, read_frame, read_uot_packet,
+        };
+        use tokio::net::TcpStream;
+        use tokio_rustls::TlsConnector;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let data_path = std::env::temp_dir().join(format!(
+            "game-accel-anytls-srv-{}.json",
+            store::generate_random_str(8)
+        ));
+        let (state, _) = AppState::load_or_init(InitParams {
+            data_path: data_path.clone(),
+            seed_token: "anytls-secret-token-42".to_string(),
+            public_host: "127.0.0.1".to_string(),
+            udp_port: 8443,
+            tcp_port: Some(443),
+            sni: "localhost".to_string(),
+            insecure: true,
+            initial_panel_pass: Some("testpass123".to_string()),
+        })
+        .unwrap();
+
+        // Mock HTTP fallback backend (simulating local Nginx Hugo blog)
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_listener.local_addr().unwrap();
+        let fb_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = fb_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nFallback-Blog",
+                        )
+                        .await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let (certs, key) = load_or_generate_cert_key(None, None, "localhost").unwrap();
+        let tcp_tls = build_tcp_tls_config(certs, key).unwrap();
+
+        // Pick a free ephemeral TCP port for AnyTLS server
+        let probe_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let anytls_addr = probe_sock.local_addr().unwrap();
+        drop(probe_sock);
+
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = anytls::run_anytls_server(AnyTlsServerOptions {
+                listen: anytls_addr,
+                tls_config: tcp_tls,
+                state: srv_state,
+                panel_route: None,
+                fallback_addr: Some(fb_addr),
+                masquerade_dir: None,
+            })
+            .await;
+        });
+
+        // Wait until listener accepts TCP
+        for _ in 0..40 {
+            if TcpStream::connect(anytls_addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let tls_client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(TestSkipVerify))
+                .with_no_client_auth(),
+        );
+        let connector = TlsConnector::from(tls_client_cfg);
+
+        // 1. Non-AnyTLS HTTP browser request must fall back transparently to mock Nginx
+        {
+            let tcp = TcpStream::connect(anytls_addr).await.unwrap();
+            let mut tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            tls.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.contains("Fallback-Blog"),
+                "expected Nginx fallback body, got {text:?}"
+            );
+        }
+
+        // 2. Authenticated AnyTLS v2 session: settings + padding update + heartbeat + TCP + UoT + kick
+        let tcp = TcpStream::connect(anytls_addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+
+        let auth = encode_auth_header("anytls-secret-token-42", 30);
+        tls.write_all(&auth).await.unwrap();
+
+        // Send cmdSettings with intentionally mismatched padding-md5 to verify cmdUpdatePaddingScheme
+        let settings = encode_frame(
+            CMD_SETTINGS,
+            0,
+            &encode_string_map(&[
+                ("v", "2"),
+                ("client", "test-anytls/0.1"),
+                ("padding-md5", "00000000000000000000000000000000"),
+            ]),
+        )
+        .unwrap();
+        tls.write_all(&settings).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let (h_pad, p_pad) = read_frame(&mut tls).await.unwrap();
+        assert_eq!(h_pad.cmd, CMD_UPDATE_PADDING_SCHEME);
+        assert!(String::from_utf8_lossy(&p_pad).contains("stop=8"));
+
+        let (h_srv, p_srv) = read_frame(&mut tls).await.unwrap();
+        assert_eq!(h_srv.cmd, CMD_SERVER_SETTINGS);
+        assert_eq!(decode_string_map(&p_srv).get("v").map(String::as_str), Some("2"));
+
+        // 2a. Heartbeat round-trip
+        tls.write_all(&encode_frame(CMD_HEART_REQUEST, 42, &[]).unwrap())
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        let (h_hb, _) = read_frame(&mut tls).await.unwrap();
+        assert_eq!(h_hb.cmd, CMD_HEART_RESPONSE);
+        assert_eq!(h_hb.stream_id, 42);
+
+        // 2b. Server-first TCP banner zero-stall + cmdSYNACK(empty)
+        let banner_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let banner_addr = banner_srv.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = banner_srv.accept().await {
+                let _ = s.write_all(b"SSH-2.0-AnyTlsBanner\r\n").await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let started = Instant::now();
+        tls.write_all(&encode_frame(CMD_SYN, 1, &[]).unwrap())
+            .await
+            .unwrap();
+        let mut abuf = BytesMut::new();
+        TargetAddr::Ip(banner_addr).encode_into(&mut abuf).unwrap();
+        tls.write_all(&encode_frame(CMD_PSH, 1, &abuf).unwrap())
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+
+        let mut got_synack = false;
+        let mut got_banner = Vec::new();
+        loop {
+            let (h, p) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut tls))
+                .await
+                .expect("banner stream timed out")
+                .unwrap();
+            assert_eq!(h.stream_id, 1);
+            match h.cmd {
+                CMD_SYNACK => {
+                    assert!(p.is_empty(), "expected empty SYNACK ok");
+                    got_synack = true;
+                }
+                CMD_PSH => got_banner.extend_from_slice(&p),
+                protocol::anytls::CMD_FIN => break,
+                other => panic!("unexpected cmd {other}"),
+            }
+        }
+        assert!(got_synack);
+        assert_eq!(&got_banner, b"SSH-2.0-AnyTlsBanner\r\n");
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 2c. Failed TCP dial reports error via non-empty cmdSYNACK
+        tls.write_all(&encode_frame(CMD_SYN, 2, &[]).unwrap())
+            .await
+            .unwrap();
+        let mut bad_buf = BytesMut::new();
+        TargetAddr::Ip("127.0.0.1:1".parse().unwrap())
+            .encode_into(&mut bad_buf)
+            .unwrap();
+        tls.write_all(&encode_frame(CMD_PSH, 2, &bad_buf).unwrap())
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        let (h_err, p_err) = read_frame(&mut tls).await.unwrap();
+        assert_eq!(h_err.cmd, CMD_SYNACK);
+        assert_eq!(h_err.stream_id, 2);
+        assert!(!p_err.is_empty(), "failed dial must carry error text");
+        // Drain server FIN for stream 2
+        let (h_fin, _) = read_frame(&mut tls).await.unwrap();
+        assert_eq!(h_fin.cmd, protocol::anytls::CMD_FIN);
+        assert_eq!(h_fin.stream_id, 2);
+
+        // 2d. UDP-over-TCP v2 Full Cone UDP echo
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        tls.write_all(&encode_frame(CMD_SYN, 3, &[]).unwrap())
+            .await
+            .unwrap();
+        let mut uot_init = BytesMut::new();
+        TargetAddr::Domain(UOT_V2_MAGIC_HOST.to_string(), 0)
+            .encode_into(&mut uot_init)
+            .unwrap();
+        let uot_req = UotRequest {
+            is_connect: false,
+            destination: TargetAddr::Ip("0.0.0.0:0".parse().unwrap()),
+        };
+        uot_init.extend_from_slice(&uot_req.encode().unwrap());
+        uot_init.extend_from_slice(
+            &encode_uot_packet(false, &TargetAddr::Ip(udp_addr), b"hello-anytls-uot").unwrap(),
+        );
+        tls.write_all(&encode_frame(CMD_PSH, 3, &uot_init).unwrap())
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+
+        let (h_usyn, p_usyn) = read_frame(&mut tls).await.unwrap();
+        assert_eq!(h_usyn.cmd, CMD_SYNACK);
+        assert_eq!(h_usyn.stream_id, 3);
+        assert!(p_usyn.is_empty());
+
+        let (h_udata, p_udata) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut tls))
+            .await
+            .expect("UoT echo timeout")
+            .unwrap();
+        assert_eq!(h_udata.cmd, CMD_PSH);
+        assert_eq!(h_udata.stream_id, 3);
+        let mut cur = std::io::Cursor::new(p_udata);
+        let (got_src, got_payload) = read_uot_packet(
+            &mut cur,
+            false,
+            &TargetAddr::Ip("0.0.0.0:0".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_src, TargetAddr::Ip(udp_addr));
+        assert_eq!(got_payload.as_ref(), b"hello-anytls-uot");
+
+        // 2e. Admin disable must immediately kick the active AnyTLS TLS session
+        let link_id = state.list_links()[0].id.clone();
+        state
+            .update_link(
+                &link_id,
+                UpdateLinkInput {
+                    name: None,
+                    enabled: Some(false),
+                    game_dup: None,
+                    traffic_limit_gb: None,
+                    expire_at: None,
+                },
+            )
+            .unwrap();
+        let kicked = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut tls))
+            .await
+            .expect("kicked session must close promptly");
+        assert!(kicked.is_err(), "disabled link must terminate AnyTLS TLS session");
+
+        srv_task.abort();
+        fb_task.abort();
+        let _ = std::fs::remove_file(&data_path);
+        let _ = std::fs::remove_file(data_path.with_file_name("access.log"));
     }
 }

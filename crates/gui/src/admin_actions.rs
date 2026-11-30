@@ -185,6 +185,16 @@ impl GameAccelApp {
             self.show_toast("QUIC UDP 端口不能为 0");
             return;
         }
+        let tcp_raw = self.admin.set_tcp_port.trim();
+        let tcp_port = if tcp_raw.is_empty() || tcp_raw == "0" {
+            None
+        } else {
+            let Ok(p) = tcp_raw.parse::<u16>() else {
+                self.show_toast("AnyTLS TCP 端口格式无效");
+                return;
+            };
+            Some(p)
+        };
         let sni = self.admin.set_sni.trim().to_string();
         let insecure = self.admin.set_insecure;
 
@@ -200,6 +210,7 @@ impl GameAccelApp {
                 NodeSettingsPayload {
                     public_host,
                     udp_port,
+                    tcp_port,
                     sni,
                     insecure,
                 },

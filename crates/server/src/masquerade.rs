@@ -108,6 +108,57 @@ pub(crate) async fn serve_masquerade_h3(
     .await
 }
 
+pub(crate) async fn serve_masquerade_h1<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    initial_bytes: &[u8],
+    masquerade_dir: Option<&Path>,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let first_line = std::str::from_utf8(initial_bytes)
+        .ok()
+        .and_then(|s| s.lines().next())
+        .unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let path = parts.next().unwrap_or("/");
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    let allow_file = method.eq_ignore_ascii_case("GET") || is_head;
+
+    if allow_file
+        && let Some(root) = masquerade_dir
+        && let Some(file_path) = resolve_static_file(root, path)
+        && let Ok(bytes) = tokio::fs::read(&file_path).await
+    {
+        let ct = content_type_for(&file_path);
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nServer: nginx\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nAlt-Svc: h3=\":443\"; ma=2592000\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        writer.write_all(hdr.as_bytes()).await?;
+        if !is_head {
+            writer.write_all(&bytes).await?;
+        }
+        let _ = writer.shutdown().await;
+        return Ok(());
+    }
+
+    let custom_404 = masquerade_dir
+        .and_then(|root| resolve_static_file(root, "/404.html"))
+        .and_then(|p| std::fs::read(p).ok());
+    let body_slice: &[u8] = custom_404.as_deref().unwrap_or(DEFAULT_404_HTML);
+    let hdr = format!(
+        "HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nAlt-Svc: h3=\":443\"; ma=2592000\r\nConnection: close\r\n\r\n",
+        body_slice.len()
+    );
+    writer.write_all(hdr.as_bytes()).await?;
+    if !is_head {
+        writer.write_all(body_slice).await?;
+    }
+    let _ = writer.shutdown().await;
+    Ok(())
+}
+
 pub(crate) async fn serve_masquerade_followup(conn: &quinn::Connection, root: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     for _ in 0..32 {

@@ -1,12 +1,14 @@
 //! `TunnelSession` deep module (*A Philosophy of Software Design*, Ousterhout).
 //!
 //! Hides dual-lane QUIC connection separation (`tcp_conn` vs `udp_conn`), adaptive `< 200B`
-//! packet duplication pacing, UDP flow-ID partitioning, and `GACL` vs `Hysteria2` wire encoding
-//! behind a narrow, protocol-agnostic interface consumed by SOCKS5, HTTP proxy, and Wintun TUN.
+//! packet duplication pacing, AnyTLS TCP session pooling + UoT v2 UDP framing, UDP flow-ID
+//! partitioning, and `GACL` / `Hysteria2` / `AnyTLS` wire encoding behind a narrow,
+//! protocol-agnostic interface consumed by SOCKS5, HTTP proxy, and Wintun TUN.
 
+use crate::anytls::AnyTlsClient;
 use crate::relay::{
-    ClientStats, SOCKS_FLOW_MAX, SOCKS_FLOW_MIN, TUN_FLOW_MAX, TUN_FLOW_MIN, UdpDispatchMap,
-    open_proxy_tcp_stream, relay_fast_open, reserve_flow_id,
+    ClientStats, ProxyRecvStream, ProxySendStream, SOCKS_FLOW_MAX, SOCKS_FLOW_MIN, TUN_FLOW_MAX,
+    TUN_FLOW_MIN, UdpDispatchMap, open_proxy_tcp_stream, relay_fast_open, reserve_flow_id,
 };
 use crate::rules::Route;
 use anyhow::Result;
@@ -20,10 +22,19 @@ use std::sync::atomic::AtomicU16;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
+enum TunnelTransport {
+    Quic {
+        tcp_conn: Connection,
+        udp_conn: Connection,
+        pacer: UdpDupPacer,
+    },
+    AnyTls {
+        client: Arc<AnyTlsClient>,
+    },
+}
+
 pub struct TunnelSession {
-    tcp_conn: Connection,
-    udp_conn: Connection,
-    pacer: UdpDupPacer,
+    transport: TunnelTransport,
     udp_dispatch: UdpDispatchMap,
     protocol: NodeProtocol,
     game_dup: bool,
@@ -75,7 +86,7 @@ impl Tunnels {
 }
 
 impl TunnelSession {
-    pub(crate) fn new(
+    pub(crate) fn new_quic(
         tcp_conn: Connection,
         udp_conn: Connection,
         pacer: UdpDupPacer,
@@ -84,12 +95,26 @@ impl TunnelSession {
         game_dup: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
-            tcp_conn,
-            udp_conn,
-            pacer,
+            transport: TunnelTransport::Quic {
+                tcp_conn,
+                udp_conn,
+                pacer,
+            },
             udp_dispatch,
             protocol,
             game_dup: game_dup && protocol == NodeProtocol::Gacl,
+        })
+    }
+
+    pub(crate) fn new_anytls(
+        client: Arc<AnyTlsClient>,
+        udp_dispatch: UdpDispatchMap,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            transport: TunnelTransport::AnyTls { client },
+            udp_dispatch,
+            protocol: NodeProtocol::AnyTls,
+            game_dup: false,
         })
     }
 
@@ -98,12 +123,18 @@ impl TunnelSession {
     }
 
     pub fn is_udp_closed(&self) -> bool {
-        self.udp_conn.close_reason().is_some()
+        match &self.transport {
+            TunnelTransport::Quic { udp_conn, .. } => udp_conn.close_reason().is_some(),
+            TunnelTransport::AnyTls { client } => client.is_closed(),
+        }
     }
 
-    /// Shared duplicate-send pacer of this tunnel's UDP lane (used by the health sampler).
-    pub fn pacer(&self) -> &UdpDupPacer {
-        &self.pacer
+    /// Shared duplicate-send pacer of this tunnel's UDP lane (`Some` for QUIC, `None` for AnyTLS).
+    pub fn pacer(&self) -> Option<&UdpDupPacer> {
+        match &self.transport {
+            TunnelTransport::Quic { pacer, .. } => Some(pacer),
+            TunnelTransport::AnyTls { .. } => None,
+        }
     }
 
     /// Whether inbound UDP frames carry monotonic dedup sequence numbers (`GACL` only).
@@ -135,23 +166,34 @@ impl TunnelSession {
 
     pub fn release_flow(&self, flow_id: u16) {
         self.udp_dispatch.remove(&flow_id);
+        if let TunnelTransport::AnyTls { client } = &self.transport {
+            client.release_udp_flow(flow_id);
+        }
     }
 
-    /// Opens a proxied TCP bidirectional stream on the bulk TCP QUIC lane and writes the
-    /// protocol-appropriate open header (`GACL` or `Hysteria2 0x401`).
+    /// Opens a proxied TCP bidirectional stream and writes the protocol-appropriate open
+    /// header (`GACL`, `Hysteria2 0x401`, or `AnyTLS cmdSYN + SocksAddr`).
     pub async fn open_tcp(
         &self,
         target: &TargetAddr,
-    ) -> Result<(quinn::SendStream, quinn::RecvStream)> {
-        open_proxy_tcp_stream(&self.tcp_conn, self.protocol, target).await
+    ) -> Result<(ProxySendStream, ProxyRecvStream)> {
+        match &self.transport {
+            TunnelTransport::Quic { tcp_conn, .. } => {
+                open_proxy_tcp_stream(tcp_conn, self.protocol, target).await
+            }
+            TunnelTransport::AnyTls { client } => {
+                let (send, recv) = client.open_stream(target).await?;
+                Ok((ProxySendStream::AnyTls(send), ProxyRecvStream::AnyTls(recv)))
+            }
+        }
     }
 
-    /// Splices `stream` with an already-opened fast-open QUIC TCP stream, verifying dial status.
+    /// Splices `stream` with an already-opened fast-open proxy TCP stream, verifying dial status.
     pub async fn relay_tcp<S>(
         &self,
         stream: S,
-        quic_send: quinn::SendStream,
-        quic_recv: quinn::RecvStream,
+        proxy_send: ProxySendStream,
+        proxy_recv: ProxyRecvStream,
         stats: Arc<ClientStats>,
         fail_reply: Option<&'static [u8]>,
     ) -> Result<()>
@@ -160,8 +202,8 @@ impl TunnelSession {
     {
         relay_fast_open(
             stream,
-            quic_send,
-            quic_recv,
+            proxy_send,
+            proxy_recv,
             self.protocol,
             stats,
             fail_reply,
@@ -169,9 +211,9 @@ impl TunnelSession {
         .await
     }
 
-    /// Sends a proxied UDP datagram on the dedicated low-latency UDP QUIC lane, engaging adaptive
-    /// `< 200B` dual-send on `GACL` or automatic datagram fragmentation on `Hysteria2`.
-    /// Returns `false` if the underlying QUIC connection is closed.
+    /// Sends a proxied UDP datagram on the dedicated low-latency UDP QUIC lane (engaging adaptive
+    /// `< 200B` dual-send on `GACL` or automatic datagram fragmentation on `Hysteria2`) or via
+    /// sing-box UoT v2 over `AnyTLS`. Returns `false` if the underlying tunnel is closed.
     pub fn send_udp(
         &self,
         flow_id: u16,
@@ -180,43 +222,53 @@ impl TunnelSession {
         dst: TargetAddr,
         payload: Bytes,
     ) -> bool {
-        let use_game_dup = self.game_dup && is_game_pkt;
-        match self.protocol {
-            NodeProtocol::Gacl => {
-                let flags = if use_game_dup { FLAG_GAME_MODE } else { 0 };
-                let frame = UdpFrame {
-                    flow_id,
-                    seq,
-                    flags,
-                    addr: dst,
-                    payload,
-                };
-                if let Ok(encoded) = frame.encode() {
-                    if !send_datagram_checked(&self.udp_conn, encoded.clone()) {
-                        return false;
+        match &self.transport {
+            TunnelTransport::Quic {
+                udp_conn, pacer, ..
+            } => {
+                let use_game_dup = self.game_dup && is_game_pkt;
+                match self.protocol {
+                    NodeProtocol::Gacl => {
+                        let flags = if use_game_dup { FLAG_GAME_MODE } else { 0 };
+                        let frame = UdpFrame {
+                            flow_id,
+                            seq,
+                            flags,
+                            addr: dst,
+                            payload,
+                        };
+                        if let Ok(encoded) = frame.encode() {
+                            if !send_datagram_checked(udp_conn, encoded.clone()) {
+                                return false;
+                            }
+                            if use_game_dup {
+                                pacer.schedule_dup(encoded);
+                            }
+                        }
+                        true
                     }
-                    if use_game_dup {
-                        self.pacer.schedule_dup(encoded);
+                    NodeProtocol::Hysteria2 => {
+                        let max_dgram = udp_conn.max_datagram_size().unwrap_or(1150);
+                        let addr_str = dst.to_host_port();
+                        let pkts = protocol::hy2::encode_hy2_udp_datagrams(
+                            flow_id as u32,
+                            seq,
+                            &addr_str,
+                            &payload,
+                            max_dgram,
+                        );
+                        for pkt in pkts {
+                            if !send_datagram_checked(udp_conn, pkt) {
+                                return false;
+                            }
+                        }
+                        true
                     }
+                    NodeProtocol::AnyTls => false,
                 }
-                true
             }
-            NodeProtocol::Hysteria2 => {
-                let max_dgram = self.udp_conn.max_datagram_size().unwrap_or(1150);
-                let addr_str = dst.to_host_port();
-                let pkts = protocol::hy2::encode_hy2_udp_datagrams(
-                    flow_id as u32,
-                    seq,
-                    &addr_str,
-                    &payload,
-                    max_dgram,
-                );
-                for pkt in pkts {
-                    if !send_datagram_checked(&self.udp_conn, pkt) {
-                        return false;
-                    }
-                }
-                true
+            TunnelTransport::AnyTls { client } => {
+                client.send_udp(flow_id, dst, payload, &self.udp_dispatch)
             }
         }
     }

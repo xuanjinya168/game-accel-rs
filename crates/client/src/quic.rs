@@ -68,11 +68,10 @@ pub(crate) fn bind_tuned_udp_socket(
     Ok(sock.into())
 }
 
-pub(crate) fn build_client_config(
+pub(crate) fn build_rustls_client_config(
     insecure: bool,
-    is_udp_lane: bool,
-    brutal_mbps: u32,
-) -> Result<ClientConfig> {
+    alpn: Option<&[u8]>,
+) -> rustls::ClientConfig {
     let mut tls_config = if insecure {
         rustls::ClientConfig::builder()
             .dangerous()
@@ -85,7 +84,18 @@ pub(crate) fn build_client_config(
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
-    tls_config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    if let Some(proto) = alpn {
+        tls_config.alpn_protocols = vec![proto.to_vec()];
+    }
+    tls_config
+}
+
+pub(crate) fn build_client_config(
+    insecure: bool,
+    is_udp_lane: bool,
+    brutal_mbps: u32,
+) -> Result<ClientConfig> {
+    let tls_config = build_rustls_client_config(insecure, Some(ALPN_PROTOCOL));
 
     let quic_crypto = QuicClientConfig::try_from(tls_config)?;
     let mut client_config = ClientConfig::new(Arc::new(quic_crypto));

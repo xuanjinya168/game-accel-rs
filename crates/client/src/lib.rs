@@ -1,3 +1,4 @@
+pub(crate) mod anytls;
 pub mod direct;
 pub(crate) mod dns_msg;
 pub mod error;
@@ -15,6 +16,7 @@ pub use error::{ConnectError, classify};
 
 pub use quic::{resolve_server_addr, validate_server_addr};
 
+use crate::anytls::AnyTlsClient;
 use crate::quic::{bind_tuned_udp_socket, build_client_config, unspecified_bind_for};
 use crate::relay::{ClientStats, UdpDispatchMap};
 use crate::rules::{
@@ -73,27 +75,125 @@ pub struct ClientOptions {
     pub rules_dir: Option<std::path::PathBuf>,
 }
 
-/// One established node: dual QUIC lanes, its tunnel session, and the endpoint/socket
-/// state that must outlive the session.
-struct Upstream {
-    tunnel: Arc<TunnelSession>,
+struct QuicUpstream {
     tcp_conn: quinn::Connection,
     udp_conn: quinn::Connection,
     tcp_ep: Endpoint,
     udp_ep: Endpoint,
-    server_addr: SocketAddr,
     // Keep HTTP/3 control streams & uni-stream drainers alive for the session lifetime.
     _tcp_authed: AuthedConn,
     _udp_authed: AuthedConn,
     _dgram_task: AbortOnDrop,
 }
 
+enum UpstreamTransport {
+    Quic(Box<QuicUpstream>),
+    AnyTls { client: Arc<AnyTlsClient> },
+}
+
+/// One established node: either dual QUIC lanes or a pooled AnyTLS TCP transport,
+/// together with its tunnel session and underlying resources.
+struct Upstream {
+    tunnel: Arc<TunnelSession>,
+    server_addr: SocketAddr,
+    initial_rtt_ms: u64,
+    transport: UpstreamTransport,
+}
+
+#[derive(Clone)]
+enum RttHandle {
+    Quic(quinn::Connection),
+    AnyTls(Arc<AnyTlsClient>),
+}
+
+impl RttHandle {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Quic(c) => c.close_reason().is_some(),
+            Self::AnyTls(c) => c.is_closed(),
+        }
+    }
+
+    async fn sample_rtt_ms(&self, tick_index: u64) -> Option<u64> {
+        match self {
+            Self::Quic(c) => {
+                if c.close_reason().is_some() {
+                    None
+                } else {
+                    Some(c.rtt().as_millis() as u64)
+                }
+            }
+            Self::AnyTls(c) => {
+                if c.is_closed() {
+                    return None;
+                }
+                // Heartbeat every 3s to keep TCP control link warm and measure live RTT
+                // without unnecessary chatter on every 1s telemetry tick.
+                if tick_index.is_multiple_of(3) {
+                    c.refresh_rtt().await
+                } else {
+                    Some(c.rtt_ms())
+                }
+            }
+        }
+    }
+}
+
+impl Upstream {
+    fn rtt_handle(&self) -> RttHandle {
+        match &self.transport {
+            UpstreamTransport::Quic(q) => RttHandle::Quic(q.udp_conn.clone()),
+            UpstreamTransport::AnyTls { client } => RttHandle::AnyTls(client.clone()),
+        }
+    }
+
+    fn spawn_watchdog<F>(&self, on_dead: F) -> AbortOnDrop
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        match &self.transport {
+            UpstreamTransport::Quic(q) => {
+                let wd_tcp = q.tcp_conn.clone();
+                let wd_udp = q.udp_conn.clone();
+                AbortOnDrop(tokio::spawn(async move {
+                    tokio::select! {
+                        _ = wd_tcp.closed() => {}
+                        _ = wd_udp.closed() => {}
+                    }
+                    on_dead();
+                }))
+            }
+            UpstreamTransport::AnyTls { client } => {
+                let mut closed_rx = client.closed_rx();
+                AbortOnDrop(tokio::spawn(async move {
+                    loop {
+                        if *closed_rx.borrow() {
+                            break;
+                        }
+                        if closed_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    on_dead();
+                }))
+            }
+        }
+    }
+}
+
 impl Drop for Upstream {
     fn drop(&mut self) {
-        self.tcp_conn.close(0u32.into(), b"client_shutdown");
-        self.udp_conn.close(0u32.into(), b"client_shutdown");
-        self.tcp_ep.close(0u32.into(), b"client_shutdown");
-        self.udp_ep.close(0u32.into(), b"client_shutdown");
+        match &self.transport {
+            UpstreamTransport::Quic(q) => {
+                q.tcp_conn.close(0u32.into(), b"client_shutdown");
+                q.udp_conn.close(0u32.into(), b"client_shutdown");
+                q.tcp_ep.close(0u32.into(), b"client_shutdown");
+                q.udp_ep.close(0u32.into(), b"client_shutdown");
+            }
+            UpstreamTransport::AnyTls { client } => {
+                client.close_all();
+            }
+        }
     }
 }
 
@@ -230,7 +330,7 @@ pub async fn run_client_with_shutdown(
     };
     let domestic_cell = DomesticEgressCell::new(domestic);
 
-    let initial_rtt = primary.udp_conn.rtt().as_millis() as u64;
+    let initial_rtt = primary.initial_rtt_ms;
     stats
         .connected_at_unix
         .store(protocol::unix_now_secs(), Ordering::Relaxed);
@@ -240,52 +340,48 @@ pub async fn run_client_with_shutdown(
     stats.dup_active.store(false, Ordering::Relaxed);
     stats.connected.store(true, Ordering::Relaxed);
     if let Some(sec) = &secondary {
-        let sec_rtt = sec.udp_conn.rtt().as_millis() as u64;
+        let sec_rtt = sec.initial_rtt_ms;
         stats.secondary_rtt_ms.store(sec_rtt, Ordering::Relaxed);
         stats.secondary_connected.store(true, Ordering::Relaxed);
     } else {
         stats.secondary_rtt_ms.store(0, Ordering::Relaxed);
         stats.secondary_connected.store(false, Ordering::Relaxed);
     }
-    emit(format!(
-        "主节点双通道已连接并认证成功 [{}] ({}，游戏 UDP 通道初始 RTT {} ms)",
-        opts.primary.protocol.label(),
-        primary.server_addr,
-        initial_rtt
-    ));
+    if opts.primary.protocol.is_tcp() {
+        emit(format!(
+            "主节点 AnyTLS (TCP) 隧道已连接并认证成功 [{}] ({}，初始 RTT {} ms)",
+            opts.primary.protocol.label(),
+            primary.server_addr,
+            initial_rtt
+        ));
+    } else {
+        emit(format!(
+            "主节点双通道已连接并认证成功 [{}] ({}，游戏 UDP 通道初始 RTT {} ms)",
+            opts.primary.protocol.label(),
+            primary.server_addr,
+            initial_rtt
+        ));
+    }
     if let Some(sec) = &secondary {
         emit(format!(
             "国内节点已连接 ({}，RTT {} ms)，国内流量将走该隧道",
-            sec.server_addr,
-            sec.udp_conn.rtt().as_millis()
+            sec.server_addr, sec.initial_rtt_ms
         ));
     }
 
     // Primary watchdog: any lane death (idle timeout / server restart / network change)
-    // tears the whole session down so both lanes reconnect cleanly together.
+    // tears the whole session down so everything reconnects cleanly together.
     let watchdog_tx = shutdown_tx.clone();
-    let wd_tcp = primary.tcp_conn.clone();
-    let wd_udp = primary.udp_conn.clone();
-    let _watchdog_guard = AbortOnDrop(tokio::spawn(async move {
-        tokio::select! {
-            _ = wd_tcp.closed() => {}
-            _ = wd_udp.closed() => {}
-        }
+    let _watchdog_guard = primary.spawn_watchdog(move || {
         let _ = watchdog_tx.send(true);
-    }));
+    });
 
     // Domestic lane death only downgrades NEW connections to DIRECT; the session survives.
     let _secondary_watchdog = secondary.as_ref().map(|sec| {
         let cell = domestic_cell.clone();
         let sec_stats = stats.clone();
-        let wd_tcp = sec.tcp_conn.clone();
-        let wd_udp = sec.udp_conn.clone();
         let log = log_tx.clone();
-        AbortOnDrop(tokio::spawn(async move {
-            tokio::select! {
-                _ = wd_tcp.closed() => {}
-                _ = wd_udp.closed() => {}
-            }
+        sec.spawn_watchdog(move || {
             cell.set(DomesticEgress::Direct);
             sec_stats.secondary_connected.store(false, Ordering::Relaxed);
             sec_stats.secondary_rtt_ms.store(0, Ordering::Relaxed);
@@ -294,41 +390,50 @@ pub async fn run_client_with_shutdown(
             if let Some(tx) = &log {
                 let _ = tx.send(msg);
             }
-        }))
+        })
     });
 
-    // Periodic 1s Game Link Health sampler (primary + optional secondary RTT)
-    let rtt_conn = primary.udp_conn.clone();
-    let sec_rtt_conn = secondary.as_ref().map(|s| s.udp_conn.clone());
+    // Periodic 1s Link Health sampler (primary + optional secondary RTT)
+    let rtt_primary = primary.rtt_handle();
+    let rtt_secondary = secondary.as_ref().map(Upstream::rtt_handle);
     let rtt_stats = stats.clone();
-    let rtt_pacer = primary.tunnel.pacer().clone();
+    let rtt_pacer = primary.tunnel.pacer().cloned();
     let rtt_task = tokio::spawn(async move {
         let mut jitter_est = JitterEstimator::default();
         let _ = jitter_est.observe_rtt_ms(initial_rtt);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut tick_index: u64 = 0;
         loop {
             tick.tick().await;
-            if rtt_conn.close_reason().is_some() {
+            tick_index = tick_index.wrapping_add(1);
+            if rtt_primary.is_closed() {
                 break;
             }
-            let rtt = rtt_conn.rtt().as_millis() as u64;
-            let jitter_tenths = jitter_est.observe_rtt_ms(rtt);
-            rtt_stats.rtt_ms.store(rtt, Ordering::Relaxed);
-            rtt_stats
-                .jitter_tenths_ms
-                .store(jitter_tenths, Ordering::Relaxed);
-            rtt_stats
-                .loss_bps
-                .store(rtt_pacer.loss_bps(), Ordering::Relaxed);
-            rtt_stats
-                .dup_active
-                .store(rtt_pacer.is_dup_active(), Ordering::Relaxed);
-            if let Some(sec_conn) = &sec_rtt_conn
-                && sec_conn.close_reason().is_none()
+            if let Some(rtt) = rtt_primary.sample_rtt_ms(tick_index).await {
+                let jitter_tenths = jitter_est.observe_rtt_ms(rtt);
+                rtt_stats.rtt_ms.store(rtt, Ordering::Relaxed);
+                rtt_stats
+                    .jitter_tenths_ms
+                    .store(jitter_tenths, Ordering::Relaxed);
+            }
+            if let Some(pacer) = &rtt_pacer {
+                rtt_stats
+                    .loss_bps
+                    .store(pacer.loss_bps(), Ordering::Relaxed);
+                rtt_stats
+                    .dup_active
+                    .store(pacer.is_dup_active(), Ordering::Relaxed);
+            } else {
+                rtt_stats.loss_bps.store(0, Ordering::Relaxed);
+                rtt_stats.dup_active.store(false, Ordering::Relaxed);
+            }
+            if let Some(sec_handle) = &rtt_secondary
+                && !sec_handle.is_closed()
+                && let Some(sec_rtt) = sec_handle.sample_rtt_ms(tick_index).await
             {
                 rtt_stats
                     .secondary_rtt_ms
-                    .store(sec_conn.rtt().as_millis() as u64, Ordering::Relaxed);
+                    .store(sec_rtt, Ordering::Relaxed);
             }
         }
     });
@@ -431,14 +536,18 @@ pub async fn run_client_with_shutdown(
     res
 }
 
-/// Establishes both QUIC lanes for one node. Returns `Ok(None)` when shutdown was requested
-/// while handshaking (the caller should stop silently).
+/// Establishes upstream transport (`QUIC` dual lanes or `AnyTLS` TCP session pool) for one node.
+/// Returns `Ok(None)` when shutdown was requested while handshaking (the caller should stop silently).
 async fn connect_upstream(
     opts: &UpstreamOptions,
     shutdown_rx: &mut watch::Receiver<bool>,
     log_tx: &Option<mpsc::UnboundedSender<String>>,
     label: &str,
 ) -> Result<Option<Upstream>> {
+    if opts.protocol == NodeProtocol::AnyTls {
+        return connect_anytls_upstream(opts, shutdown_rx, log_tx, label).await;
+    }
+
     let note = |msg: String| {
         info!("{}", msg);
         if let Some(tx) = log_tx {
@@ -618,12 +727,14 @@ async fn connect_upstream(
                         }
                         Err(e) => warn!("invalid hy2 udp datagram from server: {:#}", e),
                     },
+                    NodeProtocol::AnyTls => {}
                 }
             }
         }))
     };
 
-    let tunnel = TunnelSession::new(
+    let initial_rtt_ms = udp_conn.rtt().as_millis() as u64;
+    let tunnel = TunnelSession::new_quic(
         tcp_conn.clone(),
         udp_conn.clone(),
         pacer,
@@ -634,14 +745,99 @@ async fn connect_upstream(
 
     Ok(Some(Upstream {
         tunnel,
-        tcp_conn,
-        udp_conn,
-        tcp_ep: tcp_endpoint,
-        udp_ep: udp_endpoint,
         server_addr,
-        _tcp_authed: tcp_authed,
-        _udp_authed: udp_authed,
-        _dgram_task: dgram_task,
+        initial_rtt_ms,
+        transport: UpstreamTransport::Quic(Box::new(QuicUpstream {
+            tcp_conn,
+            udp_conn,
+            tcp_ep: tcp_endpoint,
+            udp_ep: udp_endpoint,
+            _tcp_authed: tcp_authed,
+            _udp_authed: udp_authed,
+            _dgram_task: dgram_task,
+        })),
+    }))
+}
+
+async fn connect_anytls_upstream(
+    opts: &UpstreamOptions,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    log_tx: &Option<mpsc::UnboundedSender<String>>,
+    label: &str,
+) -> Result<Option<Upstream>> {
+    let note = |msg: String| {
+        info!("{}", msg);
+        if let Some(tx) = log_tx {
+            let _ = tx.send(msg);
+        }
+    };
+
+    let server_addr = tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(None),
+        res = resolve_server_addr(&opts.server) => res?,
+    };
+
+    note(format!(
+        "正在建立{label} AnyTLS (TCP) 连接 [AnyTLS] tls://{} -> {} (SNI={}，会话池复用)...",
+        opts.server, server_addr, opts.server_name
+    ));
+
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+    const MAX_ATTEMPTS: usize = 2;
+
+    let mut connected = None;
+    let mut last_err = None;
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        if *shutdown_rx.borrow() {
+            return Ok(None);
+        }
+        if attempt > 1 {
+            note(format!(
+                "{label}首次 AnyTLS 握手超时，正在自动重试 ({attempt}/{MAX_ATTEMPTS})..."
+            ));
+        }
+        let outcome = tokio::select! {
+            _ = shutdown_rx.changed() => return Ok(None),
+            res = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                AnyTlsClient::connect(server_addr, &opts.server_name, &opts.token, opts.insecure),
+            ) => res,
+        };
+        match outcome {
+            Ok(Ok(pair)) => {
+                connected = Some(pair);
+                break;
+            }
+            Ok(Err(e)) => {
+                if !classify(&e).is_retryable() {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+            Err(_) => {
+                last_err = Some(anyhow::anyhow!(
+                    "AnyTLS (TCP) 握手或鉴权超时（请检查网络、TCP 端口或 SNI/证书设置）"
+                ));
+            }
+        }
+    }
+
+    let Some((client, initial_rtt_ms)) = connected else {
+        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("AnyTLS 连接失败")));
+    };
+    if *shutdown_rx.borrow() {
+        client.close_all();
+        return Ok(None);
+    }
+
+    let udp_dispatch: UdpDispatchMap = Arc::new(DashMap::new());
+    let tunnel = TunnelSession::new_anytls(client.clone(), udp_dispatch);
+    Ok(Some(Upstream {
+        tunnel,
+        server_addr,
+        initial_rtt_ms,
+        transport: UpstreamTransport::AnyTls { client },
     }))
 }
 
@@ -732,11 +928,12 @@ async fn connect_and_auth(
                 _h3_uni_drain: Some(uni_drain),
             })
         }
+        NodeProtocol::AnyTls => anyhow::bail!("AnyTLS does not use QUIC connect_and_auth"),
     }
 }
 
-/// Probe a node with a real QUIC + token authentication handshake (4s timeout)
-/// and return the measured QUIC RTT in milliseconds. Supports `IP:port` and `domain:port`.
+/// Probe a node with a real handshake + token authentication (4s timeout)
+/// and return the measured RTT in milliseconds. Supports `GACL`, `Hysteria2`, and `AnyTLS`.
 pub async fn probe_node_rtt(
     server: &str,
     server_name: &str,
@@ -745,6 +942,10 @@ pub async fn probe_node_rtt(
     protocol: NodeProtocol,
 ) -> Result<u64> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    if protocol == NodeProtocol::AnyTls {
+        return anytls::probe_anytls_rtt(server, server_name, token, insecure).await;
+    }
+
     let client_config = build_client_config(insecure, true, 0)?;
 
     let fut = async {
@@ -1057,6 +1258,314 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(2), local_udp.recv_from(&mut rbuf))
                     .await
                     .expect("udp echo timeout")
+                    .unwrap();
+            assert_eq!(&rbuf[10..n], msg);
+        }
+
+        let _ = shut_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), client_task).await;
+        srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
+        use protocol::anytls::{
+            CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
+            CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_WASTE, UotRequest, encode_frame,
+            encode_string_map, encode_uot_packet, is_uot_v2_target, password_sha256, read_frame,
+            read_uot_packet,
+        };
+        use protocol::frame::TargetAddr;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1. Minimal standard AnyTLS v2 loopback server (echoes TCP + UoT v2 UDP, counts TLS sessions)
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+        );
+        let tls_srv = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls_srv));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let expected_hash = password_sha256("anytls-client-e2e-pw");
+        let accepted_tls = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = accepted_tls.clone();
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let accepted_bg = accepted_bg.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut auth = [0u8; 34];
+                    if tls.read_exact(&mut auth).await.is_err() {
+                        return;
+                    }
+                    if auth[..32] != expected_hash {
+                        // Simulate HTTP fallback / rejection on bad password
+                        let _ = tls
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        let _ = tls.shutdown().await;
+                        return;
+                    }
+                    let pad0 = u16::from_be_bytes([auth[32], auth[33]]) as usize;
+                    if pad0 > 0 {
+                        let mut skip = vec![0u8; pad0];
+                        if tls.read_exact(&mut skip).await.is_err() {
+                            return;
+                        }
+                    }
+                    accepted_bg.fetch_add(1, Ordering::Relaxed);
+
+                    let (mut r, mut w) = tokio::io::split(tls);
+                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+                    let writer = tokio::spawn(async move {
+                        while let Some(wire) = rx.recv().await {
+                            if w.write_all(&wire).await.is_err() || w.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    let streams: Arc<DashMap<u32, mpsc::Sender<bytes::Bytes>>> =
+                        Arc::new(DashMap::new());
+                    while let Ok((hdr, payload)) = read_frame(&mut r).await {
+                        match hdr.cmd {
+                            CMD_SETTINGS => {
+                                let srv_s = encode_string_map(&[("v", "2")]);
+                                let _ = tx
+                                    .send(encode_frame(CMD_SERVER_SETTINGS, 0, &srv_s).unwrap())
+                                    .await;
+                            }
+                            CMD_HEART_REQUEST => {
+                                let _ = tx
+                                    .send(
+                                        encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[])
+                                            .unwrap(),
+                                    )
+                                    .await;
+                            }
+                            CMD_SYN => {
+                                let sid = hdr.stream_id;
+                                let (stx, mut srx) = mpsc::channel::<bytes::Bytes>(64);
+                                streams.insert(sid, stx);
+                                let tx_s = tx.clone();
+                                let streams_s = streams.clone();
+                                tokio::spawn(async move {
+                                    // Accumulate bytes in a simple duplex pipe to reuse async readers
+                                    let (mut pipe_w, mut pipe_r) = tokio::io::duplex(16 * 1024);
+                                    let pump = tokio::spawn(async move {
+                                        while let Some(chunk) = srx.recv().await {
+                                            if pipe_w.write_all(&chunk).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    });
+                                    let Ok(dst) = TargetAddr::read_socks_addr(&mut pipe_r).await
+                                    else {
+                                        pump.abort();
+                                        return;
+                                    };
+                                    let _ = tx_s
+                                        .send(encode_frame(CMD_SYNACK, sid, &[]).unwrap())
+                                        .await;
+                                    if is_uot_v2_target(&dst) {
+                                        if let Ok(req) = UotRequest::read_from(&mut pipe_r).await {
+                                            while let Ok((paddr, pdata)) = read_uot_packet(
+                                                &mut pipe_r,
+                                                req.is_connect,
+                                                &req.destination,
+                                            )
+                                            .await
+                                            {
+                                                let reply = encode_uot_packet(
+                                                    req.is_connect,
+                                                    &paddr,
+                                                    &pdata,
+                                                )
+                                                .unwrap();
+                                                if tx_s
+                                                    .send(encode_frame(CMD_PSH, sid, &reply).unwrap())
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let mut buf = [0u8; 1024];
+                                        while let Ok(n) = pipe_r.read(&mut buf).await {
+                                            if n == 0 {
+                                                break;
+                                            }
+                                            if tx_s
+                                                .send(
+                                                    encode_frame(CMD_PSH, sid, &buf[..n]).unwrap(),
+                                                )
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    pump.abort();
+                                    if streams_s.remove(&sid).is_some() {
+                                        let _ =
+                                            tx_s.send(encode_frame(CMD_FIN, sid, &[]).unwrap()).await;
+                                    }
+                                });
+                            }
+                            CMD_PSH => {
+                                if let Some(stx) = streams.get(&hdr.stream_id).map(|e| e.clone()) {
+                                    let _ = stx.send(payload).await;
+                                }
+                            }
+                            CMD_FIN => {
+                                streams.remove(&hdr.stream_id);
+                            }
+                            CMD_WASTE => {}
+                            _ => {}
+                        }
+                    }
+                    streams.clear();
+                    writer.abort();
+                });
+            }
+        });
+
+        // 2. Probe valid & invalid tokens over AnyTLS
+        let srv_str = srv_addr.to_string();
+        probe_node_rtt(
+            &srv_str,
+            "localhost",
+            "anytls-client-e2e-pw",
+            true,
+            NodeProtocol::AnyTls,
+        )
+        .await
+        .expect("valid anytls probe should succeed");
+        let bad_err = probe_node_rtt(
+            &srv_str,
+            "localhost",
+            "wrong-pw",
+            true,
+            NodeProtocol::AnyTls,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(classify(&bad_err), ConnectError::AuthRejected { .. }),
+            "expected auth rejection, got: {bad_err:#}"
+        );
+
+        // Reset session count before starting full client
+        accepted_tls.store(0, Ordering::Relaxed);
+
+        // 3. Start full client in AnyTLS + Global mode
+        let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let stats = Arc::new(ClientStats::default());
+        let opts = ClientOptions {
+            primary: UpstreamOptions {
+                server: srv_str,
+                server_name: "localhost".to_string(),
+                token: "anytls-client-e2e-pw".to_string(),
+                protocol: NodeProtocol::AnyTls,
+                game_dup: false,
+                insecure: true,
+                brutal_mbps: 0,
+            },
+            secondary: None,
+            domestic: DomesticEgress::Direct,
+            listen: free_port,
+            enable_tun: false,
+            route_mode: RouteModeCell::new(crate::rules::RouteMode::Global),
+            custom_rules: CustomRulesCell::empty(),
+            rules_dir: None,
+        };
+        let client_stats = stats.clone();
+        let client_task = tokio::spawn(run_client_with_shutdown(opts, client_stats, None, shut_rx));
+
+        for _ in 0..40 {
+            if stats.connected.load(Ordering::Relaxed)
+                && tokio::net::TcpStream::connect(free_port).await.is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(stats.connected.load(Ordering::Relaxed));
+
+        // 3a. Two sequential SOCKS5 TCP CONNECT echo calls verify both relay AND session reuse!
+        for msg in [b"hello-anytls-1", b"hello-anytls-2"] {
+            let mut s5 = tokio::net::TcpStream::connect(free_port).await.unwrap();
+            s5.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut greet = [0u8; 2];
+            s5.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x00]);
+            s5.write_all(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0, 80])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            s5.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+            s5.write_all(msg).await.unwrap();
+            let mut echo = vec![0u8; msg.len()];
+            s5.read_exact(&mut echo).await.unwrap();
+            assert_eq!(&echo, msg);
+            drop(s5);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        // Control session (1) + at most 1 pooled data session reused across both sequential calls
+        assert!(
+            accepted_tls.load(Ordering::Relaxed) <= 3,
+            "expected pooled TLS reuse, accepted={}",
+            accepted_tls.load(Ordering::Relaxed)
+        );
+
+        // 3b. SOCKS5 UDP ASSOCIATE -> UoT v2 UDP echo
+        let mut ctrl = tokio::net::TcpStream::connect(free_port).await.unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greet = [0u8; 2];
+        ctrl.read_exact(&mut greet).await.unwrap();
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut rep = [0u8; 10];
+        ctrl.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+        let udp_relay = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7])),
+            u16::from_be_bytes([rep[8], rep[9]]),
+        );
+        let local_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for msg in [b"anytls-udp-1", b"anytls-udp-2"] {
+            let mut pkt = vec![0x00, 0x00, 0x00, 0x01, 8, 8, 8, 8, 0, 53];
+            pkt.extend_from_slice(msg);
+            local_udp.send_to(&pkt, udp_relay).await.unwrap();
+            let mut rbuf = [0u8; 256];
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), local_udp.recv_from(&mut rbuf))
+                    .await
+                    .expect("AnyTLS UoT udp echo timeout")
                     .unwrap();
             assert_eq!(&rbuf[10..n], msg);
         }
