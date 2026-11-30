@@ -434,24 +434,39 @@ impl GameAccelApp {
             self.show_toast("订阅地址必须以 http:// 或 https:// 开头");
             return;
         }
+        let is_panel_alias = is_tunnel_panel_url(&url_trimmed);
+        let is_connected = self.state == ConnState::Connected;
+        if is_panel_alias && !is_connected {
+            self.show_toast("请先连接加速隧道，再同步 panel.gacl.local 隧道内订阅");
+            return;
+        }
+        let proxy_url = is_connected.then(|| local_proxy_url(&self.cfg.listen_addr));
         self.sub_loading = true;
         let ev_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             let res: Result<Vec<NodeProfile>, String> = async {
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(12))
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                let body = client
+                let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(12));
+                if let Some(ref p_url) = proxy_url {
+                    let proxy = reqwest::Proxy::all(p_url)
+                        .map_err(|e| format!("构造本地代理地址失败 ({p_url}): {e}"))?;
+                    builder = builder.proxy(proxy);
+                }
+                let client = builder.build().map_err(|e| e.to_string())?;
+                let resp = client
                     .get(&url_trimmed)
                     .send()
                     .await
-                    .map_err(|e| e.to_string())?
-                    .error_for_status()
-                    .map_err(|e| e.to_string())?
-                    .text()
-                    .await
                     .map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let body = resp.text().await.map_err(|e| e.to_string())?;
+                if !status.is_success() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                        && let Some(msg) = v.get("error").and_then(|m| m.as_str())
+                    {
+                        return Err(msg.to_string());
+                    }
+                    return Err(format!("HTTP {}", status.as_u16()));
+                }
                 parse_import_text(&body).map_err(|e| format!("{e:#}"))
             }
             .await;
@@ -989,5 +1004,53 @@ fn upstream_options(node: &NodeProfile) -> UpstreamOptions {
         game_dup: node.game_dup,
         insecure: node.insecure,
         brutal_mbps: node.brutal_mbps,
+    }
+}
+
+fn is_tunnel_panel_url(url: &str) -> bool {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("panel.gacl.local") || host == "198.18.0.1"
+}
+
+fn local_proxy_url(listen_addr: &str) -> String {
+    let addr = listen_addr.trim();
+    if let Some(port) = addr.strip_prefix("0.0.0.0:") {
+        format!("http://127.0.0.1:{port}")
+    } else if let Some(port) = addr.strip_prefix("[::]:") {
+        format!("http://[::1]:{port}")
+    } else {
+        format!("http://{addr}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_tunnel_panel_url, local_proxy_url};
+
+    #[test]
+    fn detects_tunnel_panel_subscription_urls() {
+        assert!(is_tunnel_panel_url("http://panel.gacl.local/sub/abc123"));
+        assert!(is_tunnel_panel_url("http://PANEL.GACL.LOCAL:9090/sub/abc"));
+        assert!(is_tunnel_panel_url("http://198.18.0.1/sub/abc123"));
+        assert!(!is_tunnel_panel_url("https://www.goldpeak.top/sub/abc"));
+        assert!(!is_tunnel_panel_url("https://panel.gacl.local.evil.com/sub"));
+    }
+
+    #[test]
+    fn normalizes_wildcard_listen_addr_for_local_proxy() {
+        assert_eq!(local_proxy_url("127.0.0.1:2080"), "http://127.0.0.1:2080");
+        assert_eq!(local_proxy_url("0.0.0.0:2080"), "http://127.0.0.1:2080");
+        assert_eq!(local_proxy_url("[::]:2080"), "http://[::1]:2080");
     }
 }

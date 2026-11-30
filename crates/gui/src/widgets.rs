@@ -697,14 +697,50 @@ pub fn styled_search_input(
     );
 }
 
+/// Unified RTT color thresholds across Dashboard, Nodes, and Tray:
+/// `< 100 ms` green, `< 200 ms` warm amber, `>= 200 ms` danger red.
+pub fn rtt_color(ms: u64, p: ThemePalette) -> Color32 {
+    if ms < 100 {
+        p.success_text
+    } else if ms < 200 {
+        p.warn_text
+    } else {
+        p.danger_text
+    }
+}
+
+/// Linear RGB interpolation between two opaque/alpha colors (`t` clamped to `0..=1`).
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let blend = |x: u8, y: u8| -> u8 { ((x as f32) + (y as f32 - x as f32) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(
+        blend(a.r(), b.r()),
+        blend(a.g(), b.g()),
+        blend(a.b(), b.b()),
+        blend(a.a(), b.a()),
+    )
+}
+
+fn measure_y_axis_pad(ui: &egui::Ui, labels: &[&str], min_pad: f32) -> f32 {
+    let font = FontId::monospace(FONT_XS);
+    let max_w = ui.fonts(|f| {
+        labels
+            .iter()
+            .map(|s| f.layout_no_wrap((*s).to_string(), font.clone(), Color32::WHITE).size().x)
+            .fold(0.0_f32, f32::max)
+    });
+    (max_w + 10.0).ceil().max(min_pad)
+}
+
 fn draw_idle_chart_grid(
+    ui: &egui::Ui,
     painter: &egui::Painter,
     rect: egui::Rect,
     labels: [&str; 3],
     hint: &str,
     p: ThemePalette,
 ) {
-    let left_pad = 48.0;
+    let left_pad = measure_y_axis_pad(ui, &labels, 50.0);
     let inner = egui::Rect::from_min_max(
         Pos2::new(rect.left() + left_pad, rect.top() + 8.0),
         Pos2::new(rect.right() - 6.0, rect.bottom() - 8.0),
@@ -752,6 +788,7 @@ pub fn draw_rtt_sparkline(
 
     if !is_connected || history.len() < 2 {
         draw_idle_chart_grid(
+            ui,
             &painter,
             rect,
             ["100 ms", "50 ms", "0 ms"],
@@ -767,7 +804,10 @@ pub fn draw_rtt_sparkline(
     let has_dual = secondary_history.is_some_and(|h| h.iter().filter(|v| v.is_some()).count() >= 2);
     let peak = history.iter().copied().max().unwrap_or(100).max(sec_max).max(50);
     let max_val = ((peak as f32 * 1.35) / 10.0).ceil() * 10.0;
-    let left_pad = 46.0;
+    let lbl_top = format!("{} ms", max_val as u64);
+    let lbl_mid = format!("{} ms", (max_val * 0.5) as u64);
+    let lbl_bot = "0 ms".to_string();
+    let left_pad = measure_y_axis_pad(ui, &[&lbl_top, &lbl_mid, &lbl_bot], 46.0);
     let inner = egui::Rect::from_min_max(
         Pos2::new(rect.left() + left_pad, rect.top() + 8.0),
         Pos2::new(rect.right() - 6.0, rect.bottom() - 8.0),
@@ -779,11 +819,7 @@ pub fn draw_rtt_sparkline(
     } else {
         Color32::from_black_alpha(12)
     };
-    for (frac, lbl) in [
-        (0.0_f32, format!("{} ms", max_val as u64)),
-        (0.5_f32, format!("{} ms", (max_val * 0.5) as u64)),
-        (1.0_f32, "0 ms".to_string()),
-    ] {
+    for (frac, lbl) in [(0.0_f32, lbl_top), (0.5_f32, lbl_mid), (1.0_f32, lbl_bot)] {
         let y = inner.top() + frac * inner.height();
         painter.line_segment(
             [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],
@@ -887,6 +923,7 @@ pub fn draw_traffic_sparkline(
 
     if !is_connected || history.len() < 2 {
         draw_idle_chart_grid(
+            ui,
             &painter,
             rect,
             ["16 KB/s", "8 KB/s", "0 B/s"],
@@ -902,7 +939,10 @@ pub fn draw_traffic_sparkline(
         .fold(0.0_f64, f64::max);
     let scale_max = (peak_bps * 1.30).max(16.0 * 1024.0);
 
-    let left_pad = 58.0;
+    let lbl_top = format_speed(scale_max);
+    let lbl_mid = format_speed(scale_max * 0.5);
+    let lbl_bot = "0 B/s".to_string();
+    let left_pad = measure_y_axis_pad(ui, &[&lbl_top, &lbl_mid, &lbl_bot], 58.0);
     let inner = egui::Rect::from_min_max(
         Pos2::new(rect.left() + left_pad, rect.top() + 8.0),
         Pos2::new(rect.right() - 6.0, rect.bottom() - 8.0),
@@ -914,11 +954,7 @@ pub fn draw_traffic_sparkline(
     } else {
         Color32::from_black_alpha(12)
     };
-    for (frac, lbl) in [
-        (0.0_f32, format_speed(scale_max)),
-        (0.5_f32, format_speed(scale_max * 0.5)),
-        (1.0_f32, "0 B/s".to_string()),
-    ] {
+    for (frac, lbl) in [(0.0_f32, lbl_top), (0.5_f32, lbl_mid), (1.0_f32, lbl_bot)] {
         let y = inner.top() + frac * inner.height();
         painter.line_segment(
             [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],

@@ -6,7 +6,8 @@ use crate::storage::{ProxyMode, RouteMode, format_bytes, format_speed};
 use crate::theme::{FONT_SM, FONT_TITLE, FONT_XS, ThemePalette, font_bold, font_mono_bold};
 use crate::widgets::{
     aligned_row, bento_card_exact, chip_btn, draw_hero_action_button, draw_rtt_sparkline,
-    draw_traffic_sparkline, elide_text, galley_center_y, hairline_divider, segmented_control,
+    draw_traffic_sparkline, elide_text, galley_center_y, hairline_divider, lerp_color, rtt_color,
+    segmented_control,
 };
 use crate::{ChartMode, ConnState, GameAccelApp, NavTab, ProbeState};
 use eframe::egui::{
@@ -63,8 +64,16 @@ impl GameAccelApp {
         let is_live = self.state == ConnState::Connected;
 
         let hero_border = match self.state {
-            ConnState::Connected => p.success_text.gamma_multiply(0.38),
-            ConnState::Connecting => p.warn_text.gamma_multiply(0.45),
+            ConnState::Connected => lerp_color(
+                p.border_subtle,
+                p.success_text,
+                if p.is_dark { 0.28 } else { 0.20 },
+            ),
+            ConnState::Connecting => lerp_color(
+                p.border_subtle,
+                p.warn_text,
+                if p.is_dark { 0.30 } else { 0.24 },
+            ),
             ConnState::Disconnected => p.border_subtle,
         };
 
@@ -161,45 +170,51 @@ impl GameAccelApp {
                                 let rule_fg = if custom_cnt > 0 {
                                     p.accent_text
                                 } else {
-                                    p.text_muted
+                                    p.tag_text
                                 };
                                 let rule_galley = ui.fonts(|f| {
                                     f.layout_no_wrap(rule_lbl, FontId::proportional(FONT_XS), rule_fg)
                                 });
-                                let rule_w = rule_galley.size().x + 16.0;
+                                let rule_w = rule_galley.size().x + 21.0;
                                 let (rule_rect, rule_resp) = ui.allocate_exact_size(
                                     Vec2::new(rule_w, 20.0),
                                     Sense::click(),
                                 );
                                 if rule_resp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    let hover_fill = if custom_cnt > 0 {
-                                        p.accent_soft
+                                }
+                                let pill_fill = if rule_resp.hovered() {
+                                    if custom_cnt > 0 {
+                                        lerp_color(p.accent_soft, p.accent, 0.14)
                                     } else {
                                         p.bg_nav_hover
-                                    };
-                                    ui.painter().rect_filled(
-                                        rule_rect,
-                                        CornerRadius::same(5),
-                                        hover_fill,
-                                    );
-                                }
+                                    }
+                                } else if custom_cnt > 0 {
+                                    p.accent_soft
+                                } else {
+                                    p.tag_bg
+                                };
+                                ui.painter().rect_filled(
+                                    rule_rect,
+                                    CornerRadius::same(4),
+                                    pill_fill,
+                                );
                                 let r_ty = galley_center_y(rule_rect, &rule_galley);
                                 ui.painter().galley(
-                                    Pos2::new(rule_rect.left() + 5.0, r_ty),
+                                    Pos2::new(rule_rect.left() + 7.0, r_ty),
                                     rule_galley,
                                     rule_fg,
                                 );
                                 // Crisp tiny vector `>` chevron vertically dead-center
-                                let cx = rule_rect.right() - 6.0;
+                                let cx = rule_rect.right() - 7.0;
                                 let cy = rule_rect.center().y;
-                                let cs = Stroke::new(1.25_f32, rule_fg);
+                                let cs = Stroke::new(1.2_f32, rule_fg.gamma_multiply(0.85));
                                 ui.painter().line_segment(
-                                    [Pos2::new(cx - 1.5, cy - 2.6), Pos2::new(cx + 1.5, cy)],
+                                    [Pos2::new(cx - 1.5, cy - 2.5), Pos2::new(cx + 1.5, cy)],
                                     cs,
                                 );
                                 ui.painter().line_segment(
-                                    [Pos2::new(cx + 1.5, cy), Pos2::new(cx - 1.5, cy + 2.6)],
+                                    [Pos2::new(cx + 1.5, cy), Pos2::new(cx - 1.5, cy + 2.5)],
                                     cs,
                                 );
                                 if rule_resp
@@ -389,14 +404,7 @@ impl GameAccelApp {
                 let col_w = strip_w / 4.0;
 
                 let (rtt_val, rtt_col) = if is_live && lq.rtt_ms > 0 {
-                    let c = if lq.rtt_ms < 80 {
-                        p.success_text
-                    } else if lq.rtt_ms < 160 {
-                        p.warn_text
-                    } else {
-                        p.danger_text
-                    };
-                    (format!("{} ms", lq.rtt_ms), c)
+                    (format!("{} ms", lq.rtt_ms), rtt_color(lq.rtt_ms, p))
                 } else {
                     ("--".to_string(), p.text_muted)
                 };
@@ -478,7 +486,14 @@ impl GameAccelApp {
                         FontId::proportional(11.5),
                         p.text_muted,
                     );
-                    let val_font = font_mono_bold(17.0);
+                    // Proportional 14.5px for CJK/mixed labels (`TCP 复用`, `0.5% 双发`) so they
+                    // match the optical height & weight of 17px Consolas numeric metrics cleanly.
+                    let has_cjk = val.chars().any(|c| c as u32 > 0x2E7F);
+                    let val_font = if has_cjk {
+                        font_bold(14.5)
+                    } else {
+                        font_mono_bold(17.0)
+                    };
                     let shown_val = elide_text(ui, val, val_font.clone(), max_cell_w);
                     painter.text(
                         Pos2::new(cell_rect.left() + pad_x, cell_rect.bottom() - 10.0),
@@ -923,16 +938,9 @@ impl GameAccelApp {
 
                                             let (rtt_txt, rtt_col) = match self.probes.get(&node.id)
                                             {
-                                                Some(ProbeState::Ok(ms)) => (
-                                                    format!("{ms} ms"),
-                                                    if *ms < 80 {
-                                                        p.success_text
-                                                    } else if *ms < 160 {
-                                                        p.warn_text
-                                                    } else {
-                                                        p.danger_text
-                                                    },
-                                                ),
+                                                Some(ProbeState::Ok(ms)) => {
+                                                    (format!("{ms} ms"), rtt_color(*ms, p))
+                                                }
                                                 Some(ProbeState::Probing) => {
                                                     ("…".to_string(), p.text_muted)
                                                 }
@@ -1097,19 +1105,19 @@ impl GameAccelApp {
                     let is_live = self.state == ConnState::Connected;
                     let live_rtt = self.stats.rtt_ms.load(Ordering::Relaxed);
 
-                    ScrollArea::vertical()
+                    let scroll_out = ScrollArea::vertical()
                         .id_salt("bento_quick_nodes_scroll")
                         .max_height(list_avail_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.spacing_mut().item_spacing.y = 2.5;
 
                             for node in &self.cfg.nodes {
                                 let is_selected = node.id == active_id;
                                 let row_w = ui.available_width();
                                 let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::click());
                                 if resp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
@@ -1127,7 +1135,7 @@ impl GameAccelApp {
                                 };
                                 let painter = ui.painter();
                                 if bg != Color32::TRANSPARENT {
-                                    painter.rect_filled(rect, CornerRadius::same(8), bg);
+                                    painter.rect_filled(rect, CornerRadius::same(7), bg);
                                 }
 
                                 let dot_col = if is_selected {
@@ -1137,35 +1145,21 @@ impl GameAccelApp {
                                 };
                                 painter.circle_filled(
                                     Pos2::new(rect.left() + 12.0, rect.center().y),
-                                    3.25,
+                                    3.1,
                                     dot_col,
                                 );
 
                                 // Strict 56px right-locked tabular RTT slot
                                 let rtt_slot_w = 56.0;
                                 let (rtt_txt, rtt_col) = if is_selected && is_live && live_rtt > 0 {
-                                    let c = if live_rtt < 80 {
-                                        p.success_text
-                                    } else if live_rtt < 160 {
-                                        p.warn_text
-                                    } else {
-                                        p.danger_text
-                                    };
-                                    (format!("{live_rtt} ms"), c)
+                                    (format!("{live_rtt} ms"), rtt_color(live_rtt, p))
                                 } else {
                                     match self.probes.get(&node.id) {
                                         Some(ProbeState::Probing) => {
                                             ("测速…".to_string(), p.text_muted)
                                         }
                                         Some(ProbeState::Ok(ms)) => {
-                                            let c = if *ms < 80 {
-                                                p.success_text
-                                            } else if *ms < 160 {
-                                                p.warn_text
-                                            } else {
-                                                p.danger_text
-                                            };
-                                            (format!("{ms} ms"), c)
+                                            (format!("{ms} ms"), rtt_color(*ms, p))
                                         }
                                         Some(ProbeState::Err(_)) => {
                                             ("超时".to_string(), p.danger_text)
@@ -1207,6 +1201,31 @@ impl GameAccelApp {
                                 }
                             }
                         });
+
+                    // Soft bottom fade cue whenever more nodes exist below the visible scroll fold.
+                    let overflow_below = scroll_out.content_size.y
+                        - scroll_out.state.offset.y
+                        - scroll_out.inner_rect.height();
+                    if overflow_below > 2.0 {
+                        let fade_h = 14.0_f32.min(scroll_out.inner_rect.height() * 0.25);
+                        let fade_rect = egui::Rect::from_min_max(
+                            Pos2::new(
+                                scroll_out.inner_rect.left(),
+                                scroll_out.inner_rect.bottom() - fade_h,
+                            ),
+                            scroll_out.inner_rect.max,
+                        );
+                        let top_c = p.bg_card.gamma_multiply(0.0);
+                        let bot_c = p.bg_card;
+                        let mut mesh = egui::Mesh::default();
+                        mesh.colored_vertex(fade_rect.left_top(), top_c);
+                        mesh.colored_vertex(fade_rect.right_top(), top_c);
+                        mesh.colored_vertex(fade_rect.left_bottom(), bot_c);
+                        mesh.colored_vertex(fade_rect.right_bottom(), bot_c);
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(1, 3, 2);
+                        ui.painter().add(egui::Shape::mesh(mesh));
+                    }
                 }
             },
         );

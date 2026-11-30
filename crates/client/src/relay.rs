@@ -219,6 +219,57 @@ pub(crate) async fn open_proxy_tcp_stream(
     ))
 }
 
+/// RAII guard ensuring `stats.active_tcp` is always decremented even if a relay task is cancelled.
+struct ActiveTcpGuard(Arc<ClientStats>);
+
+impl ActiveTcpGuard {
+    fn new(stats: Arc<ClientStats>) -> Self {
+        stats.active_tcp.fetch_add(1, Ordering::Relaxed);
+        Self(stats)
+    }
+}
+
+impl Drop for ActiveTcpGuard {
+    fn drop(&mut self) {
+        self.0
+            .active_tcp
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            })
+            .ok();
+    }
+}
+
+/// Copies `reader -> writer` while updating both a per-stream byte counter and the global
+/// `ClientStats` counter, so idle-drain timeouts inspect *this* stream rather than global traffic.
+async fn copy_with_stream_counter<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    global_counter: &AtomicU64,
+    stream_counter: &AtomicU64,
+) -> u64
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if writer.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+        let added = n as u64;
+        total += added;
+        global_counter.fetch_add(added, Ordering::Relaxed);
+        stream_counter.fetch_add(added, Ordering::Relaxed);
+    }
+    total
+}
+
 /// Fast-open TCP relay over an already-opened proxy stream whose open header has been
 /// written (`GACL`, `Hysteria2`, or `AnyTLS`).
 pub(crate) async fn relay_fast_open<S>(
@@ -232,8 +283,9 @@ pub(crate) async fn relay_fast_open<S>(
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    stats.active_tcp.fetch_add(1, Ordering::Relaxed);
+    let _active_guard = ActiveTcpGuard::new(stats.clone());
     let (mut s_read, mut s_write) = tokio::io::split(stream);
+    let stream_rx = Arc::new(AtomicU64::new(0));
 
     let stats_u = stats.clone();
     let u = tokio::spawn(async move {
@@ -243,6 +295,7 @@ where
     });
 
     let stats_d = stats.clone();
+    let stream_rx_d = stream_rx.clone();
     let d = tokio::spawn(async move {
         let ok = match protocol {
             NodeProtocol::Gacl => {
@@ -276,10 +329,11 @@ where
                 ok
             }
             NodeProtocol::AnyTls => {
-                let n = protocol::io::copy_with_counter(
+                let n = copy_with_stream_counter(
                     &mut proxy_recv,
                     &mut s_write,
                     &stats_d.rx_bytes,
+                    &stream_rx_d,
                 )
                 .await;
                 let ok = !proxy_recv.anytls_dial_failed();
@@ -299,8 +353,8 @@ where
     let ok = if protocol == NodeProtocol::AnyTls {
         // AnyTLS `cmdFIN` closes the full stream (no half-close):
         // - If server closes first (`d` finishes), abort `u` immediately so the pooled TLS session returns.
-        // - If local app closes first (`u` finishes), keep draining `d` while bytes flow and abort after
-        //   5s of silence (matching `sing`'s `CopyConn` idle-close behavior for keep-alive sockets).
+        // - If local app closes first (`u` finishes), keep draining `d` while *this* stream receives
+        //   bytes and abort after 5s of silence on this stream (preventing stuck half-closed streams).
         let mut u = u;
         let mut d = d;
         tokio::select! {
@@ -309,12 +363,12 @@ where
                 d_res.unwrap_or(false)
             }
             _ = &mut u => {
-                let mut last_rx = stats.rx_bytes.load(Ordering::Relaxed);
+                let mut last_rx = stream_rx.load(Ordering::Relaxed);
                 loop {
                     match tokio::time::timeout(std::time::Duration::from_secs(5), &mut d).await {
                         Ok(d_res) => break d_res.unwrap_or(false),
                         Err(_) => {
-                            let cur_rx = stats.rx_bytes.load(Ordering::Relaxed);
+                            let cur_rx = stream_rx.load(Ordering::Relaxed);
                             if cur_rx == last_rx {
                                 d.abort();
                                 break true;
@@ -334,7 +388,6 @@ where
         }
         ok
     };
-    stats.active_tcp.fetch_sub(1, Ordering::Relaxed);
     if ok {
         Ok(())
     } else {

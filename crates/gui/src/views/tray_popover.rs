@@ -8,7 +8,7 @@ use crate::tray::{
 };
 use crate::widgets::{
     accent_chip_btn, aligned_row, chip_btn, elide_text, galley_center_y, hairline_divider, pill,
-    segmented_control, styled_input_exact,
+    rtt_color, segmented_control, styled_input_exact,
 };
 use crate::{ConnState, GameAccelApp, NavTab, ProbeState};
 use eframe::egui::{
@@ -284,12 +284,8 @@ impl GameAccelApp {
                                         let rtt = self.stats.rtt_ms.load(Ordering::Relaxed);
                                         let rtt_col = if rtt == 0 {
                                             p.text_muted
-                                        } else if rtt < 80 {
-                                            p.success_text
-                                        } else if rtt < 160 {
-                                            p.warn_text
                                         } else {
-                                            p.danger_text
+                                            rtt_color(rtt, p)
                                         };
                                         let rtt_txt = if rtt > 0 {
                                             format!("RTT {rtt}ms")
@@ -632,14 +628,7 @@ impl GameAccelApp {
                                                             ("测速…".to_string(), p.text_muted)
                                                         }
                                                         Some(ProbeState::Ok(ms)) => {
-                                                            let col = if *ms < 80 {
-                                                                p.success_text
-                                                            } else if *ms < 160 {
-                                                                p.warn_text
-                                                            } else {
-                                                                p.danger_text
-                                                            };
-                                                            (format!("{ms}ms"), col)
+                                                            (format!("{ms}ms"), rtt_color(*ms, p))
                                                         }
                                                         Some(ProbeState::Err(_)) => {
                                                             ("超时".to_string(), p.danger_text)
