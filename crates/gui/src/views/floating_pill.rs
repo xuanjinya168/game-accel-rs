@@ -302,26 +302,12 @@ impl GameAccelApp {
                             )
                         });
 
-                        // When the status LED is hidden, optically center the `[arrow + speed]`
-                        // block horizontally so left and right margins match exactly.
+                        // Fixed horizontal anchors in both normal and compact modes so the
+                        // arrows and speed digits never jitter horizontally as values fluctuate.
                         let (arrow_x, text_x) = if light_animated {
                             (rect.left() + 25.5, rect.left() + 33.5)
                         } else {
-                            let galley_ink_w = |g: &egui::Galley| {
-                                if g.mesh_bounds.is_positive() {
-                                    g.mesh_bounds.max.x
-                                } else {
-                                    g.size().x
-                                }
-                            };
-                            const ARROW_LEFT_INK: f32 = 2.6 + 0.675; // wing + half stroke
-                            const ARROW_TO_TEXT: f32 = 8.0;
-                            let max_text_w =
-                                galley_ink_w(&up_galley).max(galley_ink_w(&down_galley));
-                            let block_w = ARROW_LEFT_INK + ARROW_TO_TEXT + max_text_w;
-                            let left_margin = ((rect.width() - block_w) * 0.5).max(5.0);
-                            let ax = rect.left() + left_margin + ARROW_LEFT_INK;
-                            (ax, ax + ARROW_TO_TEXT)
+                            (rect.left() + 11.5, rect.left() + 19.0)
                         };
 
                         draw_arrow(painter, Pos2::new(arrow_x, up_y), true, up_tint);
