@@ -73,6 +73,11 @@ pub(crate) async fn run_anytls_server(opts: AnyTlsServerOptions) -> Result<()> {
     loop {
         let (tcp, remote) = listener.accept().await?;
         let _ = tcp.set_nodelay(true);
+        let sock = socket2::SockRef::from(&tcp);
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10));
+        let _ = sock.set_tcp_keepalive(&ka);
         let acceptor = acceptor.clone();
         let state = opts.state.clone();
         let panel_route = opts.panel_route.clone();

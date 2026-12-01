@@ -35,13 +35,23 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 const CLIENT_IDENT: &str = concat!("game-accel-rs/", env!("CARGO_PKG_VERSION"));
-const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_IDLE_SESSION: usize = 1;
+const MAX_IDLE_SESSIONS: usize = 16;
 const SYNACK_WATCH_TIMEOUT: Duration = Duration::from_secs(3);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+const UOT_FLOW_SAFETY_IDLE_TIMEOUT: Duration = Duration::from_secs(200);
 const STREAM_RX_QUEUE: usize = 128;
 const SESSION_TX_QUEUE: usize = 256;
+
+fn configure_tcp_keepalive(tcp: &TcpStream) {
+    let sock = socket2::SockRef::from(tcp);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock.set_tcp_keepalive(&ka);
+}
 
 #[derive(Debug)]
 enum WriteCmd {
@@ -110,6 +120,7 @@ impl AnyTlsSession {
             .await
             .with_context(|| format!("TCP 连接 {server_addr} 失败"))?;
         let _ = tcp.set_nodelay(true);
+        configure_tcp_keepalive(&tcp);
 
         let connector = TlsConnector::from(tls_config);
         let mut tls = connector
@@ -151,12 +162,28 @@ impl AnyTlsSession {
         });
 
         // Writer task owns TLS write half + stateful PaddingShaper.
+        // Selects on `closed_rx` so `session.close()` tears down the OS socket immediately
+        // even when `write_tx` is full or the peer stopped reading behind a dropped NAT entry.
         let writer_sess = session.clone();
         let writer_padding = padding.clone();
+        let mut writer_closed = session.closed_rx.clone();
         tokio::spawn(async move {
             let mut shaper = PaddingShaper::new(true);
             shaper.set_buffering(start_buffering);
-            while let Some(cmd) = write_rx.recv().await {
+            loop {
+                let cmd = tokio::select! {
+                    biased;
+                    _ = writer_closed.changed(), if !*writer_closed.borrow() => {
+                        if *writer_closed.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    c = write_rx.recv() => match c {
+                        Some(cmd) => cmd,
+                        None => break,
+                    }
+                };
                 let wire = match cmd {
                     WriteCmd::Control {
                         cmd,
@@ -185,7 +212,6 @@ impl AnyTlsSession {
                         combined
                     }
                     WriteCmd::Close => {
-                        let _ = tls_write.shutdown().await;
                         break;
                     }
                 };
@@ -207,16 +233,33 @@ impl AnyTlsSession {
                     }
                 }
             }
+            let _ = tokio::time::timeout(Duration::from_millis(200), tls_write.shutdown()).await;
             writer_sess.close();
         });
 
         // Reader task owns TLS read half and dispatches inbound AnyTLS frames.
+        // Selects on `closed_rx` so `session.close()` drops `tls_read` immediately instead of
+        // leaking a zombie Established TCP socket when the remote FIN was lost at a NAT.
         let reader_sess = session.clone();
         let reader_padding = padding.clone();
+        let mut reader_closed = session.closed_rx.clone();
         tokio::spawn(async move {
             let mut tls_read = tls_read;
             loop {
-                let (hdr, payload) = match read_frame(&mut tls_read).await {
+                if *reader_closed.borrow() {
+                    break;
+                }
+                let frame_res = tokio::select! {
+                    biased;
+                    _ = reader_closed.changed() => {
+                        if *reader_closed.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = read_frame(&mut tls_read) => res,
+                };
+                let (hdr, payload) = match frame_res {
                     Ok(frame) => frame,
                     Err(e) => {
                         debug!("anytls session {} read ended: {e}", reader_sess.seq);
@@ -554,9 +597,20 @@ impl Drop for StreamGuard {
             && !self.session.is_closed()
             && let Some(pool) = &self.session.idle_pool
         {
-            pool.lock()
-                .unwrap()
-                .insert(self.session.seq, (Instant::now(), self.session.clone()));
+            let evicted = {
+                let mut guard = pool.lock().unwrap();
+                guard.insert(self.session.seq, (Instant::now(), self.session.clone()));
+                let mut extra = Vec::new();
+                while guard.len() > MAX_IDLE_SESSIONS {
+                    if let Some((_, (_, oldest))) = guard.pop_first() {
+                        extra.push(oldest);
+                    }
+                }
+                extra
+            };
+            for sess in evicted {
+                sess.close();
+            }
         }
     }
 }
@@ -718,9 +772,14 @@ pub(crate) struct AnyTlsClient {
     idle_pool: IdlePool,
     all_sessions: AllSessions,
     control_session: Arc<AnyTlsSession>,
+    /// Shared multiplexed TLS session carrying all UoT v2 UDP/DNS logical streams
+    /// (`stream_id` per flow), avoiding per-DNS TCP+TLS handshakes and connection bursts.
+    uot_session: Mutex<Option<Arc<AnyTlsSession>>>,
+    uot_dial_lock: tokio::sync::Mutex<()>,
     rtt_ms: AtomicU64,
     closed: AtomicBool,
-    udp_flows: DashMap<u16, mpsc::Sender<(TargetAddr, Bytes)>>,
+    udp_flow_gen: AtomicU64,
+    udp_flows: DashMap<u16, (u64, mpsc::Sender<(TargetAddr, Bytes)>)>,
     _cleanup_task: AbortOnDrop,
 }
 
@@ -809,8 +868,11 @@ impl AnyTlsClient {
             idle_pool,
             all_sessions,
             control_session: control,
+            uot_session: Mutex::new(None),
+            uot_dial_lock: tokio::sync::Mutex::new(()),
             rtt_ms: AtomicU64::new(initial_rtt),
             closed: AtomicBool::new(false),
+            udp_flow_gen: AtomicU64::new(1),
             udp_flows: DashMap::new(),
             _cleanup_task: cleanup_task,
         });
@@ -850,6 +912,9 @@ impl AnyTlsClient {
             return;
         }
         self.udp_flows.clear();
+        if let Some(uot) = self.uot_session.lock().unwrap().take() {
+            uot.close();
+        }
         self.control_session.close();
         let sessions: Vec<Arc<AnyTlsSession>> = {
             let mut all = self.all_sessions.lock().unwrap();
@@ -913,6 +978,60 @@ impl AnyTlsClient {
         fresh.open_stream(target, true).await
     }
 
+    /// Open a multiplexed UoT v2 logical stream over the shared UoT TLS session (1-RTT,
+    /// zero per-query TCP+TLS handshake overhead; auto-redials transparently if closed).
+    async fn open_uot_stream(
+        &self,
+        target: &TargetAddr,
+    ) -> Result<(AnyTlsSendHalf, AnyTlsRecvHalf)> {
+        if self.is_closed() {
+            bail!("AnyTLS 客户端已关闭");
+        }
+        let existing = {
+            let guard = self.uot_session.lock().unwrap();
+            guard.as_ref().filter(|s| !s.is_closed()).cloned()
+        };
+        if let Some(sess) = existing {
+            match sess.open_stream(target, false).await {
+                Ok(pair) => return Ok(pair),
+                Err(_) => sess.close(),
+            }
+        }
+
+        let _dial_guard = self.uot_dial_lock.lock().await;
+        if self.is_closed() {
+            bail!("AnyTLS 客户端已关闭");
+        }
+        let recheck = {
+            let guard = self.uot_session.lock().unwrap();
+            guard.as_ref().filter(|s| !s.is_closed()).cloned()
+        };
+        let sess = if let Some(s) = recheck {
+            s
+        } else {
+            let seq = self.session_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let fresh = AnyTlsSession::dial(
+                seq,
+                self.server_addr,
+                self.server_name.clone(),
+                &self.token,
+                self.tls_config.clone(),
+                self.padding.clone(),
+                false,
+                None,
+                Some(self.all_sessions.clone()),
+            )
+            .await?;
+            self.all_sessions
+                .lock()
+                .unwrap()
+                .insert(seq, Arc::downgrade(&fresh));
+            *self.uot_session.lock().unwrap() = Some(fresh.clone());
+            fresh
+        };
+        sess.open_stream(target, false).await
+    }
+
     /// Non-blocking UDP send over sing-box UoT v2 (one dedicated Full-Cone UoT stream per `flow_id`).
     pub(crate) fn send_udp(
         self: &Arc<Self>,
@@ -924,23 +1043,27 @@ impl AnyTlsClient {
         if self.is_closed() {
             return false;
         }
-        if let Some(tx) = self.udp_flows.get(&flow_id).map(|e| e.clone()) {
-            match tx.try_send((dst.clone(), payload.clone())) {
+        if let Some(entry) = self.udp_flows.get(&flow_id).map(|e| (e.0, e.1.clone())) {
+            match entry.1.try_send((dst.clone(), payload.clone())) {
                 Ok(()) | Err(TrySendError::Full(_)) => return true,
                 Err(TrySendError::Closed(_)) => {
-                    self.udp_flows.remove(&flow_id);
+                    self.udp_flows
+                        .remove_if(&flow_id, |_, (gen_id, _)| *gen_id == entry.0);
                 }
             }
         }
 
+        let flow_gen = self.udp_flow_gen.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<(TargetAddr, Bytes)>(256);
         let _ = tx.try_send((dst, payload));
-        self.udp_flows.insert(flow_id, tx.clone());
+        // IMPORTANT: keep the ONLY `mpsc::Sender` inside `self.udp_flows` (never pass a
+        // clone into `run_uot_flow`) so `release_udp_flow` closes `rx` immediately!
+        self.udp_flows.insert(flow_id, (flow_gen, tx));
 
         let client = self.clone();
         let dispatch = udp_dispatch.clone();
         tokio::spawn(async move {
-            run_uot_flow(client, flow_id, tx, rx, dispatch).await;
+            run_uot_flow(client, flow_id, flow_gen, rx, dispatch).await;
         });
         true
     }
@@ -953,13 +1076,13 @@ impl AnyTlsClient {
 async fn run_uot_flow(
     client: Arc<AnyTlsClient>,
     flow_id: u16,
-    tx_ref: mpsc::Sender<(TargetAddr, Bytes)>,
+    flow_gen: u64,
     mut rx: mpsc::Receiver<(TargetAddr, Bytes)>,
     dispatch: UdpDispatchMap,
 ) {
     let magic = TargetAddr::Domain(UOT_V2_MAGIC_HOST.to_string(), 0);
-    let Ok((mut send, mut recv)) = client.open_stream(&magic).await else {
-        remove_udp_flow_if_same(&client, flow_id, &tx_ref);
+    let Ok((mut send, mut recv)) = client.open_uot_stream(&magic).await else {
+        remove_udp_flow_if_same(&client, flow_id, flow_gen);
         return;
     };
 
@@ -969,11 +1092,11 @@ async fn run_uot_flow(
         destination: zero_addr.clone(),
     };
     if req.write_to(&mut send).await.is_err() {
-        remove_udp_flow_if_same(&client, flow_id, &tx_ref);
+        remove_udp_flow_if_same(&client, flow_id, flow_gen);
         return;
     }
 
-    let rx_task = tokio::spawn(async move {
+    let mut rx_task = tokio::spawn(async move {
         while let Ok((addr, payload)) = read_uot_packet(&mut recv, false, &zero_addr).await {
             if let Some(flow_tx) = dispatch.get(&flow_id) {
                 let _ = flow_tx.try_send(UdpFrame {
@@ -989,27 +1112,34 @@ async fn run_uot_flow(
         }
     });
 
-    while let Some((dst, payload)) = rx.recv().await {
-        let Ok(pkt) = encode_uot_packet(false, &dst, &payload) else {
-            continue;
-        };
-        if send.write_all(&pkt).await.is_err() {
-            break;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut rx_task => break,
+            pkt_res = tokio::time::timeout(UOT_FLOW_SAFETY_IDLE_TIMEOUT, rx.recv()) => {
+                match pkt_res {
+                    Ok(Some((dst, payload))) => {
+                        let Ok(pkt) = encode_uot_packet(false, &dst, &payload) else {
+                            continue;
+                        };
+                        if send.write_all(&pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
         }
     }
     send.finish();
     rx_task.abort();
-    remove_udp_flow_if_same(&client, flow_id, &tx_ref);
+    remove_udp_flow_if_same(&client, flow_id, flow_gen);
 }
 
-fn remove_udp_flow_if_same(
-    client: &AnyTlsClient,
-    flow_id: u16,
-    tx_ref: &mpsc::Sender<(TargetAddr, Bytes)>,
-) {
+fn remove_udp_flow_if_same(client: &AnyTlsClient, flow_id: u16, flow_gen: u64) {
     client
         .udp_flows
-        .remove_if(&flow_id, |_, cur| cur.same_channel(tx_ref));
+        .remove_if(&flow_id, |_, (cur_gen, _)| *cur_gen == flow_gen);
 }
 
 pub(crate) fn parse_server_name(raw: &str, fallback_addr: SocketAddr) -> Result<ServerName<'static>> {

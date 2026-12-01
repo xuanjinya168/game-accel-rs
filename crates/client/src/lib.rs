@@ -1299,11 +1299,14 @@ mod tests {
         let expected_hash = password_sha256("anytls-client-e2e-pw");
         let accepted_tls = Arc::new(AtomicUsize::new(0));
         let accepted_bg = accepted_tls.clone();
+        let uot_fins = Arc::new(AtomicUsize::new(0));
+        let uot_fins_bg = uot_fins.clone();
 
         let srv_task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let accepted_bg = accepted_bg.clone();
+                let uot_fins_bg = uot_fins_bg.clone();
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         return;
@@ -1435,7 +1438,9 @@ mod tests {
                                 }
                             }
                             CMD_FIN => {
-                                streams.remove(&hdr.stream_id);
+                                if streams.remove(&hdr.stream_id).is_some() {
+                                    uot_fins_bg.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                             CMD_WASTE => {}
                             _ => {}
@@ -1541,25 +1546,30 @@ mod tests {
             accepted_tls.load(Ordering::Relaxed)
         );
 
-        // 3b. SOCKS5 UDP ASSOCIATE -> UoT v2 UDP echo
-        let mut ctrl = tokio::net::TcpStream::connect(free_port).await.unwrap();
-        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-        let mut greet = [0u8; 2];
-        ctrl.read_exact(&mut greet).await.unwrap();
-        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        let mut rep = [0u8; 10];
-        ctrl.read_exact(&mut rep).await.unwrap();
-        assert_eq!(rep[1], 0x00);
-        let udp_relay = SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7])),
-            u16::from_be_bytes([rep[8], rep[9]]),
-        );
-        let local_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        for msg in [b"anytls-udp-1", b"anytls-udp-2"] {
+        // 3b. Five concurrent SOCKS5 UDP ASSOCIATE sessions -> all multiplex over ONE shared
+        // UoT TLS session (zero per-flow TCP+TLS handshake bursts) and emit `cmdFIN` on close.
+        let tls_before_udp = accepted_tls.load(Ordering::Relaxed);
+        let fins_before_udp = uot_fins.load(Ordering::Relaxed);
+        let mut udp_ctrls = Vec::new();
+        for idx in 0..5usize {
+            let mut ctrl = tokio::net::TcpStream::connect(free_port).await.unwrap();
+            ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut greet = [0u8; 2];
+            ctrl.read_exact(&mut greet).await.unwrap();
+            ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            ctrl.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x00);
+            let udp_relay = SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7])),
+                u16::from_be_bytes([rep[8], rep[9]]),
+            );
+            let local_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let msg = format!("anytls-udp-{idx}");
             let mut pkt = vec![0x00, 0x00, 0x00, 0x01, 8, 8, 8, 8, 0, 53];
-            pkt.extend_from_slice(msg);
+            pkt.extend_from_slice(msg.as_bytes());
             local_udp.send_to(&pkt, udp_relay).await.unwrap();
             let mut rbuf = [0u8; 256];
             let (n, _) =
@@ -1567,8 +1577,27 @@ mod tests {
                     .await
                     .expect("AnyTLS UoT udp echo timeout")
                     .unwrap();
-            assert_eq!(&rbuf[10..n], msg);
+            assert_eq!(&rbuf[10..n], msg.as_bytes());
+            udp_ctrls.push((ctrl, local_udp));
         }
+        assert!(
+            accepted_tls.load(Ordering::Relaxed) <= tls_before_udp + 1,
+            "expected all 5 concurrent UoT flows to share 1 TLS session, before={tls_before_udp} after={}",
+            accepted_tls.load(Ordering::Relaxed)
+        );
+        // Drop all 5 UDP controls -> `release_udp_flow` MUST close `rx` and emit 5 `cmdFIN`s!
+        drop(udp_ctrls);
+        for _ in 0..40 {
+            if uot_fins.load(Ordering::Relaxed) >= fins_before_udp + 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            uot_fins.load(Ordering::Relaxed) >= fins_before_udp + 5,
+            "expected release_udp_flow to terminate all 5 UoT streams (no tx_ref leak), fins={}",
+            uot_fins.load(Ordering::Relaxed) - fins_before_udp
+        );
 
         let _ = shut_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), client_task).await;

@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 const TUN_UDP_IDLE_TIMEOUT_SECS: u64 = 180;
+const TUN_DNS_IDLE_TIMEOUT_SECS: u64 = 15;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -253,6 +254,7 @@ struct TunUdpSession {
     tunnel: Arc<TunnelSession>,
     tx_seq: AtomicU16,
     last_active: Arc<AtomicU64>,
+    idle_timeout_secs: AtomicU64,
     rx_task: JoinHandle<()>,
     stats: Arc<ClientStats>,
 }
@@ -273,6 +275,7 @@ impl Drop for TunUdpSession {
 struct TunDirectUdpSession {
     socket: Arc<tokio::net::UdpSocket>,
     last_active: Arc<AtomicU64>,
+    idle_timeout_secs: AtomicU64,
     rx_task: JoinHandle<()>,
 }
 
@@ -553,17 +556,17 @@ pub async fn run_tun_mode(
     let reaper_flows = tun_flow_ids.clone();
     let reaper_direct = direct_flow_ids.clone();
     let reaper_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
             let now = now_secs();
             reaper_flows.retain(|_, session| {
                 now.saturating_sub(session.last_active.load(Ordering::Relaxed))
-                    < TUN_UDP_IDLE_TIMEOUT_SECS
+                    < session.idle_timeout_secs.load(Ordering::Relaxed)
             });
             reaper_direct.retain(|_, session| {
                 now.saturating_sub(session.last_active.load(Ordering::Relaxed))
-                    < TUN_UDP_IDLE_TIMEOUT_SECS
+                    < session.idle_timeout_secs.load(Ordering::Relaxed)
             });
         }
     });
@@ -604,9 +607,17 @@ pub async fn run_tun_mode(
                 };
 
             if let Some((actual_dst, spoof_reply_src)) = direct_target {
+                let direct_idle_secs = if actual_dst.port() == 53 {
+                    TUN_DNS_IDLE_TIMEOUT_SECS
+                } else {
+                    TUN_UDP_IDLE_TIMEOUT_SECS
+                };
                 let direct_key = (local_src, spoof_reply_src);
                 let d_session = if let Some(existing) = direct_map.get(&direct_key) {
                     existing.last_active.store(now, Ordering::Relaxed);
+                    existing
+                        .idle_timeout_secs
+                        .fetch_max(direct_idle_secs, Ordering::Relaxed);
                     existing.clone()
                 } else {
                     let sock = match router_udp.dialer.bind_udp_v4() {
@@ -648,6 +659,11 @@ pub async fn run_tun_mode(
                     let session = Arc::new(TunDirectUdpSession {
                         socket: sock,
                         last_active,
+                        idle_timeout_secs: AtomicU64::new(if actual_dst.port() == 53 {
+                            TUN_DNS_IDLE_TIMEOUT_SECS
+                        } else {
+                            TUN_UDP_IDLE_TIMEOUT_SECS
+                        }),
                         rx_task: rx_handle,
                     });
                     direct_map.insert(direct_key, session.clone());
@@ -672,9 +688,17 @@ pub async fn run_tun_mode(
             };
             let flow_key = (local_src, slot);
 
+            let flow_idle_secs = if remote_dst.port() == 53 {
+                TUN_DNS_IDLE_TIMEOUT_SECS
+            } else {
+                TUN_UDP_IDLE_TIMEOUT_SECS
+            };
             let session = match flow_map.get(&flow_key).map(|e| e.clone()) {
                 Some(existing) if Arc::ptr_eq(&existing.tunnel, tunnel_udp) => {
                     existing.last_active.store(now, Ordering::Relaxed);
+                    existing
+                        .idle_timeout_secs
+                        .fetch_max(flow_idle_secs, Ordering::Relaxed);
                     existing
                 }
                 stale => {
@@ -721,6 +745,7 @@ pub async fn run_tun_mode(
                         tunnel: tunnel_udp.clone(),
                         tx_seq: AtomicU16::new(0),
                         last_active,
+                        idle_timeout_secs: AtomicU64::new(flow_idle_secs),
                         rx_task: rx_handle,
                         stats: stats_tx.clone(),
                     });
