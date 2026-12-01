@@ -101,6 +101,18 @@ impl Updater {
         }
     }
 
+    /// Trigger an immediate update check (e.g. when the user toggles auto-check from Off to On)
+    /// and push out the next periodic background check so it doesn't double-fire.
+    pub fn trigger_check_now(&mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context) {
+        self.next_auto_check = Instant::now() + AUTO_CHECK_INTERVAL;
+        if matches!(
+            self.status(),
+            UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Failed(_)
+        ) {
+            self.check(rt, ctx, false);
+        }
+    }
+
     /// Query GitHub for the latest release. `silent` checks don't surface network errors.
     pub fn check(&self, rt: &tokio::runtime::Runtime, ctx: &egui::Context, silent: bool) {
         if self.status().is_busy() {

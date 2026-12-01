@@ -433,6 +433,10 @@ impl GameAccelApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icons::pill_toggle(ui, &mut self.cfg.auto_check_update, p).changed() {
                             save_config(&self.cfg);
+                            if self.cfg.auto_check_update {
+                                let rt = self.rt.clone();
+                                self.updater.trigger_check_now(&rt, ctx);
+                            }
                         }
                     });
                 });
