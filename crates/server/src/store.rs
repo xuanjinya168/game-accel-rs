@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkRecord {
@@ -245,20 +245,30 @@ impl AppState {
             cfg.udp_port = params.udp_port;
             cfg.tcp_port = params.tcp_port.filter(|&p| p > 0);
             cfg.insecure = params.insecure;
-            if let Some(pass) = params.initial_panel_pass
-                && !pass.is_empty()
+            // The initial password only seeds a brand-new data file. Re-applying it on every
+            // start would silently revert passwords changed in the panel (reset via `gacl` menu).
+            if params
+                .initial_panel_pass
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
             {
-                cfg.admin_pass = hash_password(&pass);
+                warn!(
+                    "ignoring initial panel password: {:?} already exists (it only applies on first \
+                     init; reset the password with the `gacl` menu instead)",
+                    params.data_path
+                );
             }
             if !cfg.admin_pass.starts_with(PBKDF2_PREFIX) {
                 cfg.admin_pass = hash_password(&cfg.admin_pass);
             }
             (cfg, None)
         } else {
-            let admin_pass = params
-                .initial_panel_pass
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| generate_random_str(12));
+            // Only surface the password when we generated it; never echo a user-supplied one.
+            let (admin_pass, generated) =
+                match params.initial_panel_pass.filter(|s| !s.is_empty()) {
+                    Some(p) => (p, false),
+                    None => (generate_random_str(12), true),
+                };
             let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
             let default_link = LinkRecord {
                 id: format!("lnk-{}", generate_random_str(8).to_lowercase()),
@@ -283,7 +293,7 @@ impl AppState {
                 access_log_enabled: true,
                 links: vec![default_link],
             };
-            (cfg, Some(admin_pass))
+            (cfg, generated.then_some(admin_pass))
         };
 
         let live = DashMap::new();
@@ -319,17 +329,35 @@ impl AppState {
     fn write_snapshot_unlocked(&self, snapshot: &PanelConfig) -> Result<()> {
         if let Some(parent) = self.data_path.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.exists()
         {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let tmp = self.data_path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(snapshot)?;
-        std::fs::write(&tmp, text)?;
+        // Link tokens are stored in plaintext: create the file as 0600 from the start instead of
+        // writing it world-readable and tightening permissions afterwards.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            // `mode` only applies on create; fix a leftover tmp from an older version.
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            f.write_all(text.as_bytes())?;
         }
+        #[cfg(not(unix))]
+        std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &self.data_path)?;
         Ok(())
     }
@@ -1124,6 +1152,48 @@ mod tests {
         state.record_login_result(ip, true);
         assert!(state.check_login_throttle(ip).is_ok());
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn initial_panel_pass_only_seeds_new_data_file_and_is_never_echoed() {
+        let path = temp_data_path("init_pass");
+        let params = |pass: Option<&str>| InitParams {
+            data_path: path.clone(),
+            public_host: "1.2.3.4".to_string(),
+            udp_port: 8443,
+            tcp_port: None,
+            sni: "example.com".to_string(),
+            insecure: false,
+            seed_token: "seed-tok-init".to_string(),
+            initial_panel_pass: pass.map(str::to_string),
+        };
+
+        // First init with a supplied password: used, but not returned for logging.
+        let (state, gen_pass) = AppState::load_or_init(params(Some("firstPass1"))).unwrap();
+        assert!(gen_pass.is_none(), "user-supplied password must not be echoed");
+        assert!(state.verify_login("admin", "firstPass1").is_some());
+        state.update_admin_password("firstPass1", "changedInPanel2").unwrap();
+        drop(state);
+
+        // Restart with the same (stale) flag: must NOT revert the panel-changed password.
+        let (state, gen_pass) = AppState::load_or_init(params(Some("firstPass1"))).unwrap();
+        assert!(gen_pass.is_none());
+        assert!(state.verify_login("admin", "firstPass1").is_none());
+        assert!(state.verify_login("admin", "changedInPanel2").is_some());
+        assert!(state.authenticate_token("seed-tok-init").is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "data file holds plaintext tokens");
+        }
+        let _ = std::fs::remove_file(&path);
+
+        // Fresh init without a password: random one is generated and returned once.
+        let (_state, gen_pass) = AppState::load_or_init(params(None)).unwrap();
+        assert!(gen_pass.is_some_and(|p| p.len() == 12));
         let _ = std::fs::remove_file(&path);
     }
 

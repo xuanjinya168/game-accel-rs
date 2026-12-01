@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/gui"]
 
 [workspace.package]
-version = "0.4.6"
+version = "0.4.7"
 edition = "2024"
 
 [workspace.dependencies]
@@ -17,7 +17,7 @@ anyhow = "1"
 axum = "0.8"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 futures-util = "0.3"

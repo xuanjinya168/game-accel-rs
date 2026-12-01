@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use server::{ServerOptions, run_server};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use tracing::warn;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -30,12 +32,15 @@ struct Args {
     #[arg(long, default_value = "/etc/game-accel/data.json")]
     data_file: PathBuf,
 
-    /// Initial link token used when data-file does not yet exist
-    #[arg(short, long, default_value = "dev-secret-token")]
-    token: String,
+    /// Initial link token, only used when data-file does not exist yet (random if omitted).
+    /// Prefer the `GACL_TOKEN` env var (e.g. via a 0600 systemd `EnvironmentFile`):
+    /// command-line arguments are visible to every local user through `ps`.
+    #[arg(short, long, env = "GACL_TOKEN", hide_env_values = true)]
+    token: Option<String>,
 
-    /// Optional initial admin password override for Web Panel
-    #[arg(long)]
+    /// Initial Web Panel admin password, only used when data-file does not exist yet
+    /// (random if omitted). Prefer the `GACL_PANEL_PASS` env var for the same reason.
+    #[arg(long, env = "GACL_PANEL_PASS", hide_env_values = true)]
     panel_pass: Option<String>,
 
     /// Public IP or domain embedded into generated gacl:// links
@@ -77,7 +82,16 @@ async fn main() -> Result<()> {
         .init();
 
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let args = Args::from_arg_matches(&matches)?;
+    for (id, flag) in [("token", "--token"), ("panel_pass", "--panel-pass")] {
+        if matches.value_source(id) == Some(ValueSource::CommandLine) {
+            warn!(
+                "{flag} was passed on the command line, which every local user can read via `ps`; \
+                 use the GACL_TOKEN / GACL_PANEL_PASS env vars (0600 EnvironmentFile) instead"
+            );
+        }
+    }
 
     let tcp_listen = if args.tcp_listen.eq_ignore_ascii_case("none")
         || args.tcp_listen.trim().is_empty()

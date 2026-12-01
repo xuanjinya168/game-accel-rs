@@ -50,7 +50,10 @@ pub struct ServerOptions {
     pub tcp_fallback: Option<SocketAddr>,
     pub panel_listen: String,
     pub data_file: PathBuf,
-    pub token: String,
+    /// Seed token for the default link, used only when `data_file` does not exist yet
+    /// (`None` = generate a random one).
+    pub token: Option<String>,
+    /// Initial admin password, used only when `data_file` does not exist yet.
     pub panel_pass: Option<String>,
     pub public_host: String,
     pub sni: String,
@@ -225,7 +228,11 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
 
     let (state, generated_pass) = AppState::load_or_init(InitParams {
         data_path: opts.data_file.clone(),
-        seed_token: opts.token.clone(),
+        seed_token: opts
+            .token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| crate::crypto::generate_random_str(24)),
         public_host: opts.public_host.clone(),
         udp_port: opts.listen.port(),
         tcp_port: opts.tcp_listen.map(|a| a.port()),

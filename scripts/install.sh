@@ -541,9 +541,9 @@ PY
 reset_pass() {
   read -r -p "请输入新的管理后台密码（至少6位）: " NEW_PASS
   [[ ${#NEW_PASS} -ge 6 ]] || { echo "密码长度至少 6 位"; exit 1; }
-  python3 - "$DATA_FILE" "$NEW_PASS" <<'PY'
-import json, sys
-p, new_pass = sys.argv[1], sys.argv[2]
+  GACL_NEW_PASS="$NEW_PASS" python3 - "$DATA_FILE" <<'PY'
+import json, os, sys
+p, new_pass = sys.argv[1], os.environ["GACL_NEW_PASS"]
 d = json.load(open(p))
 d["admin_pass"] = new_pass
 open(p, "w").write(json.dumps(d, indent=2, ensure_ascii=False))
@@ -590,6 +590,7 @@ main() {
   install_binary
   tune_kernel_udp
   mkdir -p "$DATA_DIR"
+  chmod 700 "$DATA_DIR"
 
   DEFAULT_IP="$(detect_public_ip)"
   DEFAULT_UDP="8443"
@@ -666,9 +667,34 @@ main() {
   fi
 
   SEED_TOKEN="${GACL_TOKEN:-$(rand_str 24)}"
-  PANEL_PASS_ARG=""
-  if [[ -n "${GACL_PANEL_PASS:-}" ]]; then
-    PANEL_PASS_ARG="--panel-pass ${GACL_PANEL_PASS}"
+
+  # Secrets never go on the ExecStart line (world-readable via `ps` and the unit file):
+  # they live in a root-only 0600 EnvironmentFile and only seed a brand-new data.json.
+  ENV_FILE="${DATA_DIR}/server.env"
+  (
+    umask 077
+    {
+      echo "# 仅在 data.json 尚不存在时用于初始化；之后链接 Token 与面板密码均以 data.json 为准"
+      echo "GACL_TOKEN=${SEED_TOKEN}"
+      if [[ -n "${GACL_PANEL_PASS:-}" ]]; then
+        esc_pass="${GACL_PANEL_PASS//\\/\\\\}"
+        esc_pass="${esc_pass//\"/\\\"}"
+        echo "GACL_PANEL_PASS=\"${esc_pass}\""
+      fi
+    } >"$ENV_FILE"
+  )
+  chmod 600 "$ENV_FILE"
+
+  # Re-running the installer with GACL_PANEL_PASS on an existing install resets the password
+  # explicitly (the server itself only applies it on first init).
+  if [[ -f "$DATA_FILE" && -n "${GACL_PANEL_PASS:-}" ]]; then
+    GACL_NEW_PASS="$GACL_PANEL_PASS" python3 - "$DATA_FILE" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["admin_pass"] = os.environ["GACL_NEW_PASS"]
+open(p, "w").write(json.dumps(d, indent=2, ensure_ascii=False))
+PY
   fi
 
   cat >"$SERVICE_FILE" <<EOF
@@ -679,7 +705,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_PATH} --listen 0.0.0.0:${UDP_PORT} ${TCP_ARGS} --panel-listen 127.0.0.1:${PANEL_PORT} --data-file ${DATA_FILE} --public-host ${PUBLIC_HOST} --sni ${SNI_DOMAIN} --token ${SEED_TOKEN} ${PANEL_PASS_ARG} ${CERT_ARGS} ${MASQ_ARGS}
+EnvironmentFile=-${ENV_FILE}
+ExecStart=${BIN_PATH} --listen 0.0.0.0:${UDP_PORT} ${TCP_ARGS} --panel-listen 127.0.0.1:${PANEL_PORT} --data-file ${DATA_FILE} --public-host ${PUBLIC_HOST} --sni ${SNI_DOMAIN} ${CERT_ARGS} ${MASQ_ARGS}
 Restart=always
 RestartSec=3
 LimitNOFILE=65535

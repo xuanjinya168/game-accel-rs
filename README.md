@@ -15,7 +15,7 @@
 - **Full Cone NAT (NAT1)**：按 `flow_id` 同步创建独立 UDP Socket（并发首包无竞态），支持 60s 空闲回收。
 - **零延迟 TCP 转发与主域名日志**：反向管道 `s2c` 在连接建立后立即启动（SSH / 服务端先发包协议零阻塞），前向首包异步嗅探 TLS SNI / HTTP Host 提取主域名，内存环形缓冲 + 10MB 轮转落盘 `access.log`。
 - **内置 Web 管理面板**：Axum 驱动的单二进制面板，默认仅绑定 `127.0.0.1:9090`（公网不暴露明文管理端口），连入已鉴权隧道后直接访问 `http://panel.gacl.local`（代理模式）或 `http://198.18.0.1`（TUN 模式）即可管理多链路、配额/到期、访问日志与 `/sub/{token}` 订阅。
-- **鉴权与存储安全**：管理员密码采用加盐 PBKDF2-HMAC-SHA256 哈希落盘（自动迁移旧明文配置），Token 与密码比对使用定长 SHA-256 常量时间比较；HTTPS 反代下自动附带 `Secure` Cookie 属性，配置文件在 Linux 下设为 `0600` 权限。
+- **鉴权与存储安全**：管理员密码采用加盐 PBKDF2-HMAC-SHA256 哈希落盘（自动迁移旧明文配置），Token 与密码比对使用定长 SHA-256 常量时间比较；HTTPS 反代下自动附带 `Secure` Cookie 属性，配置文件在 Linux 下设为 `0600` 权限。初始 Token / 面板密码通过 `GACL_TOKEN` / `GACL_PANEL_PASS` 环境变量（安装脚本写入 `0600` 的 `/etc/game-accel/server.env`）传入，不出现在启动命令里（避免被 `ps` 看到），且只在首次初始化 `data.json` 时生效。
 
 ### 3. 客户端内核与 Windows 桌面端 (`crates/client`, `crates/gui`)
 - **三种代理模式**：

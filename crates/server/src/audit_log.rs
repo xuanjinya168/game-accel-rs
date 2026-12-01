@@ -66,11 +66,15 @@ impl AccessLogService {
                                 let old = log_path.with_extension("log.old");
                                 let _ = std::fs::rename(&log_path, old);
                             }
-                            if let Ok(mut f) = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&log_path)
+                            let mut open_opts = OpenOptions::new();
+                            open_opts.create(true).append(true);
+                            // Client IPs + visited domains: keep the log owner-only.
+                            #[cfg(unix)]
                             {
+                                use std::os::unix::fs::OpenOptionsExt;
+                                open_opts.mode(0o600);
+                            }
+                            if let Ok(mut f) = open_opts.open(&log_path) {
                                 let _ = writeln!(f, "{line}");
                             }
                         }
