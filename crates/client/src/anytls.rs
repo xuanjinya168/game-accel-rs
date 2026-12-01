@@ -35,8 +35,8 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 const CLIENT_IDENT: &str = concat!("game-accel-rs/", env!("CARGO_PKG_VERSION"));
-const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
-const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const MIN_IDLE_SESSION: usize = 1;
 const MAX_IDLE_SESSIONS: usize = 16;
 const SYNACK_WATCH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -162,8 +162,9 @@ impl AnyTlsSession {
         });
 
         // Writer task owns TLS write half + stateful PaddingShaper.
-        // Selects on `closed_rx` so `session.close()` tears down the OS socket immediately
-        // even when `write_tx` is full or the peer stopped reading behind a dropped NAT entry.
+        // Watches `closed_rx` both while idle AND while blocked in a socket write, so
+        // `session.close()` always ends this task (and frees the OS socket) even if `write_tx`
+        // was full when `close()` ran and its `WriteCmd::Close` could not be enqueued.
         let writer_sess = session.clone();
         let writer_padding = padding.clone();
         let mut writer_closed = session.closed_rx.clone();
@@ -171,14 +172,12 @@ impl AnyTlsSession {
             let mut shaper = PaddingShaper::new(true);
             shaper.set_buffering(start_buffering);
             loop {
+                if *writer_closed.borrow() {
+                    break;
+                }
                 let cmd = tokio::select! {
                     biased;
-                    _ = writer_closed.changed(), if !*writer_closed.borrow() => {
-                        if *writer_closed.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
+                    _ = writer_closed.changed() => break,
                     c = write_rx.recv() => match c {
                         Some(cmd) => cmd,
                         None => break,
@@ -220,14 +219,22 @@ impl AnyTlsSession {
                     let pf = writer_padding.read().expect("padding read lock");
                     shaper.shape_write(&wire, &pf)
                 };
-                for rec in records {
-                    if let Err(e) = tls_write.write_all(&rec).await {
+                let write_res = tokio::select! {
+                    biased;
+                    _ = writer_closed.changed() => None,
+                    r = async {
+                        for rec in &records {
+                            tls_write.write_all(rec).await?;
+                            tls_write.flush().await?;
+                        }
+                        Ok::<(), io::Error>(())
+                    } => Some(r),
+                };
+                match write_res {
+                    None => break,
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
                         debug!("anytls writer failed on session {}: {e}", writer_sess.seq);
-                        writer_sess.close();
-                        return;
-                    }
-                    if let Err(e) = tls_write.flush().await {
-                        debug!("anytls flush failed on session {}: {e}", writer_sess.seq);
                         writer_sess.close();
                         return;
                     }
@@ -1183,4 +1190,98 @@ pub(crate) async fn probe_anytls_rtt(
     tokio::time::timeout(Duration::from_secs(4), fut)
         .await
         .context("测速超时 (>4s)")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::AsyncReadExt;
+    use tokio_rustls::TlsAcceptor;
+
+    /// `close()` must end the writer task and release the OS socket even when the write queue
+    /// is full (so `WriteCmd::Close` cannot be enqueued) and the writer is blocked on a peer
+    /// that stopped reading.
+    #[tokio::test]
+    async fn close_releases_socket_even_when_write_queue_is_full() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let srv_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (resume_tx, resume_rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            // Stop reading until told to, so the client's socket buffers and queue fill up.
+            let _ = resume_rx.await;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match tls.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let sess = AnyTlsSession::dial(
+            1,
+            addr,
+            ServerName::try_from("localhost").unwrap(),
+            "pw",
+            Arc::new(build_rustls_client_config(true, None)),
+            Arc::new(RwLock::new(PaddingFactory::default_scheme())),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Fill kernel socket buffers until the writer blocks, then fill the 256-slot queue.
+        let chunk = Bytes::from(vec![0x5au8; 60 * 1024]);
+        let fill_queue = || {
+            for _ in 0..20_000 {
+                match sess.write_tx.try_send(WriteCmd::Data {
+                    stream_id: 1,
+                    data: chunk.clone(),
+                }) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => return true,
+                    Err(TrySendError::Closed(_)) => panic!("writer closed early"),
+                }
+            }
+            false
+        };
+        let mut full = false;
+        for _ in 0..200 {
+            if fill_queue() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if fill_queue() {
+                    full = true;
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(full, "write queue never filled up");
+        assert!(sess.write_tx.capacity() == 0, "writer is not blocked");
+
+        sess.close();
+        // Let the peer read again: it drains what is already in flight and must then see EOF.
+        // Before the fix the writer kept draining the queue and then waited forever.
+        let _ = resume_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("socket was not released after close() with a full write queue")
+            .unwrap();
+    }
 }
