@@ -96,9 +96,11 @@ impl DirectDialer {
         .await
     }
 
-    /// Unconnected IPv4 UDP socket for direct traffic, pinned like `connect_tcp`.
+    /// Unconnected IPv4 UDP socket for direct traffic, pinned like `connect_tcp` and configured
+    /// with `SIO_UDP_CONNRESET = FALSE` on Windows so ICMP Port Unreachable never poisons it.
     pub fn bind_udp_v4(&self) -> io::Result<UdpSocket> {
         let std_sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
+        protocol::udp::disable_udp_connreset(&std_sock)?;
         std_sock.set_nonblocking(true)?;
         if let Some(idx) = self.interface() {
             pin_v4(&std_sock, idx)?;

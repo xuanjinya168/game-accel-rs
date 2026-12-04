@@ -148,6 +148,8 @@ pub(crate) struct GameAccelApp {
     pub(crate) last_error: Option<String>,
     pub(crate) toast: Option<(String, Instant)>,
     pub(crate) reconnect: ReconnectPolicy,
+    /// Default-route watcher active only while a reconnect waits in backoff.
+    pub(crate) net_watch: Option<(Instant, client::netwatch::NetChangeDetector)>,
     pub(crate) pending_mode_reconnect: Option<Instant>,
     pub(crate) session_id: u64,
     /// Live split-routing mode shared with the running session (no reconnect needed).
@@ -285,6 +287,7 @@ impl GameAccelApp {
             last_error: None,
             toast: None,
             reconnect: ReconnectPolicy::default(),
+            net_watch: None,
             pending_mode_reconnect: None,
             session_id: 0,
             telemetry: TelemetrySeries::new(),

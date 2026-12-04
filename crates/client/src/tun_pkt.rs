@@ -307,6 +307,7 @@ fn parse_udp_datagram(src_ip: IpAddr, dst_ip: IpAddr, udp: &[u8]) -> TunIngressP
 /// Build one or more IP packets carrying a UDP datagram from `src` to `dst`, automatically
 /// fragmenting IPv4 packets when `20 + 8 + payload.len() > mtu` so replies larger than
 /// `TUN_MTU` are cleanly reassembled by Windows and delivered to the app / Hyper-V VM.
+#[cfg(test)]
 pub(crate) fn build_udp_ip_packets(
     payload: &[u8],
     src: SocketAddr,
@@ -314,11 +315,56 @@ pub(crate) fn build_udp_ip_packets(
     mtu: usize,
     next_ident: &AtomicU16,
 ) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    build_udp_ip_packets_into(payload, src, dst, mtu, next_ident, &mut out);
+    out
+}
+
+/// Same as [`build_udp_ip_packets`] but appends into a caller-owned (reusable) `out` vector.
+///
+/// Unfragmented IPv4 fast path: exactly one heap allocation of `20 + 8 + payload.len()` bytes;
+/// the IPv4 header, UDP header and payload are written straight into it and the UDP checksum
+/// is computed in place (no intermediate UDP buffer, no extra copies).
+pub(crate) fn build_udp_ip_packets_into(
+    payload: &[u8],
+    src: SocketAddr,
+    dst: SocketAddr,
+    mtu: usize,
+    next_ident: &AtomicU16,
+    out: &mut Vec<Vec<u8>>,
+) {
     let Some(udp_len_u16) = u16::try_from(UDP_HEADER_LEN + payload.len()).ok() else {
-        return Vec::new();
+        return;
     };
     match (src, dst) {
         (SocketAddr::V4(src_v4), SocketAddr::V4(dst_v4)) => {
+            let eff_mtu = mtu.max(68);
+            let ip_total = IPV4_MIN_HEADER + udp_len_u16 as usize;
+            if ip_total <= eff_mtu {
+                let ident = next_ident.fetch_add(1, Ordering::Relaxed);
+                let mut pkt = Vec::with_capacity(ip_total);
+                write_ipv4_header(
+                    &mut pkt,
+                    ip_total as u16,
+                    ident,
+                    0,
+                    64,
+                    PROTO_UDP,
+                    *src_v4.ip(),
+                    *dst_v4.ip(),
+                );
+                pkt.extend_from_slice(&src_v4.port().to_be_bytes());
+                pkt.extend_from_slice(&dst_v4.port().to_be_bytes());
+                pkt.extend_from_slice(&udp_len_u16.to_be_bytes());
+                pkt.extend_from_slice(&[0, 0]); // checksum placeholder
+                pkt.extend_from_slice(payload);
+                let csum = udp_v4_checksum(*src_v4.ip(), *dst_v4.ip(), &pkt[IPV4_MIN_HEADER..]);
+                pkt[IPV4_MIN_HEADER + 6..IPV4_MIN_HEADER + 8].copy_from_slice(&csum.to_be_bytes());
+                out.push(pkt);
+                return;
+            }
+
+            // Fragmented slow path (reply larger than the TUN MTU).
             let mut udp = Vec::with_capacity(udp_len_u16 as usize);
             udp.extend_from_slice(&src_v4.port().to_be_bytes());
             udp.extend_from_slice(&dst_v4.port().to_be_bytes());
@@ -330,28 +376,11 @@ pub(crate) fn build_udp_ip_packets(
             udp[6..8].copy_from_slice(&csum.to_be_bytes());
 
             let ident = next_ident.fetch_add(1, Ordering::Relaxed);
-            let eff_mtu = mtu.max(68);
-            if IPV4_MIN_HEADER + udp.len() <= eff_mtu {
-                let mut pkt = Vec::with_capacity(IPV4_MIN_HEADER + udp.len());
-                write_ipv4_header(
-                    &mut pkt,
-                    (IPV4_MIN_HEADER + udp.len()) as u16,
-                    ident,
-                    0,
-                    64,
-                    PROTO_UDP,
-                    *src_v4.ip(),
-                    *dst_v4.ip(),
-                );
-                pkt.extend_from_slice(&udp);
-                return vec![pkt];
-            }
-
             let max_chunk = ((eff_mtu - IPV4_MIN_HEADER) / 8) * 8;
             if max_chunk == 0 {
-                return Vec::new();
+                return;
             }
-            let mut out = Vec::with_capacity(udp.len().div_ceil(max_chunk));
+            out.reserve(udp.len().div_ceil(max_chunk));
             let mut offset = 0usize;
             while offset < udp.len() {
                 let chunk_len = (udp.len() - offset).min(max_chunk);
@@ -372,30 +401,26 @@ pub(crate) fn build_udp_ip_packets(
                 out.push(pkt);
                 offset += chunk_len;
             }
-            out
         }
         (SocketAddr::V6(src_v6), SocketAddr::V6(dst_v6)) => {
-            let mut udp = Vec::with_capacity(udp_len_u16 as usize);
-            udp.extend_from_slice(&src_v6.port().to_be_bytes());
-            udp.extend_from_slice(&dst_v6.port().to_be_bytes());
-            udp.extend_from_slice(&udp_len_u16.to_be_bytes());
-            udp.extend_from_slice(&[0, 0]);
-            udp.extend_from_slice(payload);
-
-            let csum = udp_v6_checksum(*src_v6.ip(), *dst_v6.ip(), &udp);
-            udp[6..8].copy_from_slice(&csum.to_be_bytes());
-
-            let mut pkt = Vec::with_capacity(IPV6_HEADER_LEN + udp.len());
+            let mut pkt = Vec::with_capacity(IPV6_HEADER_LEN + udp_len_u16 as usize);
             pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]); // version=6, TC=0, flow=0
             pkt.extend_from_slice(&udp_len_u16.to_be_bytes());
             pkt.push(PROTO_UDP);
             pkt.push(64); // hop limit
             pkt.extend_from_slice(&src_v6.ip().octets());
             pkt.extend_from_slice(&dst_v6.ip().octets());
-            pkt.extend_from_slice(&udp);
-            vec![pkt]
+            pkt.extend_from_slice(&src_v6.port().to_be_bytes());
+            pkt.extend_from_slice(&dst_v6.port().to_be_bytes());
+            pkt.extend_from_slice(&udp_len_u16.to_be_bytes());
+            pkt.extend_from_slice(&[0, 0]);
+            pkt.extend_from_slice(payload);
+
+            let csum = udp_v6_checksum(*src_v6.ip(), *dst_v6.ip(), &pkt[IPV6_HEADER_LEN..]);
+            pkt[IPV6_HEADER_LEN + 6..IPV6_HEADER_LEN + 8].copy_from_slice(&csum.to_be_bytes());
+            out.push(pkt);
         }
-        _ => Vec::new(),
+        _ => {}
     }
 }
 
@@ -488,6 +513,33 @@ mod tests {
             parser.parse(&pkts[0]),
             TunIngressPacket::Udp { payload, src, dst }
         );
+    }
+
+    #[test]
+    fn unfragmented_fast_path_writes_valid_udp_checksum_in_place() {
+        let ident = AtomicU16::new(7);
+        let src: SocketAddr = "1.2.3.4:5000".parse().unwrap();
+        let dst: SocketAddr = "10.0.88.2:6000".parse().unwrap();
+        // Odd length exercises the trailing-byte checksum branch.
+        let payload: Vec<u8> = (0..333u32).map(|i| (i * 7) as u8).collect();
+        let mut out = Vec::new();
+        build_udp_ip_packets_into(&payload, src, dst, 1400, &ident, &mut out);
+        assert_eq!(out.len(), 1);
+        let pkt = &out[0];
+        assert_eq!(pkt.len(), IPV4_MIN_HEADER + UDP_HEADER_LEN + payload.len());
+        assert_eq!(finalize_checksum(checksum_add(0, &pkt[..20])), 0);
+        let udp = &pkt[IPV4_MIN_HEADER..];
+        let mut acc = checksum_add(0, &[1, 2, 3, 4]);
+        acc = checksum_add(acc, &[10, 0, 88, 2]);
+        acc += PROTO_UDP as u32;
+        acc += udp.len() as u32;
+        acc = checksum_add(acc, udp);
+        assert_eq!(finalize_checksum(acc), 0, "UDP checksum must verify");
+        assert_eq!(&pkt[IPV4_MIN_HEADER + UDP_HEADER_LEN..], &payload[..]);
+
+        // The reusable output vector appends packets without reallocating per call.
+        build_udp_ip_packets_into(b"x", src, dst, 1400, &ident, &mut out);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

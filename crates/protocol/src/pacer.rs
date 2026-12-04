@@ -14,6 +14,18 @@ const ADAPTIVE_HOLD_DURATION: Duration = Duration::from_secs(15);
 const MIN_LOST_PACKETS_TO_TRIGGER: u64 = 2;
 const LOSS_RATIO_THRESHOLD: f64 = 0.005; // 0.5%
 const PACER_QUEUE_CAP: usize = 2048;
+/// A duplicate that is already this late (e.g. after the runtime / link stalled) is worthless
+/// for a game tick and would only crowd fresh packets out of the 128 KB datagram queue.
+const STALE_DUP_THRESHOLD: Duration = Duration::from_millis(25);
+/// Max duplicates emitted per flush, so a post-stall backlog can never burst into the queue.
+const MAX_FLUSH_BURST: usize = 32;
+/// Negative feedback: while dual-send is engaged, loss must not keep rising. If loss in
+/// consecutive samples exceeds the engagement baseline by `WORSENING_FACTOR` (and stays above
+/// an absolute floor), duplicates are likely feeding congestion: back off for a cooldown.
+const WORSENING_FACTOR: f64 = 1.5;
+const WORSENING_FLOOR_BPS: u32 = 100; // 1.0%
+const WORSENING_SAMPLES: u32 = 2;
+const DUP_BACKOFF_DURATION: Duration = Duration::from_secs(30);
 
 struct ScheduledDup {
     due: Instant,
@@ -47,12 +59,16 @@ impl Ord for ScheduledDup {
 /// Keeps UDP dual-send OFF on clean links (zero redundant bandwidth and zero fixed
 /// duplicate cadence). When QUIC detects >= 0.5% loss (and >= 2 lost packets) in a
 /// sampling window, engages protective dual-send and holds it active for 15s of
-/// clean hysteresis before turning back off.
+/// clean hysteresis before turning back off. If loss keeps getting WORSE while engaged
+/// (duplicates feeding a congested bottleneck), it backs off early for a cooldown.
 #[derive(Debug)]
 struct AdaptiveDupPolicy {
     prev_sent: u64,
     prev_lost: u64,
     hold_until: Option<Instant>,
+    engaged_bps: u32,
+    worse_streak: u32,
+    backoff_until: Option<Instant>,
 }
 
 impl AdaptiveDupPolicy {
@@ -61,6 +77,9 @@ impl AdaptiveDupPolicy {
             prev_sent: 0,
             prev_lost: 0,
             hold_until: None,
+            engaged_bps: 0,
+            worse_streak: 0,
+            backoff_until: None,
         }
     }
 
@@ -77,7 +96,39 @@ impl AdaptiveDupPolicy {
         };
         let loss_bps = (loss_ratio * 10_000.0).round() as u32;
 
+        if let Some(until) = self.backoff_until {
+            if now < until {
+                return (false, loss_bps);
+            }
+            self.backoff_until = None;
+        }
+
+        let engaged = self.hold_until.is_some();
+        if engaged {
+            let worse_limit =
+                ((self.engaged_bps as f64) * WORSENING_FACTOR).max(WORSENING_FLOOR_BPS as f64);
+            if (loss_bps as f64) > worse_limit {
+                self.worse_streak += 1;
+            } else {
+                self.worse_streak = 0;
+            }
+            if self.worse_streak >= WORSENING_SAMPLES {
+                self.hold_until = None;
+                self.worse_streak = 0;
+                self.backoff_until = Some(now + DUP_BACKOFF_DURATION);
+                warn!(
+                    "adaptive UDP dual-send backing off: loss rose to {loss_bps} bps while engaged (baseline {} bps)",
+                    self.engaged_bps
+                );
+                return (false, loss_bps);
+            }
+        }
+
         if delta_lost >= MIN_LOST_PACKETS_TO_TRIGGER && loss_ratio >= LOSS_RATIO_THRESHOLD {
+            if !engaged {
+                self.engaged_bps = loss_bps;
+                self.worse_streak = 0;
+            }
             self.hold_until = Some(now + ADAPTIVE_HOLD_DURATION);
             return (true, loss_bps);
         }
@@ -87,9 +138,40 @@ impl AdaptiveDupPolicy {
                 return (true, loss_bps);
             }
             self.hold_until = None;
+            self.worse_streak = 0;
         }
         (false, loss_bps)
     }
+}
+
+/// Pop every due duplicate from `heap`, discarding stale ones (> `STALE_DUP_THRESHOLD` late)
+/// and emitting at most `MAX_FLUSH_BURST` through `send`. Returns `false` if `send` reports
+/// the connection is gone.
+fn flush_due<F>(
+    heap: &mut BinaryHeap<Reverse<ScheduledDup>>,
+    now: Instant,
+    stale_dropped: &mut u64,
+    mut send: F,
+) -> bool
+where
+    F: FnMut(Bytes) -> bool,
+{
+    let mut sent = 0usize;
+    while let Some(top) = heap.peek() {
+        if top.0.due > now || sent >= MAX_FLUSH_BURST {
+            break;
+        }
+        let item = heap.pop().expect("peeked").0;
+        if now.saturating_duration_since(item.due) > STALE_DUP_THRESHOLD {
+            *stale_dropped += 1;
+            continue;
+        }
+        if !send(item.pkt) {
+            return false;
+        }
+        sent += 1;
+    }
+    true
 }
 
 /// Connection-scoped, loss-adaptive zero-copy UDP duplicate pacer.
@@ -120,6 +202,8 @@ impl UdpDupPacer {
             let mut policy = AdaptiveDupPolicy::new();
             let mut heap: BinaryHeap<Reverse<ScheduledDup>> = BinaryHeap::new();
             let mut order_seq: u64 = 0;
+            let mut stale_dropped: u64 = 0;
+            let mut stale_reported: u64 = 0;
 
             loop {
                 let next_due = heap.peek().map(|r| r.0.due);
@@ -130,6 +214,14 @@ impl UdpDupPacer {
                         }
                         let st = conn.stats().path;
                         let (active, bps) = policy.update(st.sent_packets, st.lost_packets, Instant::now());
+                        if !active {
+                            // Disengaged (or backing off): queued duplicates are now unwanted.
+                            heap.clear();
+                        }
+                        if stale_dropped != stale_reported {
+                            debug!("dual-send pacer discarded {} stale duplicates so far", stale_dropped);
+                            stale_reported = stale_dropped;
+                        }
                         loss_slot.store(bps, Ordering::Relaxed);
                         let prev = dup_flag.swap(active, Ordering::Relaxed);
                         if active != prev {
@@ -160,17 +252,22 @@ impl UdpDupPacer {
                             None => std::future::pending::<()>().await,
                         }
                     } => {
-                        let now = Instant::now();
-                        while let Some(top) = heap.peek() {
-                            if top.0.due > now {
-                                break;
+                        let alive = flush_due(&mut heap, Instant::now(), &mut stale_dropped, |pkt| {
+                            match conn.send_datagram(pkt) {
+                                Ok(()) => true,
+                                Err(SendDatagramError::ConnectionLost(_)) => false,
+                                Err(e) => {
+                                    debug!("dup datagram skipped: {e}");
+                                    true
+                                }
                             }
-                            let item = heap.pop().expect("peeked").0;
-                            match conn.send_datagram(item.pkt) {
-                                Ok(()) => {}
-                                Err(SendDatagramError::ConnectionLost(_)) => return,
-                                Err(e) => debug!("dup datagram skipped: {e}"),
-                            }
+                        });
+                        if !alive {
+                            return;
+                        }
+                        if !heap.is_empty() {
+                            // Burst cap hit: let fresh traffic / other branches run first.
+                            tokio::task::yield_now().await;
                         }
                     }
                 }
@@ -280,6 +377,93 @@ mod tests {
 
         // Once 15s clean window elapses -> disengages automatically
         assert_eq!(p.update(700, 3, t1 + Duration::from_secs(16)), (false, 0));
+    }
+
+    #[test]
+    fn adaptive_policy_backs_off_when_loss_worsens_while_engaged() {
+        let mut p = AdaptiveDupPolicy::new();
+        let t0 = Instant::now();
+        assert_eq!(p.update(1000, 0, t0), (false, 0));
+        // Engage at 1.0% loss (10 of 1000).
+        let (on, bps) = p.update(2000, 10, t0 + Duration::from_secs(2));
+        assert!(on);
+        assert_eq!(bps, 100);
+        // Loss climbs to 3% then 4% while duplicating: two worsening samples -> back off.
+        assert!(p.update(3000, 40, t0 + Duration::from_secs(4)).0);
+        assert_eq!(
+            p.update(4000, 80, t0 + Duration::from_secs(6)),
+            (false, 400)
+        );
+        // During the cooldown it must NOT re-engage even though loss is high.
+        assert!(!p.update(5000, 130, t0 + Duration::from_secs(8)).0);
+        // After the cooldown it can engage again.
+        let later = t0 + Duration::from_secs(6) + DUP_BACKOFF_DURATION + Duration::from_secs(1);
+        assert!(p.update(6000, 160, later).0);
+    }
+
+    #[test]
+    fn adaptive_policy_does_not_back_off_when_loss_stays_flat() {
+        let mut p = AdaptiveDupPolicy::new();
+        let t0 = Instant::now();
+        assert!(p.update(1000, 20, t0).0); // 2%
+        for i in 1..6u64 {
+            // Steady 2% loss: duplicates help, keep them on.
+            assert!(
+                p.update(
+                    1000 + i * 1000,
+                    20 + i * 20,
+                    t0 + Duration::from_secs(2 * i)
+                )
+                .0
+            );
+        }
+    }
+
+    #[test]
+    fn flush_drops_stale_duplicates_and_caps_bursts() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(1);
+        let mut heap: BinaryHeap<Reverse<ScheduledDup>> = BinaryHeap::new();
+        // 100 duplicates that became due long ago (process stalled ~1s): all stale.
+        for i in 0..100u64 {
+            heap.push(Reverse(ScheduledDup {
+                due: t0 + Duration::from_millis(i),
+                seq: i,
+                pkt: Bytes::from_static(b"old"),
+            }));
+        }
+        // 50 duplicates due just now (fresh) and 1 in the future.
+        for i in 0..50u64 {
+            heap.push(Reverse(ScheduledDup {
+                due: now - Duration::from_millis(1),
+                seq: 1000 + i,
+                pkt: Bytes::from_static(b"fresh"),
+            }));
+        }
+        heap.push(Reverse(ScheduledDup {
+            due: now + Duration::from_millis(3),
+            seq: 9999,
+            pkt: Bytes::from_static(b"future"),
+        }));
+
+        let mut stale = 0u64;
+        let mut sent: Vec<Bytes> = Vec::new();
+        assert!(flush_due(&mut heap, now, &mut stale, |p| {
+            sent.push(p);
+            true
+        }));
+        assert_eq!(stale, 100, "all stale duplicates are discarded, not sent");
+        assert_eq!(sent.len(), MAX_FLUSH_BURST, "burst is capped");
+        assert!(sent.iter().all(|p| p == &Bytes::from_static(b"fresh")));
+
+        // Second flush sends the remaining fresh ones, never the future one.
+        sent.clear();
+        assert!(flush_due(&mut heap, now, &mut stale, |p| {
+            sent.push(p);
+            true
+        }));
+        assert_eq!(sent.len(), 50 - MAX_FLUSH_BURST);
+        assert_eq!(heap.len(), 1);
     }
 
     #[test]

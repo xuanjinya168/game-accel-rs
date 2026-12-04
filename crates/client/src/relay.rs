@@ -243,13 +243,73 @@ impl Drop for ActiveTcpGuard {
     }
 }
 
-/// Copies `reader -> writer` while updating both a per-stream byte counter and the global
-/// `ClientStats` counter, so idle-drain timeouts inspect *this* stream rather than global traffic.
+/// Monotonic "last byte received on this stream" clock shared between the download task and
+/// the AnyTLS drain logic (milliseconds since `base`, `0` = nothing received yet).
+pub(crate) struct RxActivity {
+    base: tokio::time::Instant,
+    last_rx_ms: AtomicU64,
+}
+
+impl RxActivity {
+    pub(crate) fn new() -> Self {
+        Self {
+            base: tokio::time::Instant::now(),
+            last_rx_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn mark(&self) {
+        // `+1` keeps a receive at the exact base instant distinguishable from "never".
+        let ms = self.base.elapsed().as_millis() as u64 + 1;
+        self.last_rx_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// Instant of the last received byte, if any.
+    fn last_rx(&self) -> Option<tokio::time::Instant> {
+        match self.last_rx_ms.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(self.base + std::time::Duration::from_millis(ms - 1)),
+        }
+    }
+}
+
+/// Idle window after the local side finished uploading on an AnyTLS stream (which has no
+/// half-close): the download keeps draining until this stream stays silent for this long.
+pub(crate) const ANYTLS_DRAIN_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait for `d` (the download task) after the upload direction ended, aborting it once the
+/// stream has been silent for `idle` measured from the LATER of upload-EOF and the last
+/// received byte. Uses exact timestamps, so a reply arriving a few ms after upload-EOF can
+/// no longer push the abort out to a second full window (the old 2x / 10s retention).
+pub(crate) async fn drain_download_after_upload_eof(
+    d: &mut tokio::task::JoinHandle<bool>,
+    activity: &RxActivity,
+    idle: std::time::Duration,
+) -> bool {
+    let upload_done_at = tokio::time::Instant::now();
+    loop {
+        let quiet_since = activity
+            .last_rx()
+            .map_or(upload_done_at, |t| t.max(upload_done_at));
+        let deadline = quiet_since + idle;
+        if tokio::time::Instant::now() >= deadline {
+            d.abort();
+            return true;
+        }
+        if let Ok(res) = tokio::time::timeout_at(deadline, &mut *d).await {
+            return res.unwrap_or(false);
+        }
+    }
+}
+
+/// Copies `reader -> writer` while updating the global `ClientStats` counter and stamping
+/// this stream's [`RxActivity`] clock, so idle-drain timeouts inspect *this* stream rather
+/// than global traffic.
 async fn copy_with_stream_counter<R, W>(
     reader: &mut R,
     writer: &mut W,
     global_counter: &AtomicU64,
-    stream_counter: &AtomicU64,
+    activity: &RxActivity,
 ) -> u64
 where
     R: AsyncRead + Unpin,
@@ -262,13 +322,13 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        activity.mark();
         if writer.write_all(&buf[..n]).await.is_err() {
             break;
         }
         let added = n as u64;
         total += added;
         global_counter.fetch_add(added, Ordering::Relaxed);
-        stream_counter.fetch_add(added, Ordering::Relaxed);
     }
     total
 }
@@ -288,7 +348,7 @@ where
 {
     let _active_guard = ActiveTcpGuard::new(stats.clone());
     let (mut s_read, mut s_write) = tokio::io::split(stream);
-    let stream_rx = Arc::new(AtomicU64::new(0));
+    let stream_rx = Arc::new(RxActivity::new());
     let (u_eof_tx, mut u_eof_rx) = tokio::sync::watch::channel(false);
     let (d_eof_tx, mut d_eof_rx) = tokio::sync::watch::channel(false);
 
@@ -371,7 +431,8 @@ where
         // AnyTLS `cmdFIN` closes the full stream (no half-close):
         // - If server closes first (`d` finishes), abort `u` immediately so the pooled TLS session returns.
         // - If local app closes first (`u` finishes), keep draining `d` while *this* stream receives
-        //   bytes and abort after 5s of silence on this stream (preventing stuck half-closed streams).
+        //   bytes and abort after `ANYTLS_DRAIN_IDLE` of exact silence on this stream (measured
+        //   from the last received byte, preventing stuck half-closed streams without 2x lag).
         let mut u = u;
         let mut d = d;
         tokio::select! {
@@ -380,20 +441,7 @@ where
                 d_res.unwrap_or(false)
             }
             _ = &mut u => {
-                let mut last_rx = stream_rx.load(Ordering::Relaxed);
-                loop {
-                    match tokio::time::timeout(std::time::Duration::from_secs(5), &mut d).await {
-                        Ok(d_res) => break d_res.unwrap_or(false),
-                        Err(_) => {
-                            let cur_rx = stream_rx.load(Ordering::Relaxed);
-                            if cur_rx == last_rx {
-                                d.abort();
-                                break true;
-                            }
-                            last_rx = cur_rx;
-                        }
-                    }
-                }
+                drain_download_after_upload_eof(&mut d, &stream_rx, ANYTLS_DRAIN_IDLE).await
             }
         }
     } else {
@@ -448,6 +496,65 @@ pub(crate) async fn relay_direct(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// Regression for the 2x drain retention: upload ends at t=0, one reply byte lands a few
+    /// ms later, then the stream goes silent. The download must be aborted ~`idle` after that
+    /// last byte, NOT after a second full idle window.
+    #[tokio::test]
+    async fn drain_aborts_one_idle_window_after_last_rx() {
+        let idle = Duration::from_millis(300);
+        let activity = Arc::new(RxActivity::new());
+        let act_d = activity.clone();
+        let mut d = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            act_d.mark();
+            std::future::pending::<bool>().await
+        });
+        let started = tokio::time::Instant::now();
+        let ok = drain_download_after_upload_eof(&mut d, &activity, idle).await;
+        let elapsed = started.elapsed();
+        assert!(ok);
+        assert!(
+            elapsed >= idle && elapsed < idle * 3 / 2,
+            "drain took {elapsed:?}; expected ~{:?} (old logic: ~{:?})",
+            idle + Duration::from_millis(20),
+            idle * 2
+        );
+        assert!(d.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn drain_keeps_active_stream_until_it_goes_silent() {
+        let idle = Duration::from_millis(200);
+        let activity = Arc::new(RxActivity::new());
+        let act_d = activity.clone();
+        let mut d = tokio::spawn(async move {
+            // Keep receiving every 100ms (< idle) for ~600ms, then go silent.
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                act_d.mark();
+            }
+            std::future::pending::<bool>().await
+        });
+        let started = tokio::time::Instant::now();
+        assert!(drain_download_after_upload_eof(&mut d, &activity, idle).await);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(780) && elapsed < Duration::from_millis(1100),
+            "active stream aborted at {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_returns_download_result_when_it_finishes() {
+        let activity = RxActivity::new();
+        let mut d = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            false
+        });
+        assert!(!drain_download_after_upload_eof(&mut d, &activity, Duration::from_secs(5)).await);
+    }
 
     #[test]
     fn flow_id_partition_wraps_and_skips_occupied() {

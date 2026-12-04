@@ -6,8 +6,9 @@
 //! - Uses a configured **target rate** (`target_mbps`, clamped to `1..=1000` Mbps) and a 2.5x
 //!   loss-compensation ceiling (`MIN_ACK_RATE = 0.40`). Note: `quinn`'s `Controller` controls `cwnd`
 //!   (with 1.5x BDP headroom on clean paths for ACK aggregation), not a strict hard packet pacer.
-//! - Includes a **queue-protection guard**: when smoothed RTT rises sharply above recent `min_rtt`
-//!   (`rtt > min_rtt * 2 + 40ms`, indicating real bottleneck queuing rather than random loss),
+//! - Includes a **queue-protection guard**: when smoothed RTT rises above recent `min_rtt` by
+//!   more than `min_rtt * 0.5 + 20ms` (i.e. `rtt > min_rtt * 1.5 + 20ms`, indicating real
+//!   bottleneck queuing rather than random loss; was the looser `min_rtt * 2 + 40ms`),
 //!   computes `cwnd` against `min_rtt` at `0.5x` target rate (1.0x BDP) so `cwnd` genuinely shrinks
 //!   to drain the queue and protect co-resident game UDP latency. While queuing is active, `min_rtt`
 //!   is never overwritten upward by the 30s refresh timer.
@@ -18,6 +19,7 @@ use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 const WINDOW_SLOTS: usize = 5;
@@ -25,7 +27,11 @@ const MIN_ACK_RATE: f64 = 0.40; // Caps loss compensation at 1 / 0.40 = 2.5x tar
 const MIN_CWND_PACKETS: u64 = 10;
 const MAX_CWND_BYTES: u64 = 32 * 1024 * 1024;
 const MIN_RTT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const QUEUE_RTT_ABS_MARGIN: Duration = Duration::from_millis(40);
+/// Queue guard trips once `smoothed_rtt > min_rtt * (1 + QUEUE_RTT_REL_MARGIN) + QUEUE_RTT_ABS_MARGIN`.
+/// e.g. 50ms path: 95ms (was 140ms); 200ms path: 320ms (was 440ms). Converges earlier so a
+/// co-routed game flow sees far less standing queue from the bulk lane.
+const QUEUE_RTT_REL_MARGIN: f64 = 0.5;
+const QUEUE_RTT_ABS_MARGIN: Duration = Duration::from_millis(20);
 const QUEUE_THROTTLE_FACTOR: f64 = 0.50;
 const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 const PROBE_RTT_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
@@ -62,6 +68,202 @@ impl BrutalConfig {
 impl ControllerFactory for BrutalConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(BrutalController::new(self.target_bps, now, current_mtu))
+    }
+}
+
+const LANE_UNDECIDED_BBR: u8 = 0;
+const LANE_PINNED_BBR: u8 = 1;
+const LANE_TCP_BRUTAL: u8 = 2;
+
+/// Effective server-side congestion-control assignment for a QUIC connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerLaneCc {
+    /// Listener uses plain BBR (`--brutal-mbps == 0`), or the connection has not authenticated yet.
+    DefaultBbr,
+    /// Irreversibly pinned to BBR because this QUIC connection advertises datagrams (carries
+    /// game UDP as well as proxied HTTP/3-over-UDP downloads, so traffic rate must never promote
+    /// it onto Brutal).
+    PinnedBbr,
+    /// Dedicated authenticated TCP-stream-only lane (`max_datagram_size == None`): uses Brutal.
+    TcpBrutal,
+}
+
+/// Server-side lane-isolating Brutal factory:
+/// - Every connection starts on BBR (`LANE_UNDECIDED_BBR`) during handshake / masquerade.
+/// - After authentication, [`configure_server_conn_cc`] inspects negotiated QUIC datagram support:
+///   - `conn.max_datagram_size().is_some()` (the UDP lane shared by game UDP and proxied HTTP/3
+///     downloads) is **irreversibly pinned to BBR** (`LANE_PINNED_BBR`), so concurrent HTTP/3
+///     downloads can never switch the UDP lane onto Brutal.
+///   - `conn.max_datagram_size().is_none()` (the dedicated TCP lane) switches to Brutal
+///     (`LANE_TCP_BRUTAL`).
+#[derive(Debug, Clone)]
+pub struct ServerBrutalConfig {
+    brutal: BrutalConfig,
+}
+
+impl ServerBrutalConfig {
+    pub fn new(mbps: u32) -> Self {
+        Self {
+            brutal: BrutalConfig::new(mbps),
+        }
+    }
+}
+
+impl ControllerFactory for ServerBrutalConfig {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let bbr = Arc::new(quinn::congestion::BbrConfig::default()).build(now, current_mtu);
+        Box::new(LaneBrutalController {
+            bbr,
+            brutal: BrutalController::new(self.brutal.target_bps, now, current_mtu),
+            mode: Arc::new(AtomicU8::new(LANE_UNDECIDED_BBR)),
+        })
+    }
+}
+
+/// Identify a newly authenticated server QUIC connection's lane role and lock its congestion
+/// controller accordingly (`PinnedBbr` for any datagram-capable UDP lane; `TcpBrutal` only for a
+/// dedicated datagram-disabled TCP lane).
+pub fn configure_server_conn_cc(conn: &quinn::Connection) -> ServerLaneCc {
+    let any = conn.congestion_state().into_any();
+    let Ok(ctrl) = any.downcast::<LaneBrutalController>() else {
+        return ServerLaneCc::DefaultBbr;
+    };
+    if conn.max_datagram_size().is_some() {
+        ctrl.pin_bbr();
+        ServerLaneCc::PinnedBbr
+    } else {
+        ctrl.enable_brutal()
+    }
+}
+
+/// Query the live congestion-control mode of a server QUIC connection.
+pub fn inspect_server_conn_cc(conn: &quinn::Connection) -> ServerLaneCc {
+    let any = conn.congestion_state().into_any();
+    match any.downcast::<LaneBrutalController>() {
+        Ok(ctrl) => ctrl.current_mode(),
+        Err(_) => ServerLaneCc::DefaultBbr,
+    }
+}
+
+struct LaneBrutalController {
+    bbr: Box<dyn Controller>,
+    brutal: BrutalController,
+    mode: Arc<AtomicU8>,
+}
+
+impl LaneBrutalController {
+    fn pin_bbr(&self) {
+        self.mode.store(LANE_PINNED_BBR, Ordering::Release);
+    }
+
+    fn enable_brutal(&self) -> ServerLaneCc {
+        match self.mode.compare_exchange(
+            LANE_UNDECIDED_BBR,
+            LANE_TCP_BRUTAL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(LANE_TCP_BRUTAL) => ServerLaneCc::TcpBrutal,
+            Err(_) => ServerLaneCc::PinnedBbr,
+        }
+    }
+
+    fn current_mode(&self) -> ServerLaneCc {
+        match self.mode.load(Ordering::Acquire) {
+            LANE_PINNED_BBR => ServerLaneCc::PinnedBbr,
+            LANE_TCP_BRUTAL => ServerLaneCc::TcpBrutal,
+            _ => ServerLaneCc::DefaultBbr,
+        }
+    }
+
+    fn is_pinned_bbr(&self) -> bool {
+        self.mode.load(Ordering::Relaxed) == LANE_PINNED_BBR
+    }
+
+    fn uses_brutal(&self) -> bool {
+        self.mode.load(Ordering::Relaxed) == LANE_TCP_BRUTAL
+    }
+}
+
+impl Controller for LaneBrutalController {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.bbr.on_sent(now, bytes, last_packet_number);
+        if !self.is_pinned_bbr() {
+            self.brutal.on_sent(now, bytes, last_packet_number);
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+        if !self.is_pinned_bbr() {
+            self.brutal.on_ack(now, sent, bytes, app_limited, rtt);
+        }
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.bbr
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        if !self.is_pinned_bbr() {
+            self.brutal
+                .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.bbr
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        if !self.is_pinned_bbr() {
+            self.brutal
+                .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.bbr.on_mtu_update(new_mtu);
+        self.brutal.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        if self.uses_brutal() {
+            self.brutal.window()
+        } else {
+            self.bbr.window()
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            bbr: self.bbr.clone_box(),
+            brutal: self.brutal.clone(),
+            mode: self.mode.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.bbr.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
     }
 }
 
@@ -146,7 +348,7 @@ impl BrutalController {
             return false;
         };
         let threshold = min_rtt
-            .saturating_mul(2)
+            .saturating_add(min_rtt.mul_f64(QUEUE_RTT_REL_MARGIN))
             .saturating_add(QUEUE_RTT_ABS_MARGIN);
         self.smoothed_rtt > threshold
     }
@@ -368,7 +570,7 @@ mod tests {
             "expected loss compensation: {loss_cwnd} <= {clean_cwnd}"
         );
 
-        // Persistent bottleneck queuing (RTT jumps from 50ms -> 200ms > 2*50 + 40 = 140ms):
+        // Persistent bottleneck queuing (RTT jumps from 50ms -> 200ms > 50*1.5 + 20 = 95ms):
         // queue guard uses min_rtt (50ms) * 0.5x * 1.0 BDP = 250_000 bytes, genuinely < clean_cwnd
         let t_queue = t0 + Duration::from_secs(1);
         ctrl.record_rtt_sample(
@@ -470,6 +672,61 @@ mod tests {
         ctrl.refresh_cwnd(t_loss);
         assert!(ctrl.window() <= MAX_CWND_BYTES);
         assert!(ctrl.window() >= 1200 * MIN_CWND_PACKETS);
+    }
+
+    #[test]
+    fn server_lane_pin_locks_udp_lane_to_bbr_and_enables_brutal_only_on_tcp_lane() {
+        let t0 = Instant::now();
+        let factory = Arc::new(ServerBrutalConfig::new(200));
+        let build = |f: Arc<ServerBrutalConfig>| -> Box<LaneBrutalController> {
+            f.build(t0, 1200)
+                .into_any()
+                .downcast::<LaneBrutalController>()
+                .unwrap()
+        };
+        let udp_lane = build(factory.clone());
+        let tcp_lane = build(factory);
+
+        // Starts undecided on BBR (handshake / unauthenticated masquerade).
+        assert_eq!(udp_lane.current_mode(), ServerLaneCc::DefaultBbr);
+        assert_eq!(udp_lane.window(), udp_lane.bbr.window());
+
+        // Pinning the UDP lane is shared across clones (`conn.congestion_state()`) and irreversible.
+        let udp_clone = udp_lane
+            .clone_box()
+            .into_any()
+            .downcast::<LaneBrutalController>()
+            .unwrap();
+        udp_clone.pin_bbr();
+        assert_eq!(udp_lane.current_mode(), ServerLaneCc::PinnedBbr);
+        assert_eq!(udp_lane.enable_brutal(), ServerLaneCc::PinnedBbr);
+        assert!(!udp_lane.uses_brutal());
+        assert_eq!(udp_lane.window(), udp_lane.bbr.window());
+
+        // Dedicated TCP lane switches cleanly to Brutal across clones.
+        let tcp_clone = tcp_lane
+            .clone_box()
+            .into_any()
+            .downcast::<LaneBrutalController>()
+            .unwrap();
+        assert_eq!(tcp_clone.enable_brutal(), ServerLaneCc::TcpBrutal);
+        assert_eq!(tcp_lane.current_mode(), ServerLaneCc::TcpBrutal);
+        assert!(tcp_lane.uses_brutal());
+        assert_eq!(tcp_lane.window(), tcp_lane.brutal.window());
+    }
+
+    #[test]
+    fn queue_guard_trips_earlier_than_legacy_threshold() {
+        let t0 = Instant::now();
+        let mut ctrl = BrutalController::new(BrutalConfig::new(80).target_bps(), t0, 1200);
+        let rtt = Duration::from_millis(50);
+        ctrl.record_rtt_sample(t0, t0, rtt, rtt);
+        // 90ms: below the 95ms guard -> not queuing.
+        ctrl.smoothed_rtt = Duration::from_millis(90);
+        assert!(!ctrl.is_queuing());
+        // 110ms: legacy guard (140ms) would still push full rate; new guard drains.
+        ctrl.smoothed_rtt = Duration::from_millis(110);
+        assert!(ctrl.is_queuing());
     }
 
     #[test]

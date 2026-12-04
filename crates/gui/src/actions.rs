@@ -529,6 +529,54 @@ impl GameAccelApp {
         }
     }
 
+    /// While a reconnect is parked in backoff (no session running), watch the default route:
+    /// when the network comes back on a new address or the machine wakes from sleep, fire the
+    /// next attempt immediately and reset the backoff instead of sleeping out up to 30s.
+    fn poll_network_change_while_waiting(&mut self) {
+        use client::netwatch::{
+            NetChange, NetChangeDetector, POLL_INTERVAL, default_route_fingerprint,
+        };
+        if !(self.state == ConnState::Connecting && self.reconnect.is_waiting()) {
+            self.net_watch = None;
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .net_watch
+            .as_ref()
+            .is_some_and(|(last, _)| now.duration_since(*last) < POLL_INTERVAL)
+        {
+            return;
+        }
+        let fp = default_route_fingerprint();
+        let wall = std::time::SystemTime::now();
+        let change = match &mut self.net_watch {
+            None => {
+                self.net_watch = Some((now, NetChangeDetector::new(fp, wall, now)));
+                None
+            }
+            Some((last, det)) => {
+                *last = now;
+                det.observe(fp, wall, now)
+            }
+        };
+        let Some(change) = change else {
+            return;
+        };
+        let usable = match &change {
+            NetChange::AddressChanged { to, .. } => to.is_some(),
+            NetChange::Resumed { .. } => true,
+        };
+        if usable {
+            self.push_log(format!(
+                "{}，立即重新连接（已重置重连退避）",
+                change.describe()
+            ));
+            self.reconnect.network_changed(now);
+            self.net_watch = None;
+        }
+    }
+
     pub(crate) fn poll_async(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
@@ -539,22 +587,32 @@ impl GameAccelApp {
                     }
                     let msg = err.message();
                     self.last_error = Some(msg.to_string());
-                    if err.is_retryable() {
-                        match self.state {
-                            ConnState::Connected => {
-                                self.on_tunnel_lost(&format!("连接中断: {msg}"));
-                            }
-                            ConnState::Connecting if self.reconnect.is_waiting() => {
-                                // Already scheduled by the stats watcher for this same failure
-                                self.push_log(format!("连接中断: {msg}"));
-                            }
-                            ConnState::Connecting if self.reconnect.in_progress() => {
-                                self.on_tunnel_lost(&format!("重连失败: {msg}"));
-                            }
-                            _ => self.fail_connect(msg),
+                    match decide_conn_error_action(
+                        &err,
+                        self.state,
+                        self.reconnect.is_waiting(),
+                        self.reconnect.in_progress(),
+                    ) {
+                        ConnErrorAction::Ignore => {}
+                        ConnErrorAction::ImmediateNetworkReconnect => {
+                            // Proactive teardown after a NIC switch / wake-from-sleep: reconnect
+                            // right away with a fresh backoff budget instead of continuing the
+                            // previous failure streak.
+                            self.push_log(format!("{msg}（已重置重连退避）"));
+                            self.reconnect.network_changed(Instant::now());
+                            self.state = ConnState::Connecting;
+                            self.telemetry.clear_instant_rates();
                         }
-                    } else {
-                        self.fail_connect(msg);
+                        ConnErrorAction::AlreadyScheduled => {
+                            // Already scheduled by the stats watcher for this same failure.
+                            self.push_log(format!("连接中断: {msg}"));
+                        }
+                        ConnErrorAction::ScheduleReconnect { prefix } => {
+                            self.on_tunnel_lost(&format!("{prefix}: {msg}"));
+                        }
+                        ConnErrorAction::FailAndStop => {
+                            self.fail_connect(msg);
+                        }
                     }
                 }
                 AsyncEvent::ConnEnded(sid) => {
@@ -830,6 +888,8 @@ impl GameAccelApp {
             }
         }
 
+        self.poll_network_change_while_waiting();
+
         if self.state == ConnState::Connecting
             && self.reconnect.take_due(Instant::now())
             && !self.connect(true)
@@ -1033,9 +1093,87 @@ fn local_proxy_url(listen_addr: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnErrorAction {
+    Ignore,
+    ImmediateNetworkReconnect,
+    AlreadyScheduled,
+    ScheduleReconnect { prefix: &'static str },
+    FailAndStop,
+}
+
+fn decide_conn_error_action(
+    err: &client::ConnectError,
+    state: ConnState,
+    reconnect_waiting: bool,
+    reconnect_in_progress: bool,
+) -> ConnErrorAction {
+    if state == ConnState::Disconnected {
+        return ConnErrorAction::Ignore;
+    }
+    if err.is_network_change() {
+        return ConnErrorAction::ImmediateNetworkReconnect;
+    }
+    // `TunnelLost` means the backend already established the primary tunnel and then lost it:
+    // always schedule auto-reconnect even if both events happened between two UI frames while
+    // `state` was still `Connecting` with `reconnect_in_progress == false`.
+    if err.is_tunnel_lost() {
+        if state == ConnState::Connecting && reconnect_waiting {
+            return ConnErrorAction::AlreadyScheduled;
+        }
+        let prefix = if state == ConnState::Connecting && reconnect_in_progress {
+            "重连失败"
+        } else {
+            "连接中断"
+        };
+        return ConnErrorAction::ScheduleReconnect { prefix };
+    }
+    if !err.is_retryable() {
+        return ConnErrorAction::FailAndStop;
+    }
+    match state {
+        ConnState::Connected => ConnErrorAction::ScheduleReconnect {
+            prefix: "连接中断"
+        },
+        ConnState::Connecting if reconnect_waiting => ConnErrorAction::AlreadyScheduled,
+        ConnState::Connecting if reconnect_in_progress => ConnErrorAction::ScheduleReconnect {
+            prefix: "重连失败",
+        },
+        _ => ConnErrorAction::FailAndStop,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_tunnel_panel_url, local_proxy_url};
+    use super::{
+        ConnErrorAction, ConnState, decide_conn_error_action, is_tunnel_panel_url, local_proxy_url,
+    };
+    use client::ConnectError;
+
+    #[test]
+    fn tunnel_lost_before_ui_frame_observed_connected_still_schedules_reconnect() {
+        let lost = ConnectError::TunnelLost {
+            detail: "主隧道断开".into(),
+        };
+        // First connect succeeded + dropped between two UI frames (`Connecting`, not in streak):
+        assert_eq!(
+            decide_conn_error_action(&lost, ConnState::Connecting, false, false),
+            ConnErrorAction::ScheduleReconnect {
+                prefix: "连接中断"
+            }
+        );
+        // Stats watcher already scheduled backoff on the previous frame -> log only:
+        assert_eq!(
+            decide_conn_error_action(&lost, ConnState::Connecting, true, true),
+            ConnErrorAction::AlreadyScheduled
+        );
+        // Plain initial handshake failure (`Other`) still stops without looping:
+        let other = ConnectError::Other("握手超时".into());
+        assert_eq!(
+            decide_conn_error_action(&other, ConnState::Connecting, false, false),
+            ConnErrorAction::FailAndStop
+        );
+    }
 
     #[test]
     fn detects_tunnel_panel_subscription_urls() {

@@ -39,6 +39,9 @@ pub async fn run_mixed_proxy_server(
     }
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
@@ -166,7 +169,10 @@ async fn handle_udp_associate(
     router: Arc<Router>,
 ) -> Result<()> {
     let local_ip = tcp_ctrl.local_addr()?.ip();
-    let udp_sock = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?);
+    let std_udp = std::net::UdpSocket::bind(SocketAddr::new(local_ip, 0))?;
+    protocol::udp::disable_udp_connreset(&std_udp)?;
+    std_udp.set_nonblocking(true)?;
+    let udp_sock = Arc::new(UdpSocket::from_std(std_udp)?);
     let bind_addr = udp_sock.local_addr()?;
 
     let mut reply = BytesMut::with_capacity(22);
@@ -219,7 +225,8 @@ async fn handle_udp_associate(
             };
 
             if route == Route::Direct || tunnels_tx.for_route(route).is_none() {
-                if direct.is_none() {
+                if direct.as_ref().is_none_or(|(_, g)| g.0.is_finished()) {
+                    direct = None;
                     match router.dialer.bind_udp_v4() {
                         Ok(s) => {
                             let s = Arc::new(s);
@@ -345,10 +352,18 @@ fn spawn_direct_udp_reply_pump(
     peer: Arc<tokio::sync::RwLock<Option<SocketAddr>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 2048];
+        let mut buf = vec![0u8; 65_535];
+        let mut err_tracker = protocol::udp::RecvErrorTracker::new();
         loop {
-            let Ok((n, src)) = direct.recv_from(&mut buf).await else {
-                break;
+            let (n, src) = match direct.recv_from(&mut buf).await {
+                Ok(v) => {
+                    err_tracker.on_ok();
+                    v
+                }
+                Err(e) => match err_tracker.on_err(&e) {
+                    protocol::udp::RecvErrorAction::Continue => continue,
+                    protocol::udp::RecvErrorAction::AbortSession => break,
+                },
             };
             let Some(client) = *peer.read().await else {
                 continue;

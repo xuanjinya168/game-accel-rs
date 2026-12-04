@@ -20,8 +20,9 @@ pub(crate) fn bind_tuned_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSoc
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .context("create UDP socket")?;
-    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+    // Read back the effective sizes: Linux silently clamps to `net.core.rmem_max/wmem_max`,
+    // which otherwise makes kernel-side drops indistinguishable from public-path loss.
+    protocol::udp::tune_socket_buffers(&sock, 8 * 1024 * 1024, "server QUIC listener", false);
     sock.bind(&addr.into()).context("bind UDP socket")?;
     Ok(sock.into())
 }
@@ -109,12 +110,12 @@ pub(crate) fn build_server_config_from_cert(
     transport.max_idle_timeout(Some(MAX_IDLE_TIMEOUT.try_into()?));
     if brutal_mbps > 0 {
         info!(
-            "server congestion control: Brutal ({} Mbps target, queue-guarded; applies to listener QUIC transport)",
+            "server congestion control: lane-pinned Brutal ({} Mbps target, queue-guarded). Dedicated TCP lanes use Brutal; any datagram-capable UDP lane (game UDP + HTTP/3) is permanently pinned to BBR",
             brutal_mbps.clamp(1, 1000)
         );
-        transport.congestion_controller_factory(Arc::new(protocol::brutal::BrutalConfig::new(
-            brutal_mbps,
-        )));
+        transport.congestion_controller_factory(Arc::new(
+            protocol::brutal::ServerBrutalConfig::new(brutal_mbps),
+        ));
     } else {
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }

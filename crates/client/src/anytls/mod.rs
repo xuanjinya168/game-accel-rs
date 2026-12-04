@@ -7,9 +7,11 @@ mod stream;
 
 pub use stream::{AnyTlsRecvHalf, AnyTlsSendHalf};
 
-use self::session::{AllSessions, AnyTlsSession, IdlePool};
+use self::session::{AllSessions, AnyTlsSession, IdlePool, SessionCloseGuard};
 use crate::AbortOnDrop;
-use crate::quic::{build_rustls_client_config, resolve_server_addr};
+use crate::quic::{
+    PROBE_TOTAL_TIMEOUT, build_rustls_client_config, race_candidates_within, resolve_server_addrs,
+};
 use crate::relay::UdpDispatchMap;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -86,18 +88,19 @@ impl AnyTlsClient {
             Some(all_sessions.clone()),
         )
         .await?;
+        // `connect()` itself runs under the caller's handshake timeout: if it is cancelled while
+        // verifying, the control session must not linger with its background tasks.
+        let control_guard = SessionCloseGuard::new(control);
         all_sessions
             .lock()
             .unwrap()
-            .insert(1, Arc::downgrade(&control));
+            .insert(1, Arc::downgrade(control_guard.session()));
 
-        let initial_rtt = match control.verify_v2_and_measure_rtt(HEARTBEAT_TIMEOUT).await {
-            Ok(rtt) => rtt,
-            Err(e) => {
-                control.close();
-                return Err(e);
-            }
-        };
+        let initial_rtt = control_guard
+            .session()
+            .verify_v2_and_measure_rtt(HEARTBEAT_TIMEOUT)
+            .await?;
+        let control = control_guard.disarm();
 
         let pool_for_reaper = idle_pool.clone();
         let cleanup_task = AbortOnDrop(tokio::spawn(async move {
@@ -306,8 +309,11 @@ impl AnyTlsClient {
                 Err(_) => reused.close(),
             }
         }
-        let fresh = self.dial_pooled_session().await?;
-        fresh.open_stream(target, true).await
+        let fresh = SessionCloseGuard::new(self.dial_pooled_session().await?);
+        let pair = fresh.session().open_stream(target, true).await?;
+        // The stream halves now own the session (and return it to the pool when done).
+        fresh.disarm();
+        Ok(pair)
     }
 
     /// Open a multiplexed UoT v2 logical stream over the shared UoT TLS session (1-RTT,
@@ -354,6 +360,8 @@ impl AnyTlsClient {
                 Some(self.all_sessions.clone()),
             )
             .await?;
+            // Shared by every UDP/DNS flow: a single slow flow must never freeze the others.
+            fresh.set_evict_slow_streams(true);
             self.all_sessions
                 .lock()
                 .unwrap()
@@ -494,8 +502,15 @@ pub(crate) async fn probe_anytls_rtt(
     token: &str,
     insecure: bool,
 ) -> Result<u64> {
-    let fut = async {
-        let server_addr = resolve_server_addr(server).await?;
+    let deadline = tokio::time::Instant::now() + PROBE_TOTAL_TIMEOUT;
+    let candidates = tokio::time::timeout_at(deadline, resolve_server_addrs(server))
+        .await
+        .context("测速超时 (>4s)")??;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+
+    // Race the same candidate list the real connect uses, allocating staggers from the
+    // post-DNS `remaining` budget so all 4 candidates get a chance even when earlier ones hang.
+    race_candidates_within(&candidates, remaining, |server_addr| async move {
         let sni = parse_server_name(server_name, server_addr)?;
         let tls_config = Arc::new(build_rustls_client_config(insecure, None));
         let padding = Arc::new(RwLock::new(PaddingFactory::default_scheme()));
@@ -511,13 +526,15 @@ pub(crate) async fn probe_anytls_rtt(
             None,
         )
         .await?;
-        let rtt = sess.verify_v2_and_measure_rtt(Duration::from_secs(3)).await;
-        sess.close();
-        rtt
-    };
-    tokio::time::timeout(Duration::from_secs(4), fut)
-        .await
-        .context("测速超时 (>4s)")?
+        // Close on cancellation too (losing race candidate / 4s probe timeout): the
+        // background tasks hold their own `Arc`, so a skipped `close()` would leak the socket.
+        let guard = SessionCloseGuard::new(sess);
+        guard
+            .session()
+            .verify_v2_and_measure_rtt(Duration::from_secs(3))
+            .await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -612,5 +629,185 @@ mod tests {
             .await
             .expect("socket was not released after close() with a full write queue")
             .unwrap();
+    }
+
+    fn test_tls_acceptor() -> TlsAcceptor {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let srv_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        TlsAcceptor::from(Arc::new(srv_cfg))
+    }
+
+    /// A probe cancelled while waiting for the heartbeat (losing race candidate / overall probe
+    /// timeout) must still close the TLS session instead of leaking the socket.
+    #[tokio::test]
+    async fn cancelled_probe_session_is_closed_by_guard() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let acceptor = test_tls_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            // Never answer the heartbeat; just wait for the client to go away.
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match tls.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let sess = AnyTlsSession::dial(
+            1,
+            addr,
+            ServerName::try_from("localhost").unwrap(),
+            "pw",
+            Arc::new(build_rustls_client_config(true, None)),
+            Arc::new(RwLock::new(PaddingFactory::default_scheme())),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let probe = async move {
+            let guard = SessionCloseGuard::new(sess);
+            guard
+                .session()
+                .verify_v2_and_measure_rtt(Duration::from_secs(3))
+                .await
+        };
+        // Cancel mid-heartbeat, exactly like a losing candidate in `race_candidates`.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), probe)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("cancelled probe left the TLS session open")
+            .unwrap();
+    }
+
+    /// On the shared (UoT) session, one stream whose consumer never reads must NOT block
+    /// delivery to the other streams: it is evicted after the bounded wait, while the fast
+    /// stream keeps receiving, and the server is told to close only the slow stream.
+    #[tokio::test]
+    async fn slow_stream_does_not_block_other_streams_on_shared_session() {
+        use protocol::anytls::{CMD_FIN, CMD_PSH, CMD_SYN, encode_frame, read_frame};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let acceptor = test_tls_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (fin_tx, fin_rx) = oneshot::channel::<u32>();
+
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (mut rd, mut wr) = tokio::io::split(tls);
+            // Auth header: sha256(32) + u16 padding len + padding.
+            let mut hdr = [0u8; 34];
+            rd.read_exact(&mut hdr).await.unwrap();
+            let pad = u16::from_be_bytes([hdr[32], hdr[33]]) as usize;
+            let mut skip = vec![0u8; pad];
+            rd.read_exact(&mut skip).await.unwrap();
+
+            let mut synced = Vec::new();
+            while synced.len() < 2 {
+                let (h, _) = read_frame(&mut rd).await.unwrap();
+                if h.cmd == CMD_SYN {
+                    synced.push(h.stream_id);
+                }
+            }
+            let (slow, fast) = (synced[0], synced[1]);
+            // Flood the slow stream far beyond its 128-slot queue, then talk to the fast one.
+            let chunk = vec![0xAAu8; 512];
+            for _ in 0..400 {
+                wr.write_all(&encode_frame(CMD_PSH, slow, &chunk).unwrap())
+                    .await
+                    .unwrap();
+            }
+            wr.write_all(&encode_frame(CMD_PSH, fast, b"fast-ok").unwrap())
+                .await
+                .unwrap();
+            wr.flush().await.unwrap();
+
+            let mut fin_tx = Some(fin_tx);
+            while let Ok((h, _)) = read_frame(&mut rd).await {
+                if h.cmd == CMD_FIN
+                    && let Some(tx) = fin_tx.take()
+                {
+                    let _ = tx.send(h.stream_id);
+                }
+            }
+            slow
+        });
+
+        let sess = AnyTlsSession::dial(
+            7,
+            addr,
+            ServerName::try_from("localhost").unwrap(),
+            "pw",
+            Arc::new(build_rustls_client_config(true, None)),
+            Arc::new(RwLock::new(PaddingFactory::default_scheme())),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        sess.set_evict_slow_streams(true);
+        sess.set_slow_stream_timeout(Duration::from_millis(200));
+
+        let target = TargetAddr::Domain(UOT_V2_MAGIC_HOST.to_string(), 0);
+        let (_slow_send, mut slow_recv) = sess.open_stream(&target, false).await.unwrap();
+        let (_fast_send, mut fast_recv) = sess.open_stream(&target, false).await.unwrap();
+
+        // The fast stream must get its data although the slow stream is never read.
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(3), fast_recv.read(&mut buf))
+            .await
+            .expect("fast stream was blocked by the slow stream")
+            .unwrap();
+        assert_eq!(&buf[..n], b"fast-ok");
+
+        // Only the slow stream was evicted: server receives cmdFIN for it.
+        let fin_sid = tokio::time::timeout(Duration::from_secs(3), fin_rx)
+            .await
+            .expect("no cmdFIN for the evicted slow stream")
+            .unwrap();
+        assert!(!sess.is_closed(), "session must survive a slow stream");
+
+        // The slow stream drains what was already queued and then sees EOF.
+        let mut total = 0usize;
+        let mut big = vec![0u8; 64 * 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), slow_recv.read(&mut big))
+                .await
+                .expect("evicted slow stream never reached EOF")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert!(
+            total > 0 && total < 400 * 512,
+            "slow stream drained {total} bytes"
+        );
+
+        sess.close();
+        let slow_sid = tokio::time::timeout(Duration::from_secs(3), srv)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fin_sid, slow_sid);
     }
 }

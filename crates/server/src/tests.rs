@@ -761,3 +761,752 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     let _ = std::fs::remove_file(&data_path);
     let _ = std::fs::remove_file(data_path.with_file_name("access.log"));
 }
+
+/// Acceptance test for Windows `SIO_UDP_CONNRESET = FALSE` + consecutive `recv_from` error
+/// rebuild on server `FullConeNat`:
+/// - Sending to a closed local UDP port does NOT poison the NAT socket with 10054;
+/// - Sporadic recoverable errors (`< MAX_CONSECUTIVE_RECV_ERRORS`) keep the exact same socket;
+/// - Sustained consecutive errors (`>= MAX_CONSECUTIVE_RECV_ERRORS`) terminate `recv_task` even
+///   while outbound datagrams keep refreshing `last_active`, and the very next datagram rebuilds
+///   a fresh NAT socket and restores reply delivery.
+#[tokio::test]
+async fn full_cone_nat_sporadic_errors_keep_socket_and_sustained_errors_rebuild_and_recover() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let data_path = std::env::temp_dir().join(format!(
+        "game-accel-nat-rebuild-{}.json",
+        store::generate_random_str(8)
+    ));
+    let (state, _) = AppState::load_or_init(InitParams {
+        data_path: data_path.clone(),
+        seed_token: "nat-rebuild-tok".to_string(),
+        public_host: "127.0.0.1".to_string(),
+        udp_port: 0,
+        tcp_port: None,
+        sni: "localhost".to_string(),
+        insecure: true,
+        initial_panel_pass: Some("testpass123".to_string()),
+    })
+    .unwrap();
+
+    let server_cfg = build_server_config(None, None, "localhost", 0).unwrap();
+    let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let (srv_conn_tx, srv_conn_rx) = tokio::sync::oneshot::channel();
+    let ep_bg = server_ep.clone();
+    tokio::spawn(async move {
+        if let Some(inc) = ep_bg.accept().await
+            && let Ok(conn) = inc.await
+        {
+            let _ = srv_conn_tx.send(conn);
+        }
+    });
+
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TestSkipVerify))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    let mut client_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let mut tp = TransportConfig::default();
+    tp.datagram_receive_buffer_size(Some(1024 * 1024));
+    tp.datagram_send_buffer_size(1024 * 1024);
+    client_cfg.transport_config(Arc::new(tp));
+
+    let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client_ep.set_default_client_config(client_cfg);
+    let client_conn = client_ep
+        .connect(server_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let srv_conn = srv_conn_rx.await.unwrap();
+
+    let ticket = state.authenticate_token("nat-rebuild-tok").unwrap();
+    let ctx = Arc::new(StreamContext {
+        counters: ticket.counters,
+        state: state.clone(),
+        link_id: ticket.link_id,
+        link_name: ticket.link_name,
+        client_ip: "127.0.0.1".to_string(),
+        panel_route: None,
+    });
+    let pacer = UdpDupPacer::spawn(srv_conn.clone());
+    let nat = FullConeNat::new(srv_conn.clone(), pacer, ctx);
+
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 256];
+        while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
+            let _ = echo.send_to(&buf[..n], peer).await;
+        }
+    });
+    let closed_udp_addr = {
+        let tmp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tmp.local_addr().unwrap()
+    };
+
+    let flow_id: u16 = 9;
+    let send_pkt = |seq: u16, dst: SocketAddr, msg: &'static [u8]| {
+        UdpFrame {
+            flow_id,
+            seq,
+            flags: FLAG_GAME_MODE,
+            addr: TargetAddr::Ip(dst),
+            payload: Bytes::from_static(msg),
+        }
+        .encode()
+        .unwrap()
+    };
+
+    // 1. Blast closed UDP port + sporadic injected errors (3 < 8) -> same socket, replies work!
+    nat.set_injected_recv_errors(3);
+    for seq in 0u16..10 {
+        nat.handle_datagram(send_pkt(seq, closed_udp_addr, b"dead"))
+            .await
+            .unwrap();
+    }
+    let port1 = nat.local_port_of_flow(flow_id).expect("flow created");
+    nat.handle_datagram(send_pkt(10, echo_addr, b"ok-after-sporadic"))
+        .await
+        .unwrap();
+    let raw1 = tokio::time::timeout(Duration::from_secs(2), client_conn.read_datagram())
+        .await
+        .expect("sporadic errors must not kill NAT replies")
+        .unwrap();
+    assert_eq!(
+        &UdpFrame::decode(raw1).unwrap().payload[..],
+        b"ok-after-sporadic"
+    );
+    assert_eq!(
+        nat.local_port_of_flow(flow_id),
+        Some(port1),
+        "sporadic errors must NOT rebuild the NAT socket"
+    );
+
+    // 2. Sustained consecutive error streak (>= MAX_CONSECUTIVE_RECV_ERRORS) while sends continue:
+    nat.set_injected_recv_errors(protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS);
+    nat.handle_datagram(send_pkt(11, echo_addr, b"wake-rx"))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if !nat.is_flow_alive(flow_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !nat.is_flow_alive(flow_id),
+        "sustained recv errors must exit recv_task"
+    );
+
+    // 3. Next outbound datagram rebuilds the NAT session and restores echo replies!
+    while tokio::time::timeout(Duration::from_millis(2), client_conn.read_datagram())
+        .await
+        .is_ok()
+    {}
+    nat.handle_datagram(send_pkt(12, echo_addr, b"recovered-after-rebuild"))
+        .await
+        .unwrap();
+    let port2 = nat.local_port_of_flow(flow_id).expect("flow rebuilt");
+    assert!(nat.is_flow_alive(flow_id));
+    let raw2 = tokio::time::timeout(Duration::from_secs(2), client_conn.read_datagram())
+        .await
+        .expect("rebuilt NAT session must restore reply delivery")
+        .unwrap();
+    assert_eq!(
+        &UdpFrame::decode(raw2).unwrap().payload[..],
+        b"recovered-after-rebuild"
+    );
+    let _ = port2;
+
+    echo_task.abort();
+    client_conn.close(0u32.into(), b"done");
+    srv_conn.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+    server_ep.close(0u32.into(), b"done");
+    let _ = std::fs::remove_file(&data_path);
+}
+
+/// Acceptance test: when `--brutal-mbps` is enabled on the server and an HTTP/3-over-UDP bulk
+/// download runs simultaneously with game UDP over the outer UDP QUIC lane (`udp_conn`), the
+/// server's UDP lane stays irreversibly pinned to BBR (`ServerLaneCc::PinnedBbr`) from start to
+/// finish while the dedicated TCP lane (`tcp_conn`) uses Brutal (`ServerLaneCc::TcpBrutal`).
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp() {
+    use protocol::brutal::{ServerLaneCc, inspect_server_conn_cc};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let data_path = std::env::temp_dir().join(format!(
+        "game-accel-brutal-lanes-{}.json",
+        store::generate_random_str(8)
+    ));
+    let (state, _) = AppState::load_or_init(InitParams {
+        data_path: data_path.clone(),
+        seed_token: "lane-cc-tok".to_string(),
+        public_host: "127.0.0.1".to_string(),
+        udp_port: 0,
+        tcp_port: None,
+        sni: "localhost".to_string(),
+        insecure: true,
+        initial_panel_pass: Some("testpass123".to_string()),
+    })
+    .unwrap();
+
+    // Enable `--brutal-mbps 200` on the server listener.
+    let server_cfg = build_server_config(None, None, "localhost", 200).unwrap();
+    let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let srv_conns: Arc<Mutex<Vec<quinn::Connection>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_conns_bg = srv_conns.clone();
+    let ep_bg = server_ep.clone();
+    let st_bg = state.clone();
+    let accept_task = tokio::spawn(async move {
+        while let Some(inc) = ep_bg.accept().await {
+            let st = st_bg.clone();
+            let bag = srv_conns_bg.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = inc.await {
+                    bag.lock().unwrap().push(conn.clone());
+                    let _ = handle_connection(conn, st, None, None).await;
+                }
+            });
+        }
+    });
+
+    let build_lane_cfg = |is_udp_lane: bool| -> ClientConfig {
+        let mut tls = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TestSkipVerify))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+        let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let mut tp = TransportConfig::default();
+        if is_udp_lane {
+            tp.datagram_receive_buffer_size(Some(1024 * 1024));
+            tp.datagram_send_buffer_size(128 * 1024);
+        } else {
+            // Mirrors `client::quic::build_client_config(..., is_udp_lane = false, ...)`.
+            tp.datagram_receive_buffer_size(None);
+        }
+        cfg.transport_config(Arc::new(tp));
+        cfg
+    };
+
+    let mut tcp_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    tcp_ep.set_default_client_config(build_lane_cfg(false));
+    let mut udp_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    udp_ep.set_default_client_config(build_lane_cfg(true));
+
+    let tcp_conn = tcp_ep
+        .connect(server_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut ts, mut tr) = tcp_conn.open_bi().await.unwrap();
+    write_auth_request(&mut ts, "lane-cc-tok").await.unwrap();
+    let _ = ts.finish();
+    assert_eq!(tr.read_u8().await.unwrap(), AUTH_OK);
+
+    let udp_conn = udp_ep
+        .connect(server_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut us, mut ur) = udp_conn.open_bi().await.unwrap();
+    write_auth_request(&mut us, "lane-cc-tok").await.unwrap();
+    let _ = us.finish();
+    assert_eq!(ur.read_u8().await.unwrap(), AUTH_OK);
+
+    let (srv_tcp_conn, srv_udp_conn) = {
+        let guard = srv_conns.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        let tcp = guard
+            .iter()
+            .find(|c| c.max_datagram_size().is_none())
+            .unwrap()
+            .clone();
+        let udp = guard
+            .iter()
+            .find(|c| c.max_datagram_size().is_some())
+            .unwrap()
+            .clone();
+        (tcp, udp)
+    };
+    assert_eq!(
+        inspect_server_conn_cc(&srv_tcp_conn),
+        ServerLaneCc::TcpBrutal
+    );
+    assert_eq!(
+        inspect_server_conn_cc(&srv_udp_conn),
+        ServerLaneCc::PinnedBbr
+    );
+
+    // Backend 1: simulated HTTP/3 UDP:443 server blasting ~4 MB of 1000B UDP download packets.
+    let h3_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let h3_addr = h3_srv.local_addr().unwrap();
+    let h3_task = tokio::spawn(async move {
+        let mut req = [0u8; 64];
+        if let Ok((_, peer)) = h3_srv.recv_from(&mut req).await {
+            let chunk = [0x5Au8; 1000];
+            for i in 0..4000u32 {
+                let _ = h3_srv.send_to(&chunk, peer).await;
+                if i % 64 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    });
+
+    // Backend 2: game UDP server echoing small 64B game ticks concurrently.
+    let game_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let game_addr = game_srv.local_addr().unwrap();
+    let game_task = tokio::spawn(async move {
+        let mut buf = [0u8; 128];
+        while let Ok((n, peer)) = game_srv.recv_from(&mut buf).await {
+            let _ = game_srv.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    // Receiver draining both HTTP/3 UDP download (flow 1) and game UDP replies (flow 2) while
+    // continuously asserting `srv_udp_conn` NEVER leaves `PinnedBbr`.
+    let udp_rx_conn = udp_conn.clone();
+    let srv_udp_watch = srv_udp_conn.clone();
+    let srv_tcp_watch = srv_tcp_conn.clone();
+    let rx_collector = tokio::spawn(async move {
+        let mut h3_bytes = 0usize;
+        let mut game_replies = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (h3_bytes < 1_000_000 || game_replies < 15) {
+            assert_eq!(
+                inspect_server_conn_cc(&srv_udp_watch),
+                ServerLaneCc::PinnedBbr,
+                "server UDP lane must stay on BBR during concurrent HTTP/3 download + game UDP"
+            );
+            assert_eq!(
+                inspect_server_conn_cc(&srv_tcp_watch),
+                ServerLaneCc::TcpBrutal
+            );
+            if let Ok(Ok(raw)) =
+                tokio::time::timeout(Duration::from_millis(50), udp_rx_conn.read_datagram()).await
+            {
+                let f = UdpFrame::decode(raw).unwrap();
+                if f.flow_id == 1 {
+                    h3_bytes += f.payload.len();
+                } else if f.flow_id == 2 {
+                    game_replies += 1;
+                }
+            }
+        }
+        (h3_bytes, game_replies)
+    });
+
+    // Trigger the HTTP/3 UDP download on flow 1 AND send concurrent game UDP ticks on flow 2!
+    udp_conn
+        .send_datagram(
+            UdpFrame {
+                flow_id: 1,
+                seq: 0,
+                flags: 0,
+                addr: TargetAddr::Ip(h3_addr),
+                payload: Bytes::from_static(b"GET-H3-BULK"),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+
+    for seq in 0u16..20 {
+        udp_conn
+            .send_datagram(
+                UdpFrame {
+                    flow_id: 2,
+                    seq,
+                    flags: FLAG_GAME_MODE,
+                    addr: TargetAddr::Ip(game_addr),
+                    payload: Bytes::from(vec![0x11; 64]),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            inspect_server_conn_cc(&srv_udp_conn),
+            ServerLaneCc::PinnedBbr,
+            "server UDP lane switched away from BBR on tick {seq}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let (h3_bytes, game_replies) = rx_collector.await.unwrap();
+    assert!(
+        h3_bytes >= 512 * 1024,
+        "expected heavy HTTP/3 UDP download volume, got {h3_bytes} B"
+    );
+    assert!(
+        game_replies >= 10,
+        "expected concurrent game UDP replies, got {game_replies}"
+    );
+    assert_eq!(
+        inspect_server_conn_cc(&srv_udp_conn),
+        ServerLaneCc::PinnedBbr
+    );
+    assert_eq!(
+        inspect_server_conn_cc(&srv_tcp_conn),
+        ServerLaneCc::TcpBrutal
+    );
+
+    h3_task.abort();
+    game_task.abort();
+    accept_task.abort();
+    tcp_conn.close(0u32.into(), b"done");
+    udp_conn.close(0u32.into(), b"done");
+    tcp_ep.close(0u32.into(), b"done");
+    udp_ep.close(0u32.into(), b"done");
+    server_ep.close(0u32.into(), b"done");
+    let _ = std::fs::remove_file(&data_path);
+}
+
+/// Acceptance test for:
+/// 1) Idle/capacity NAT eviction genuinely aborts `recv_task` and releases the underlying OS UDP
+///    socket (`Weak<UdpSocket>::upgrade() == None` and the OS port can be rebound immediately),
+///    even when no reply ever arrives to wake `recv_from`;
+/// 2) Across both dead-socket rebuild AND idle eviction + recreation of the same `flow_id`,
+///    downlink `tx_seq` stays strictly monotonic so the client's real `DedupWindow` (which has
+///    already observed `0..=104`) accepts the very first post-rebuild packet (`#105`) with zero
+///    packets mistakenly dropped as duplicates.
+#[tokio::test]
+async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continuous() {
+    use protocol::dedup::DedupWindow;
+    use protocol::unix_now_secs;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let data_path = std::env::temp_dir().join(format!(
+        "game-accel-nat-lifecycle-{}.json",
+        store::generate_random_str(8)
+    ));
+    let (state, _) = AppState::load_or_init(InitParams {
+        data_path: data_path.clone(),
+        seed_token: "nat-lifecycle-tok".to_string(),
+        public_host: "127.0.0.1".to_string(),
+        udp_port: 0,
+        tcp_port: None,
+        sni: "localhost".to_string(),
+        insecure: true,
+        initial_panel_pass: Some("testpass123".to_string()),
+    })
+    .unwrap();
+
+    let server_cfg = build_server_config(None, None, "localhost", 0).unwrap();
+    let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let (srv_conn_tx, srv_conn_rx) = tokio::sync::oneshot::channel();
+    let ep_bg = server_ep.clone();
+    tokio::spawn(async move {
+        if let Some(inc) = ep_bg.accept().await
+            && let Ok(conn) = inc.await
+        {
+            let _ = srv_conn_tx.send(conn);
+        }
+    });
+
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(TestSkipVerify))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    let mut client_cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let mut tp = TransportConfig::default();
+    tp.datagram_receive_buffer_size(Some(1024 * 1024));
+    tp.datagram_send_buffer_size(1024 * 1024);
+    client_cfg.transport_config(Arc::new(tp));
+
+    let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client_ep.set_default_client_config(client_cfg);
+    let client_conn = client_ep
+        .connect(server_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let srv_conn = srv_conn_rx.await.unwrap();
+
+    let ticket = state.authenticate_token("nat-lifecycle-tok").unwrap();
+    let ctx = Arc::new(StreamContext {
+        counters: ticket.counters,
+        state: state.clone(),
+        link_id: ticket.link_id,
+        link_name: ticket.link_name,
+        client_ip: "127.0.0.1".to_string(),
+        panel_route: None,
+    });
+    let pacer = UdpDupPacer::spawn(srv_conn.clone());
+    let nat = FullConeNat::new(srv_conn.clone(), pacer, ctx);
+
+    // --- Part 1: Silent flow parked in `recv_from` must drop its OS socket on idle eviction ---
+    let silent_sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent_sink.local_addr().unwrap();
+    let silent_flow: u16 = 41;
+    nat.handle_datagram(
+        UdpFrame {
+            flow_id: silent_flow,
+            seq: 0,
+            flags: 0,
+            addr: TargetAddr::Ip(silent_addr),
+            payload: Bytes::from_static(b"one-way-no-reply"),
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let weak_sock = nat
+        .socket_weak_of_flow(silent_flow)
+        .expect("silent flow created");
+    let evicted_port = nat.local_port_of_flow(silent_flow).unwrap();
+    assert!(weak_sock.upgrade().is_some());
+
+    // Simulate idle expiration without any inbound UDP packet ever waking `recv_from`.
+    nat.reap_expired_at(unix_now_secs() + 1000);
+    for _ in 0..50 {
+        if weak_sock.upgrade().is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        weak_sock.upgrade().is_none(),
+        "evicted NatEntry leaked its UdpSocket via recv_task strong reference"
+    );
+    // OS-level proof: the exact local UDP port can now be bound again.
+    let rebound = std::net::UdpSocket::bind(("127.0.0.1", evicted_port));
+    assert!(
+        rebound.is_ok(),
+        "OS UDP port {evicted_port} was not released after NAT eviction: {:?}",
+        rebound.err()
+    );
+    drop(rebound);
+    drop(silent_sink);
+
+    // --- Part 2: Continuous `tx_seq` across socket rebuild & eviction through client DedupWindow ---
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 256];
+        while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
+            let _ = echo.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    let flow_id: u16 = 77;
+    // Exact same deduplicator used by client `tun_mode.rs` and `socks5.rs` per `flow_id`.
+    let mut client_dedup = DedupWindow::new();
+
+    let send_and_recv_deduped = |seq: u16, msg: String| {
+        UdpFrame {
+            flow_id,
+            seq,
+            flags: FLAG_GAME_MODE,
+            addr: TargetAddr::Ip(echo_addr),
+            payload: Bytes::from(msg),
+        }
+        .encode()
+        .unwrap()
+    };
+
+    // Exchange 105 packets (`0..105`) so client `DedupWindow` advances `max_seq` to `104`
+    // (well below `RESET_DISTANCE = 1024`, where a reset to `0` used to black-hole 105 packets!).
+    for seq in 0u16..105 {
+        let expected = format!("pre-{seq}");
+        nat.handle_datagram(send_and_recv_deduped(seq, expected.clone()))
+            .await
+            .unwrap();
+        let delivered = loop {
+            let raw = tokio::time::timeout(Duration::from_secs(2), client_conn.read_datagram())
+                .await
+                .expect("pre-rebuild reply timeout")
+                .unwrap();
+            let f = UdpFrame::decode(raw).unwrap();
+            if f.flow_id == flow_id && client_dedup.check_and_insert(f.seq) {
+                break f;
+            }
+        };
+        assert_eq!(delivered.seq, seq);
+        assert_eq!(&delivered.payload[..], expected.as_bytes());
+    }
+
+    // Trigger sustained recv errors -> NAT socket dies & rebuilds on next packet.
+    nat.set_injected_recv_errors(protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS);
+    nat.handle_datagram(send_and_recv_deduped(105, "trigger-abort".to_string()))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if !nat.is_flow_alive(flow_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!nat.is_flow_alive(flow_id));
+    // Drain any stray paced duplicate from before the abort through `client_dedup`.
+    while let Ok(Ok(raw)) =
+        tokio::time::timeout(Duration::from_millis(15), client_conn.read_datagram()).await
+    {
+        let f = UdpFrame::decode(raw).unwrap();
+        if f.flow_id == flow_id {
+            let _ = client_dedup.check_and_insert(f.seq);
+        }
+    }
+
+    // Send 10 packets after rebuild: EVERY SINGLE ONE (starting from the very 1st packet!)
+    // must pass `client_dedup.check_and_insert(f.seq)` without a single false duplicate drop!
+    for idx in 0u16..10 {
+        let up_seq = 106 + idx;
+        let expected = format!("post-rebuild-{idx}");
+        nat.handle_datagram(send_and_recv_deduped(up_seq, expected.clone()))
+            .await
+            .unwrap();
+        let delivered = loop {
+            let raw = tokio::time::timeout(Duration::from_millis(500), client_conn.read_datagram())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("post-rebuild packet #{idx} was dropped by client DedupWindow!")
+                })
+                .unwrap();
+            let f = UdpFrame::decode(raw).unwrap();
+            if f.flow_id == flow_id && client_dedup.check_and_insert(f.seq) {
+                break f;
+            }
+        };
+        assert!(
+            delivered.seq >= 105 + idx,
+            "expected continuous tx_seq >= {}, got {}",
+            105 + idx,
+            delivered.seq
+        );
+        assert_eq!(&delivered.payload[..], expected.as_bytes());
+    }
+
+    // Also verify idle eviction + >4096 other flows touching the table while `flow_id` has NO
+    // `NatEntry` still preserves `flow_id`'s downlink `tx_seq` (no reset to 0 / no 105-packet drop)!
+    nat.reap_expired_at(unix_now_secs() + 1000);
+    assert!(!nat.has_entry(flow_id));
+    for other_fid in 1000u16..6000u16 {
+        let _ = nat.advance_tx_seq_for_test(other_fid);
+    }
+    while let Ok(Ok(raw)) =
+        tokio::time::timeout(Duration::from_millis(15), client_conn.read_datagram()).await
+    {
+        let f = UdpFrame::decode(raw).unwrap();
+        if f.flow_id == flow_id {
+            let _ = client_dedup.check_and_insert(f.seq);
+        }
+    }
+    nat.handle_datagram(send_and_recv_deduped(
+        120,
+        "post-evict-and-5000-flows".to_string(),
+    ))
+    .await
+    .unwrap();
+    let after_evict = loop {
+        let raw = tokio::time::timeout(Duration::from_millis(500), client_conn.read_datagram())
+            .await
+            .expect("post-eviction reply after >4096 flows was dropped by client DedupWindow!")
+            .unwrap();
+        let f = UdpFrame::decode(raw).unwrap();
+        if f.flow_id == flow_id && client_dedup.check_and_insert(f.seq) {
+            break f;
+        }
+    };
+    assert_eq!(&after_evict.payload[..], b"post-evict-and-5000-flows");
+
+    // --- Part 3: When `recv_task` exits normally on errors and removes its own `NatEntry` from
+    // `entries`, the upstream `DedupWindow` in `FlowMeta` MUST still survive so a late game-mode
+    // duplicate copy arriving right after rebuild is NOT forwarded twice to the game server! ---
+    let game_target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let game_target_addr = game_target.local_addr().unwrap();
+    let received_by_game: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_bg = received_by_game.clone();
+    let game_target_task = tokio::spawn(async move {
+        let mut buf = [0u8; 256];
+        loop {
+            // Note: echoing to the just-closed pre-rebuild NAT port triggers Windows 10054 on
+            // this plain test socket, so keep receiving across transient errors.
+            if let Ok((n, peer)) = game_target.recv_from(&mut buf).await {
+                received_bg.lock().unwrap().push(buf[..n].to_vec());
+                let _ = game_target.send_to(&buf[..n], peer).await;
+            }
+        }
+    });
+
+    let dup_flow: u16 = 88;
+    let make_game_pkt = |seq: u16, msg: &'static [u8]| {
+        UdpFrame {
+            flow_id: dup_flow,
+            seq,
+            flags: FLAG_GAME_MODE,
+            addr: TargetAddr::Ip(game_target_addr),
+            payload: Bytes::from_static(msg),
+        }
+        .encode()
+        .unwrap()
+    };
+
+    // 1) Original game packet `seq = 50` arrives and is forwarded once; simultaneously inject
+    //    sustained recv errors so `recv_task` exits and removes `dup_flow` from `nat.entries`.
+    nat.set_injected_recv_errors(protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS);
+    nat.handle_datagram(make_game_pkt(50, b"game-shot-50"))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if !nat.has_entry(dup_flow) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !nat.has_entry(dup_flow),
+        "recv_task must have removed its own NatEntry before rebuild"
+    );
+
+    // Make this socketless flow older than 5,000 new, unexpired upstream records.
+    // Use the socket registration path without allocating thousands of OS sockets.
+    let later = unix_now_secs() + 1;
+    for fid in 1000..6000 {
+        nat.register_upstream_flow_for_test(fid, later);
+    }
+
+    // 2) Late dual-send copy of `seq = 50` arrives AFTER `NatEntry` was removed, followed by new
+    //    packet `seq = 51`. The rebuilt flow must drop duplicate `seq = 50` and forward `seq = 51`!
+    nat.handle_datagram(make_game_pkt(50, b"game-shot-50"))
+        .await
+        .unwrap();
+    nat.handle_datagram(make_game_pkt(51, b"game-shot-51"))
+        .await
+        .unwrap();
+
+    for _ in 0..100 {
+        if received_by_game.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Give a brief beat to catch any erroneous extra forwarding.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let got_game = received_by_game.lock().unwrap().clone();
+    assert_eq!(
+        got_game,
+        vec![b"game-shot-50".to_vec(), b"game-shot-51".to_vec()],
+        "late duplicate seq=50 must NOT be delivered twice across NatEntry self-removal + rebuild"
+    );
+
+    game_target_task.abort();
+    echo_task.abort();
+    client_conn.close(0u32.into(), b"done");
+    srv_conn.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+    server_ep.close(0u32.into(), b"done");
+    let _ = std::fs::remove_file(&data_path);
+}

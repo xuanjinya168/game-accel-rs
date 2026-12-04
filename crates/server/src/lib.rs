@@ -430,13 +430,15 @@ pub(crate) async fn handle_connection(
         conn.close(0u32.into(), b"revoked");
         anyhow::bail!("link '{}' revoked before registration", ticket.link_name);
     };
+    let lane_cc = protocol::brutal::configure_server_conn_cc(&conn);
     auth_send.write_all(&[AUTH_OK]).await?;
     let _ = auth_send.finish();
     info!(
-        "client {} authenticated as link '{}' ({})",
+        "client {} authenticated as link '{}' ({}, cc={:?})",
         conn.remote_address(),
         ticket.link_name,
-        ticket.link_id
+        ticket.link_id,
+        lane_cc
     );
 
     let ctx = Arc::new(StreamContext {

@@ -187,6 +187,11 @@ pub(crate) async fn handle_hy2_connection(
         uni_task.abort();
         bail!("link '{}' revoked before registration", ticket.link_name);
     };
+    let lane_cc = protocol::brutal::configure_server_conn_cc(&conn);
+    debug!(
+        "Hysteria2 connection {} lane congestion controller -> {:?}",
+        client_ip, lane_cc
+    );
 
     let ctx = Arc::new(StreamContext {
         counters: ticket.counters.clone(),
@@ -344,18 +349,34 @@ async fn handle_hy2_tcp_stream(
     .await
 }
 
+struct Hy2AliveGuard(Arc<AtomicBool>);
+
+impl Drop for Hy2AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct Hy2UdpSession {
     socket: Arc<UdpSocket>,
     dual_stack: bool,
     last_active: Arc<AtomicU64>,
     idle_timeout_secs: AtomicU64,
+    alive: Arc<AtomicBool>,
     seen_full: AtomicBool,
     seen_targets: Mutex<HashSet<String>>,
     rx_task: JoinHandle<()>,
 }
 
+impl Hy2UdpSession {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.rx_task.is_finished()
+    }
+}
+
 impl Drop for Hy2UdpSession {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         self.rx_task.abort();
     }
 }
@@ -466,7 +487,16 @@ impl Hy2UdpManager {
             (false, SocketAddr::V6(_)) => return Ok(()),
             _ => dst,
         };
-        let sent = session.socket.send_to(&payload, send_addr).await?;
+        let sent = match protocol::udp::try_send_to(&session.socket, &payload, send_addr) {
+            protocol::udp::TrySend::Sent(n) => n,
+            // Kernel send buffer full: drop instead of stalling the inline datagram loop
+            // that serves every other game flow on this connection.
+            protocol::udp::TrySend::WouldBlock => return Ok(()),
+            protocol::udp::TrySend::Failed(e) => {
+                debug!("hy2 udp send to {send_addr} failed: {e}");
+                return Ok(());
+            }
+        };
         self.ctx
             .counters
             .tx_bytes
@@ -516,7 +546,9 @@ impl Hy2UdpManager {
         if self.closed.load(Ordering::Acquire) {
             bail!("hy2 udp manager closed");
         }
-        if let Some(existing) = self.sessions.get(&session_id) {
+        if let Some(existing) = self.sessions.get(&session_id)
+            && existing.is_alive()
+        {
             return Ok(existing.clone());
         }
 
@@ -524,8 +556,11 @@ impl Hy2UdpManager {
         if self.closed.load(Ordering::Acquire) {
             bail!("hy2 udp manager closed");
         }
-        if let Some(existing) = self.sessions.get(&session_id) {
-            return Ok(existing.clone());
+        if let Some(existing) = self.sessions.get(&session_id).map(|e| e.clone()) {
+            if existing.is_alive() {
+                return Ok(existing);
+            }
+            self.sessions.remove(&session_id);
         }
 
         evict_expired_or_oldest(&self.sessions, MAX_NAT_ENTRIES, now_secs(), |sess| {
@@ -538,16 +573,40 @@ impl Hy2UdpManager {
         let (std_sock, dual_stack) = bind_nat_socket()?;
         let socket = Arc::new(UdpSocket::from_std(std_sock)?);
         let last_active = Arc::new(AtomicU64::new(now_secs()));
+        let alive = Arc::new(AtomicBool::new(true));
 
         let rx_sock = socket.clone();
         let rx_conn = self.conn.clone();
         let rx_counters = self.ctx.counters.clone();
         let rx_last = last_active.clone();
+        let rx_alive = alive.clone();
         let rx_pid = self.tx_packet_id.clone();
+        let rx_sessions = self.sessions.clone();
 
         let rx_task = tokio::spawn(async move {
+            let _alive_guard = Hy2AliveGuard(rx_alive);
             let mut buf = vec![0u8; 65_535];
-            'recv: while let Ok((n, src_addr)) = rx_sock.recv_from(&mut buf).await {
+            let mut err_tracker = protocol::udp::RecvErrorTracker::new();
+            'recv: loop {
+                let (n, src_addr) = match rx_sock.recv_from(&mut buf).await {
+                    Ok(v) => {
+                        err_tracker.on_ok();
+                        v
+                    }
+                    Err(e) => match err_tracker.on_err(&e) {
+                        protocol::udp::RecvErrorAction::Continue => {
+                            debug!("transient hy2 udp recv error on session {session_id}: {e}");
+                            continue;
+                        }
+                        protocol::udp::RecvErrorAction::AbortSession => {
+                            tracing::warn!(
+                                "hy2 udp recv on session {session_id} exiting after {} error(s) ({e}); next send will rebuild",
+                                err_tracker.streak().max(1)
+                            );
+                            break;
+                        }
+                    },
+                };
                 rx_last.store(now_secs(), Ordering::Relaxed);
                 rx_counters.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 let src_addr = SocketAddr::new(src_addr.ip().to_canonical(), src_addr.port());
@@ -562,6 +621,8 @@ impl Hy2UdpManager {
                     }
                 }
             }
+            drop(_alive_guard);
+            rx_sessions.remove_if(&session_id, |_, s| !s.is_alive());
         });
 
         let entry = Arc::new(Hy2UdpSession {
@@ -569,6 +630,7 @@ impl Hy2UdpManager {
             dual_stack,
             last_active,
             idle_timeout_secs: AtomicU64::new(idle_timeout_for_port(target_port)),
+            alive,
             seen_full: AtomicBool::new(false),
             seen_targets: Mutex::new(HashSet::new()),
             rx_task,

@@ -1,7 +1,7 @@
 use super::MAX_IDLE_SESSIONS;
 use super::session::{AnyTlsSession, StreamEvent, WriteCmd};
 use bytes::Bytes;
-use protocol::anytls::{CMD_FIN, MAX_PSH_PAYLOAD};
+use protocol::anytls::MAX_PSH_PAYLOAD;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -34,15 +34,12 @@ impl StreamGuard {
         if self.fin_sent.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Only send `cmdFIN` if the stream is still registered (not already closed by remote `cmdFIN`)
-        // and the session itself is still alive (spec v0.0.10).
-        if !self.session.is_closed() && self.session.streams.contains_key(&self.stream_id) {
-            let _ = self.session.write_tx.try_send(WriteCmd::Control {
-                cmd: CMD_FIN,
-                stream_id: self.stream_id,
-                data: Vec::new(),
-                set_buffering: None,
-            });
+        // Only send `cmdFIN` if the stream is still registered (not already closed by remote
+        // `cmdFIN` or by slow-stream eviction, which sends its own FIN) and the session itself
+        // is still alive (spec v0.0.10). Removing it here claims the FIN exactly once, and the
+        // reliable path never drops it on a momentarily full write queue.
+        if self.session.streams.remove(&self.stream_id).is_some() {
+            self.session.send_fin_reliably(self.stream_id);
         }
     }
 }

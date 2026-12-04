@@ -67,7 +67,8 @@ struct Args {
     #[arg(long)]
     masquerade_dir: Option<PathBuf>,
 
-    /// Optional Brutal congestion-control target rate in Mbps for server listener QUIC transport (0 = BBR default)
+    /// Optional Brutal congestion-control target rate in Mbps for dedicated TCP QUIC lanes (0 = BBR default).
+    /// Any datagram-capable UDP lane (game UDP + proxied HTTP/3) is permanently pinned to BBR.
     #[arg(long, default_value_t = 0)]
     brutal_mbps: u32,
 }

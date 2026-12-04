@@ -1,6 +1,6 @@
 use crate::relay::{ClientStats, TUN_FLOW_MIN};
 use crate::rules::{DOMESTIC_DNS, DnsRoute, Route, Router};
-use crate::tun_pkt::{TunIngressPacket, TunIngressParser, build_udp_ip_packets};
+use crate::tun_pkt::{TunIngressPacket, TunIngressParser, build_udp_ip_packets_into};
 use crate::tunnel::{TunnelSession, Tunnels};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -13,7 +13,7 @@ use protocol::unix_now_secs as now_secs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
@@ -271,16 +271,162 @@ impl Drop for TunUdpSession {
     }
 }
 
+struct RxAliveGuard(Arc<AtomicBool>);
+
+impl Drop for RxAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct TunDirectUdpSession {
     socket: Arc<tokio::net::UdpSocket>,
     last_active: Arc<AtomicU64>,
     idle_timeout_secs: AtomicU64,
+    alive: Arc<AtomicBool>,
     rx_task: JoinHandle<()>,
+}
+
+impl TunDirectUdpSession {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.rx_task.is_finished()
+    }
 }
 
 impl Drop for TunDirectUdpSession {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         self.rx_task.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_or_create_direct_udp_session(
+    direct_map: &DirectUdpMap,
+    router_udp: &Arc<Router>,
+    out_tx: &mpsc::Sender<(Bytes, SocketAddr, SocketAddr, bool)>,
+    local_src: SocketAddr,
+    actual_dst: SocketAddr,
+    spoof_reply_src: Option<SocketAddr>,
+    now: u64,
+    #[cfg(test)] injected_recv_errors: Option<Arc<std::sync::atomic::AtomicU32>>,
+) -> Option<Arc<TunDirectUdpSession>> {
+    let direct_idle_secs = if actual_dst.port() == 53 {
+        TUN_DNS_IDLE_TIMEOUT_SECS
+    } else {
+        TUN_UDP_IDLE_TIMEOUT_SECS
+    };
+    let direct_key = (local_src, spoof_reply_src);
+    if let Some(existing) = direct_map.get(&direct_key).map(|e| e.clone()) {
+        // Only reuse a session whose receive loop is still alive; otherwise outbound packets
+        // would keep refreshing `last_active` on a deaf socket forever.
+        if existing.is_alive() {
+            existing.last_active.store(now, Ordering::Relaxed);
+            existing
+                .idle_timeout_secs
+                .fetch_max(direct_idle_secs, Ordering::Relaxed);
+            return Some(existing);
+        }
+        debug!("TUN direct UDP rx task for {local_src} ended; rebuilding session");
+        direct_map.remove_if(&direct_key, |_, v| Arc::ptr_eq(v, &existing));
+    }
+
+    let sock = match router_udp.dialer.bind_udp_v4() {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            warn!("TUN bind direct UDP failed: {e}");
+            return None;
+        }
+    };
+    let last_active = Arc::new(AtomicU64::new(now));
+    let alive = Arc::new(AtomicBool::new(true));
+    let last_active_rx = last_active.clone();
+    let alive_rx = alive.clone();
+    let sock_rx = sock.clone();
+    let out_tx_direct = out_tx.clone();
+    let router_rx = router_udp.clone();
+    let map_rx = direct_map.clone();
+    let rx_handle = tokio::spawn(async move {
+        let _alive_guard = RxAliveGuard(alive_rx);
+        // Full 64 KiB datagram buffer: a smaller one makes Windows fail `recv_from` with
+        // WSAEMSGSIZE (10040) on large replies.
+        let mut buf = vec![0u8; 65_535];
+        let mut err_tracker = protocol::udp::RecvErrorTracker::new();
+        loop {
+            #[cfg(test)]
+            if let Some(rem) = &injected_recv_errors
+                && rem
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                let sim = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+                match err_tracker.on_err(&sim) {
+                    protocol::udp::RecvErrorAction::Continue => continue,
+                    protocol::udp::RecvErrorAction::AbortSession => break,
+                }
+            }
+
+            let (n, src) = match sock_rx.recv_from(&mut buf).await {
+                Ok(v) => {
+                    err_tracker.on_ok();
+                    v
+                }
+                Err(e) => match err_tracker.on_err(&e) {
+                    protocol::udp::RecvErrorAction::Continue => {
+                        if err_tracker.streak() == 1 {
+                            debug!("TUN direct UDP recv for {local_src} transient error: {e}");
+                        }
+                        continue;
+                    }
+                    protocol::udp::RecvErrorAction::AbortSession => {
+                        warn!(
+                            "TUN direct UDP recv for {local_src} exiting after {} error(s) ({e}); next send will rebuild",
+                            err_tracker.streak().max(1)
+                        );
+                        break;
+                    }
+                },
+            };
+            last_active_rx.store(now_secs(), Ordering::Relaxed);
+            let data = Bytes::copy_from_slice(&buf[..n]);
+            if src.port() == 53 {
+                router_rx.record_dns_answer(&data);
+            }
+            let reply_src = match spoof_reply_src {
+                Some(orig) if src == actual_dst => orig,
+                _ => SocketAddr::new(src.ip().to_canonical(), src.port()),
+            };
+            if out_tx_direct
+                .send((data, reply_src, local_src, false))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        // Evict our dead session right away so idle sockets don't wait for the reaper either.
+        map_rx.remove_if(&direct_key, |_, v| !v.is_alive());
+    });
+    let session = Arc::new(TunDirectUdpSession {
+        socket: sock,
+        last_active,
+        idle_timeout_secs: AtomicU64::new(direct_idle_secs),
+        alive,
+        rx_task: rx_handle,
+    });
+    direct_map.insert(direct_key, session.clone());
+    Some(session)
+}
+
+pub(crate) fn classify_udp_tx_exit(
+    res: std::result::Result<bool, tokio::task::JoinError>,
+) -> anyhow::Error {
+    match res {
+        Ok(true) => crate::error::ConnectError::TunnelLost {
+            detail: "TUN UDP 主隧道连接已断开".to_string(),
+        }
+        .into(),
+        other => anyhow::anyhow!("TUN UDP 上行任务异常退出 ({other:?})"),
     }
 }
 
@@ -573,7 +719,7 @@ pub async fn run_tun_mode(
         }
     });
 
-    let (out_tx, mut out_rx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr, bool)>(1024);
+    let (out_tx, mut out_rx) = mpsc::channel::<(Bytes, SocketAddr, SocketAddr, bool)>(1024);
 
     let tunnels_udp = tunnels.clone();
     let stats_tx = stats.clone();
@@ -584,6 +730,7 @@ pub async fn run_tun_mode(
     let out_tx_tunnel = out_tx.clone();
 
     let mut udp_tx_task = Some(tokio::spawn(async move {
+        let mut primary_closed = false;
         while let Some((payload, local_src, remote_dst)) = udp_in_rx.recv().await {
             let now = now_secs();
 
@@ -609,71 +756,27 @@ pub async fn run_tun_mode(
                 };
 
             if let Some((actual_dst, spoof_reply_src)) = direct_target {
-                let direct_idle_secs = if actual_dst.port() == 53 {
-                    TUN_DNS_IDLE_TIMEOUT_SECS
-                } else {
-                    TUN_UDP_IDLE_TIMEOUT_SECS
-                };
-                let direct_key = (local_src, spoof_reply_src);
-                let d_session = if let Some(existing) = direct_map.get(&direct_key) {
-                    existing.last_active.store(now, Ordering::Relaxed);
-                    existing
-                        .idle_timeout_secs
-                        .fetch_max(direct_idle_secs, Ordering::Relaxed);
-                    existing.clone()
-                } else {
-                    let sock = match router_udp.dialer.bind_udp_v4() {
-                        Ok(s) => Arc::new(s),
-                        Err(e) => {
-                            warn!("TUN bind direct UDP failed: {e}");
-                            continue;
-                        }
-                    };
-                    let last_active = Arc::new(AtomicU64::new(now));
-                    let last_active_rx = last_active.clone();
-                    let sock_rx = sock.clone();
-                    let out_tx_direct = out_tx.clone();
-                    let router_rx = router_udp.clone();
-                    let rx_handle = tokio::spawn(async move {
-                        let mut buf = vec![0u8; 4096];
-                        loop {
-                            let Ok((n, src)) = sock_rx.recv_from(&mut buf).await else {
-                                break;
-                            };
-                            last_active_rx.store(now_secs(), Ordering::Relaxed);
-                            let data = buf[..n].to_vec();
-                            if src.port() == 53 {
-                                router_rx.record_dns_answer(&data);
-                            }
-                            let reply_src = match spoof_reply_src {
-                                Some(orig) if src == actual_dst => orig,
-                                _ => SocketAddr::new(src.ip().to_canonical(), src.port()),
-                            };
-                            if out_tx_direct
-                                .send((data, reply_src, local_src, false))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
-                    let session = Arc::new(TunDirectUdpSession {
-                        socket: sock,
-                        last_active,
-                        idle_timeout_secs: AtomicU64::new(if actual_dst.port() == 53 {
-                            TUN_DNS_IDLE_TIMEOUT_SECS
-                        } else {
-                            TUN_UDP_IDLE_TIMEOUT_SECS
-                        }),
-                        rx_task: rx_handle,
-                    });
-                    direct_map.insert(direct_key, session.clone());
-                    session
+                let Some(d_session) = get_or_create_direct_udp_session(
+                    &direct_map,
+                    &router_udp,
+                    &out_tx,
+                    local_src,
+                    actual_dst,
+                    spoof_reply_src,
+                    now,
+                    #[cfg(test)]
+                    None,
+                ) else {
+                    continue;
                 };
 
-                if let Err(e) = d_session.socket.send_to(&payload, actual_dst).await {
-                    debug!("tun direct udp send to {actual_dst} failed: {e}");
+                // Never await socket writability here: this loop serves every TUN UDP flow,
+                // so one saturated socket must only drop its own datagram.
+                match protocol::udp::try_send_to(&d_session.socket, &payload, actual_dst) {
+                    protocol::udp::TrySend::Sent(_) | protocol::udp::TrySend::WouldBlock => {}
+                    protocol::udp::TrySend::Failed(e) => {
+                        debug!("tun direct udp send to {actual_dst} failed: {e}");
+                    }
                 }
                 continue;
             }
@@ -696,7 +799,10 @@ pub async fn run_tun_mode(
                 TUN_UDP_IDLE_TIMEOUT_SECS
             };
             let session = match flow_map.get(&flow_key).map(|e| e.clone()) {
-                Some(existing) if Arc::ptr_eq(&existing.tunnel, tunnel_udp) => {
+                Some(existing)
+                    if Arc::ptr_eq(&existing.tunnel, tunnel_udp)
+                        && !existing.rx_task.is_finished() =>
+                {
                     existing.last_active.store(now, Ordering::Relaxed);
                     existing
                         .idle_timeout_secs
@@ -731,7 +837,7 @@ pub async fn run_tun_mode(
                                     router_hint.record_dns_answer(&frame.payload);
                                 }
                                 if out_tx_clone
-                                    .send((frame.payload.to_vec(), remote_src, local_src, true))
+                                    .send((frame.payload, remote_src, local_src, true))
                                     .await
                                     .is_err()
                                 {
@@ -775,6 +881,7 @@ pub async fn run_tun_mode(
                 flow_map.remove(&flow_key);
                 if slot == TunnelSlot::Primary {
                     warn!("TUN UDP primary tunnel closed, stopping TUN UDP tx loop");
+                    primary_closed = true;
                     break;
                 }
                 // Secondary (domestic) lane died mid-session: drop only this secondary flow so
@@ -788,17 +895,26 @@ pub async fn run_tun_mode(
                 .tx_bytes
                 .fetch_add(payload_len as u64, Ordering::Relaxed);
         }
+        primary_closed
     }));
 
     let stats_rx = stats.clone();
     let mut udp_rx_task = Some(tokio::spawn(async move {
         let next_ip_id = AtomicU16::new(1);
+        let mut pkts: Vec<Vec<u8>> = Vec::with_capacity(4);
         while let Some((data, remote_src, local_dst, count_rx)) = out_rx.recv().await {
             let len = data.len() as u64;
-            let pkts =
-                build_udp_ip_packets(&data, remote_src, local_dst, tun_mtu as usize, &next_ip_id);
+            pkts.clear();
+            build_udp_ip_packets_into(
+                &data,
+                remote_src,
+                local_dst,
+                tun_mtu as usize,
+                &next_ip_id,
+                &mut pkts,
+            );
             let mut sent_ok = !pkts.is_empty();
-            for pkt in pkts {
+            for pkt in pkts.drain(..) {
                 if udp_egress_tx.send(pkt).await.is_err() {
                     sent_ok = false;
                     break;
@@ -817,7 +933,7 @@ pub async fn run_tun_mode(
         }
     }));
 
-    let mut fatal_reason: Option<String> = None;
+    let mut fatal_err: Option<anyhow::Error> = None;
     tokio::select! {
         _ = async {
             loop {
@@ -832,31 +948,31 @@ pub async fn run_tun_mode(
         res = await_opt(&mut tun_to_stack) => {
             tun_to_stack = None;
             if !*shutdown_rx.borrow() {
-                fatal_reason = Some(format!("TUN 读包任务异常退出 ({res:?})"));
+                fatal_err = Some(anyhow::anyhow!("TUN 读包任务异常退出 ({res:?})"));
             }
         }
         res = await_opt(&mut stack_to_tun) => {
             stack_to_tun = None;
             if !*shutdown_rx.borrow() {
-                fatal_reason = Some(format!("TUN 写包任务异常退出 ({res:?})"));
+                fatal_err = Some(anyhow::anyhow!("TUN 写包任务异常退出 ({res:?})"));
             }
         }
         res = await_opt(&mut udp_tx_task) => {
             udp_tx_task = None;
             if !*shutdown_rx.borrow() {
-                fatal_reason = Some(format!("TUN UDP 上行任务异常退出 ({res:?})"));
+                fatal_err = Some(classify_udp_tx_exit(res));
             }
         }
         res = await_opt(&mut udp_rx_task) => {
             udp_rx_task = None;
             if !*shutdown_rx.borrow() {
-                fatal_reason = Some(format!("TUN UDP 下行任务异常退出 ({res:?})"));
+                fatal_err = Some(anyhow::anyhow!("TUN UDP 下行任务异常退出 ({res:?})"));
             }
         }
         res = await_opt(&mut runner_task) => {
             runner_task = None;
             if !*shutdown_rx.borrow() {
-                fatal_reason = Some(format!("TUN TCP 协议栈异常退出 ({res:?})"));
+                fatal_err = Some(anyhow::anyhow!("TUN TCP 协议栈异常退出 ({res:?})"));
             }
         }
     }
@@ -906,8 +1022,8 @@ pub async fn run_tun_mode(
         }
     }
     emit("TUN 虚拟网卡与系统路由已安全还原".to_string());
-    if let Some(reason) = fatal_reason {
-        bail!("{reason}");
+    if let Some(err) = fatal_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -975,7 +1091,11 @@ async fn handle_tun_tcp(
 
 #[cfg(test)]
 mod tests {
-    use super::is_retryable_wintun_create_error;
+    use super::*;
+    use crate::rules::{
+        CustomRulesCell, DomesticEgress, DomesticEgressCell, RouteMode, RouteModeCell, RuleData,
+    };
+    use std::sync::atomic::AtomicU32;
 
     #[test]
     fn wintun_retryable_create_errors() {
@@ -988,5 +1108,120 @@ mod tests {
         assert!(!is_retryable_wintun_create_error(
             &std::io::Error::from_raw_os_error(126)
         ));
+    }
+
+    #[test]
+    fn tun_udp_tx_primary_close_preserves_tunnel_lost() {
+        let err = classify_udp_tx_exit(Ok(true));
+        assert!(crate::classify(&err).is_tunnel_lost());
+        let plain = classify_udp_tx_exit(Ok(false));
+        assert!(!crate::classify(&plain).is_tunnel_lost());
+    }
+
+    /// Sporadic ICMP/10054 errors (`< MAX_CONSECUTIVE_RECV_ERRORS`) must NOT rebuild the direct
+    /// UDP session, whereas a sustained error streak (`>= MAX_CONSECUTIVE_RECV_ERRORS`) must
+    /// terminate `rx_task` even while sends keep refreshing `last_active`, so the very next send
+    /// rebuilds a fresh socket and restores reply delivery.
+    #[tokio::test]
+    async fn direct_udp_sporadic_errors_keep_socket_and_sustained_errors_rebuild_and_recover() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
+                let _ = echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let router = Arc::new(Router::new(
+            RouteModeCell::new(RouteMode::Direct),
+            DomesticEgressCell::new(DomesticEgress::Direct),
+            CustomRulesCell::empty(),
+            RuleData::shared(None),
+        ));
+        let direct_map: DirectUdpMap = Arc::new(DashMap::new());
+        let (out_tx, mut out_rx) = mpsc::channel::<(Bytes, SocketAddr, SocketAddr, bool)>(32);
+        let local_src: SocketAddr = "10.0.88.2:55000".parse().unwrap();
+        let inject = Arc::new(AtomicU32::new(3));
+
+        // 1. 3 sporadic recoverable errors (< 8) + 1 real echo: same socket stays alive!
+        let s1 = get_or_create_direct_udp_session(
+            &direct_map,
+            &router,
+            &out_tx,
+            local_src,
+            echo_addr,
+            None,
+            100,
+            Some(inject.clone()),
+        )
+        .unwrap();
+        let port1 = s1.socket.local_addr().unwrap().port();
+        assert!(matches!(
+            protocol::udp::try_send_to(&s1.socket, b"ping-1", echo_addr),
+            protocol::udp::TrySend::Sent(6)
+        ));
+        let (reply1, src1, dst1, _) = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("sporadic errors must not kill direct UDP replies")
+            .unwrap();
+        assert_eq!(&reply1[..], b"ping-1");
+        assert_eq!((src1, dst1), (echo_addr, local_src));
+
+        // Subsequent send still reuses the exact same socket (zero rebuilds on sporadic errors).
+        let s1_reused = get_or_create_direct_udp_session(
+            &direct_map,
+            &router,
+            &out_tx,
+            local_src,
+            echo_addr,
+            None,
+            101,
+            Some(inject.clone()),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&s1, &s1_reused));
+        assert_eq!(s1_reused.socket.local_addr().unwrap().port(), port1);
+
+        // 2. Sustained consecutive error streak (>= MAX_CONSECUTIVE_RECV_ERRORS):
+        //    keep sending to refresh `last_active`, then wake `rx_task` to hit the streak.
+        inject.store(
+            protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS,
+            Ordering::Release,
+        );
+        let _ = protocol::udp::try_send_to(&s1.socket, b"trigger", echo_addr);
+        for _ in 0..100 {
+            if !s1.is_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!s1.is_alive(), "sustained recv errors must exit rx_task");
+
+        // 3. The very next outbound packet must rebuild a brand-new session and restore replies!
+        let s2 = get_or_create_direct_udp_session(
+            &direct_map,
+            &router,
+            &out_tx,
+            local_src,
+            echo_addr,
+            None,
+            105,
+            Some(inject),
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&s1, &s2), "dead session must be replaced");
+        assert!(s2.is_alive());
+        while out_rx.try_recv().is_ok() {}
+        assert!(matches!(
+            protocol::udp::try_send_to(&s2.socket, b"ping-recovered", echo_addr),
+            protocol::udp::TrySend::Sent(14)
+        ));
+        let (reply2, _, _, _) = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("rebuilt direct UDP session must restore reply delivery")
+            .unwrap();
+        assert_eq!(&reply2[..], b"ping-recovered");
+        echo_task.abort();
     }
 }

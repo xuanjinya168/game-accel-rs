@@ -3,6 +3,7 @@ pub mod direct;
 pub(crate) mod dns_msg;
 pub mod error;
 pub(crate) mod http_proxy;
+pub mod netwatch;
 pub(crate) mod quic;
 pub mod relay;
 pub mod rules;
@@ -14,10 +15,13 @@ pub mod tunnel;
 
 pub use error::{ConnectError, classify};
 
-pub use quic::{resolve_server_addr, validate_server_addr};
+pub use quic::{resolve_server_addr, resolve_server_addrs, validate_server_addr};
 
 use crate::anytls::AnyTlsClient;
-use crate::quic::{bind_tuned_udp_socket, build_client_config, unspecified_bind_for};
+use crate::quic::{
+    MAX_CONNECT_CANDIDATES, PROBE_TOTAL_TIMEOUT, attempt_plan, bind_tuned_udp_socket,
+    build_client_config, race_candidates_within, unspecified_bind_for,
+};
 use crate::relay::{ClientStats, UdpDispatchMap};
 use crate::rules::{
     CustomRulesCell, DomesticEgress, DomesticEgressCell, RouteModeCell, Router, RuleData,
@@ -149,18 +153,18 @@ impl Upstream {
 
     fn spawn_watchdog<F>(&self, on_dead: F) -> AbortOnDrop
     where
-        F: FnOnce() + Send + 'static,
+        F: FnOnce(String) + Send + 'static,
     {
         match &self.transport {
             UpstreamTransport::Quic(q) => {
                 let wd_tcp = q.tcp_conn.clone();
                 let wd_udp = q.udp_conn.clone();
                 AbortOnDrop(tokio::spawn(async move {
-                    tokio::select! {
-                        _ = wd_tcp.closed() => {}
-                        _ = wd_udp.closed() => {}
-                    }
-                    on_dead();
+                    let reason = tokio::select! {
+                        r = wd_tcp.closed() => format!("主隧道 QUIC TCP 通道已断开 ({r})"),
+                        r = wd_udp.closed() => format!("主隧道 QUIC UDP 通道已断开 ({r})"),
+                    };
+                    on_dead(reason);
                 }))
             }
             UpstreamTransport::AnyTls { client } => {
@@ -174,7 +178,7 @@ impl Upstream {
                             break;
                         }
                     }
-                    on_dead();
+                    on_dead("主隧道 AnyTLS 连接已断开".to_string());
                 }))
             }
         }
@@ -198,6 +202,19 @@ impl Drop for Upstream {
 }
 
 pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
+
+fn format_candidates(candidates: &[SocketAddr]) -> String {
+    match candidates {
+        [one] => one.to_string(),
+        many => format!(
+            "[{}]",
+            many.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -226,11 +243,18 @@ pub async fn run_client_with_shutdown(
     };
 
     // Internal shutdown flag raised by the caller's signal or by the QUIC connection dying,
-    // so every data-plane task observes one consistent stop condition.
+    // so every data-plane task observes one consistent stop condition. `user_stopped` records
+    // whether the caller requested the stop (as opposed to the primary tunnel / TUN / netwatch
+    // tearing the session down), so callers like the CLI can tell clean user exit apart from
+    // an involuntary primary-tunnel disconnect.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let ext_shutdown_check = ext_shutdown_rx.clone();
+    let user_stopped = Arc::new(std::sync::atomic::AtomicBool::new(
+        *ext_shutdown_rx.borrow(),
+    ));
     let _ext_shutdown_guard = {
         let tx = shutdown_tx.clone();
+        let stopped = user_stopped.clone();
         AbortOnDrop(tokio::spawn(async move {
             loop {
                 if *ext_shutdown_rx.borrow() {
@@ -240,6 +264,7 @@ pub async fn run_client_with_shutdown(
                     break;
                 }
             }
+            stopped.store(true, Ordering::Release);
             let _ = tx.send(true);
         }))
     };
@@ -369,19 +394,26 @@ pub async fn run_client_with_shutdown(
         ));
     }
 
-    // Primary watchdog: any lane death (idle timeout / server restart / network change)
-    // tears the whole session down so everything reconnects cleanly together.
-    let watchdog_tx = shutdown_tx.clone();
-    let _watchdog_guard = primary.spawn_watchdog(move || {
-        let _ = watchdog_tx.send(true);
-    });
+    // Primary watchdog: any lane death (idle timeout / server restart / network change noticed
+    // by the socket before the 2s route watcher) tears the whole session down and records the
+    // involuntary disconnect reason so CLI / callers never mistake it for a clean user stop.
+    let baseline_fp = netwatch::route_fingerprint(primary.server_addr);
+    let tunnel_lost: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let _watchdog_guard = {
+        let slot = tunnel_lost.clone();
+        let watchdog_tx = shutdown_tx.clone();
+        primary.spawn_watchdog(move |reason| {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+            let _ = watchdog_tx.send(true);
+        })
+    };
 
     // Domestic lane death only downgrades NEW connections to DIRECT; the session survives.
     let _secondary_watchdog = secondary.as_ref().map(|sec| {
         let cell = domestic_cell.clone();
         let sec_stats = stats.clone();
         let log = log_tx.clone();
-        sec.spawn_watchdog(move || {
+        sec.spawn_watchdog(move |_reason| {
             cell.set(DomesticEgress::Direct);
             sec_stats
                 .secondary_connected
@@ -504,7 +536,29 @@ pub async fn run_client_with_shutdown(
         None
     };
 
-    let mut res = run_mixed_proxy_server(
+    // Proactive network-change watcher: a NIC switch / new local address / wake-from-sleep
+    // tears the session down right away (instead of waiting for idle timeouts or TCP
+    // keepalives on a black-holed path) and surfaces `ConnectError::NetworkChanged` so the
+    // caller reconnects immediately with a fresh backoff budget.
+    let net_change: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let _net_watch_guard = {
+        let slot = net_change.clone();
+        let tx = shutdown_tx.clone();
+        let log = log_tx.clone();
+        let dest = primary.server_addr;
+        AbortOnDrop(tokio::spawn(async move {
+            let change = netwatch::wait_for_change(dest).await;
+            let msg = format!("{}，正在主动断开并立即重连", change.describe());
+            warn!("{msg}");
+            if let Some(tx) = &log {
+                let _ = tx.send(msg.clone());
+            }
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            let _ = tx.send(true);
+        }))
+    };
+
+    let res = run_mixed_proxy_server(
         opts.listen,
         tunnels.clone(),
         stats.clone(),
@@ -517,15 +571,37 @@ pub async fn run_client_with_shutdown(
     // Listener bind failure or shutdown: also stop TUN before awaiting its handle,
     // otherwise a failed mixed-proxy bind would block here forever.
     let _ = shutdown_tx.send(true);
+    let is_user_stop = user_stopped.load(Ordering::Acquire) || *ext_shutdown_check.borrow();
 
-    // Await TUN cleanup and surface any fatal TUN error so the caller/GUI can auto-reconnect.
-    if let Some(handle) = tun_handle
-        && let Ok(Err(tun_err)) = handle.await
-        && res.is_ok()
-        && !*ext_shutdown_check.borrow()
-    {
-        res = Err(tun_err);
-    }
+    // Stop watchdogs before tearing down upstreams so our own `drop(primary)` never
+    // populates `tunnel_lost`.
+    drop(_watchdog_guard);
+    drop(_net_watch_guard);
+
+    // Await TUN cleanup and gather any fatal TUN error.
+    let tun_err = match tun_handle {
+        Some(handle) => match handle.await {
+            Ok(Err(e)) => Some(e),
+            _ => None,
+        },
+        None => None,
+    };
+    let net_changed = net_change.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let primary_lost = tunnel_lost.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let cur_fp = if !is_user_stop && primary_lost.is_some() {
+        netwatch::route_fingerprint(primary.server_addr)
+    } else {
+        None
+    };
+    let res = resolve_session_exit(
+        is_user_stop,
+        res,
+        tun_err,
+        net_changed,
+        primary_lost,
+        baseline_fp,
+        cur_fp,
+    );
 
     rtt_task.abort();
     // Dropping the upstreams aborts their datagram tasks and closes conns + endpoints.
@@ -533,6 +609,45 @@ pub async fn run_client_with_shutdown(
     drop(secondary);
     stats.reset();
     emit("连接已断开".to_string());
+    res
+}
+
+pub(crate) fn resolve_session_exit(
+    is_user_stop: bool,
+    proxy_res: Result<()>,
+    tun_err: Option<anyhow::Error>,
+    net_change: Option<String>,
+    tunnel_lost: Option<String>,
+    baseline_fp: Option<std::net::IpAddr>,
+    current_fp: Option<std::net::IpAddr>,
+) -> Result<()> {
+    if is_user_stop {
+        return Ok(());
+    }
+    if let Some(detail) = net_change {
+        return Err(ConnectError::NetworkChanged { detail }.into());
+    }
+    // Primary tunnel death is the root cause even if TUN also reported a task-exit error while
+    // tearing down, so CLI / GUI always observe `TunnelLost` (or `NetworkChanged`).
+    if let Some(detail) = tunnel_lost {
+        if current_fp.is_some() && current_fp != baseline_fp {
+            let change = netwatch::NetChange::AddressChanged {
+                from: baseline_fp,
+                to: current_fp,
+            };
+            return Err(ConnectError::NetworkChanged {
+                detail: format!("{}（{detail}）", change.describe()),
+            }
+            .into());
+        }
+        return Err(ConnectError::TunnelLost { detail }.into());
+    }
+    let mut res = proxy_res;
+    if let Some(tun_err) = tun_err
+        && res.is_ok()
+    {
+        res = Err(tun_err);
+    }
     res
 }
 
@@ -555,9 +670,9 @@ async fn connect_upstream(
         }
     };
 
-    let server_addr = tokio::select! {
+    let candidates = tokio::select! {
         _ = shutdown_rx.changed() => return Ok(None),
-        res = resolve_server_addr(&opts.server) => res?,
+        res = resolve_server_addrs(&opts.server) => res?,
     };
 
     // Dual-lane QUIC architecture:
@@ -567,22 +682,26 @@ async fn connect_upstream(
     let tcp_config = build_client_config(opts.insecure, false, opts.brutal_mbps)?;
     let udp_config = build_client_config(opts.insecure, true, 0)?;
 
-    let bind_addr = unspecified_bind_for(server_addr);
-    let mut tcp_endpoint = Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        bind_tuned_udp_socket(bind_addr, 8 * 1024 * 1024)?,
-        Arc::new(quinn::TokioRuntime),
-    )?;
-    tcp_endpoint.set_default_client_config(tcp_config);
-
-    let mut udp_endpoint = Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        bind_tuned_udp_socket(bind_addr, 2 * 1024 * 1024)?,
-        Arc::new(quinn::TokioRuntime),
-    )?;
-    udp_endpoint.set_default_client_config(udp_config);
+    // Endpoints are bound per address family (an IPv4 socket cannot reach an IPv6 node), and
+    // rebuilt only when failing over to a candidate of the other family.
+    let make_endpoints = |server: SocketAddr| -> Result<(Endpoint, Endpoint)> {
+        let bind_addr = unspecified_bind_for(server);
+        let mut tcp_ep = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            bind_tuned_udp_socket(bind_addr, 8 * 1024 * 1024)?,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        tcp_ep.set_default_client_config(tcp_config.clone());
+        let mut udp_ep = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            bind_tuned_udp_socket(bind_addr, 2 * 1024 * 1024)?,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        udp_ep.set_default_client_config(udp_config.clone());
+        Ok((tcp_ep, udp_ep))
+    };
 
     let close_endpoints = |tcp_ep: &Endpoint, udp_ep: &Endpoint, reason: &[u8]| {
         tcp_ep.close(0u32.into(), reason);
@@ -598,41 +717,65 @@ async fn connect_upstream(
         "正在建立{label}双通道连接 [{}] quic://{} -> {} (SNI={}，{})...",
         opts.protocol.label(),
         opts.server,
-        server_addr,
+        format_candidates(&candidates),
         opts.server_name,
         cc_label
     ));
 
-    // Parallel Handshake + Auth for both lanes with 8s per-attempt timeout, instant cancel,
-    // and 1 automatic retry on transient UDP handshake packet loss.
+    // Parallel Handshake + Auth for both lanes with 8s per-attempt timeout, instant cancel.
+    // Each timeout / network error fails over to the next resolved candidate address
+    // (IPv4 first, IPv6 fallback); a single-address node still gets one automatic retry.
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-    const MAX_ATTEMPTS: usize = 2;
+    let plan = attempt_plan(&candidates, 2, MAX_CONNECT_CANDIDATES);
+    let total_attempts = plan.len();
 
-    let mut connected_pair = None;
+    let mut endpoints: Option<(Endpoint, Endpoint)> = None;
+    let mut connected = None;
     let mut last_err = None;
 
-    for attempt in 1..=MAX_ATTEMPTS {
+    for (idx, server_addr) in plan.into_iter().enumerate() {
+        let attempt = idx + 1;
         if *shutdown_rx.borrow() {
-            close_endpoints(&tcp_endpoint, &udp_endpoint, b"cancelled");
+            if let Some((t, u)) = &endpoints {
+                close_endpoints(t, u, b"cancelled");
+            }
             return Ok(None);
         }
         if attempt > 1 {
             note(format!(
-                "{label}首次握手/鉴权超时，正在自动重试 ({attempt}/{MAX_ATTEMPTS})..."
+                "{label}握手/鉴权失败，正在重试 {server_addr} ({attempt}/{total_attempts})..."
             ));
         }
+
+        let family_matches = endpoints.as_ref().is_some_and(|(t, _)| {
+            t.local_addr()
+                .is_ok_and(|a| a.is_ipv6() == server_addr.is_ipv6())
+        });
+        if !family_matches {
+            if let Some((t, u)) = endpoints.take() {
+                close_endpoints(&t, &u, b"failover");
+            }
+            match make_endpoints(server_addr) {
+                Ok(pair) => endpoints = Some(pair),
+                Err(e) => {
+                    last_err = Some(e.context(format!("为 {server_addr} 创建本地 UDP 套接字失败")));
+                    continue;
+                }
+            }
+        }
+        let (tcp_endpoint, udp_endpoint) = endpoints.as_ref().expect("endpoints present");
 
         let attempt_fut = async {
             let (tcp_authed, udp_authed) = tokio::try_join!(
                 connect_and_auth(
-                    &tcp_endpoint,
+                    tcp_endpoint,
                     server_addr,
                     &opts.server_name,
                     &opts.token,
                     opts.protocol,
                 ),
                 connect_and_auth(
-                    &udp_endpoint,
+                    udp_endpoint,
                     server_addr,
                     &opts.server_name,
                     &opts.token,
@@ -644,7 +787,7 @@ async fn connect_upstream(
 
         let outcome = tokio::select! {
             _ = shutdown_rx.changed() => {
-                close_endpoints(&tcp_endpoint, &udp_endpoint, b"cancelled");
+                close_endpoints(tcp_endpoint, udp_endpoint, b"cancelled");
                 return Ok(None);
             }
             res = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt_fut) => res,
@@ -652,25 +795,28 @@ async fn connect_upstream(
 
         match outcome {
             Ok(Ok(pair)) => {
-                connected_pair = Some(pair);
+                connected = Some((server_addr, pair));
                 break;
             }
             Ok(Err(e)) => {
                 if !classify(&e).is_retryable() {
-                    close_endpoints(&tcp_endpoint, &udp_endpoint, b"auth_failed");
+                    close_endpoints(tcp_endpoint, udp_endpoint, b"auth_failed");
                     return Err(e);
                 }
-                last_err = Some(e);
+                last_err = Some(e.context(format!("连接 {server_addr} 失败")));
             }
             Err(_) => {
                 last_err = Some(anyhow::anyhow!(
-                    "QUIC 握手或鉴权超时（请检查网络、UDP 端口，或先关闭其他代理软件的 TUN 避免流量套娃/冲突）"
+                    "QUIC 握手或鉴权超时 ({server_addr})（请检查网络、UDP 端口，或先关闭其他代理软件的 TUN 避免流量套娃/冲突）"
                 ));
             }
         }
     }
 
-    let Some((tcp_authed, udp_authed)) = connected_pair else {
+    let Some((tcp_endpoint, udp_endpoint)) = endpoints else {
+        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("连接失败")));
+    };
+    let Some((server_addr, (tcp_authed, udp_authed))) = connected else {
         close_endpoints(&tcp_endpoint, &udp_endpoint, b"connect_failed");
         return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("连接失败")));
     };
@@ -772,29 +918,33 @@ async fn connect_anytls_upstream(
         }
     };
 
-    let server_addr = tokio::select! {
+    let candidates = tokio::select! {
         _ = shutdown_rx.changed() => return Ok(None),
-        res = resolve_server_addr(&opts.server) => res?,
+        res = resolve_server_addrs(&opts.server) => res?,
     };
 
     note(format!(
         "正在建立{label} AnyTLS (TCP) 连接 [AnyTLS] tls://{} -> {} (SNI={}，会话池复用)...",
-        opts.server, server_addr, opts.server_name
+        opts.server,
+        format_candidates(&candidates),
+        opts.server_name
     ));
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-    const MAX_ATTEMPTS: usize = 2;
+    let plan = attempt_plan(&candidates, 2, MAX_CONNECT_CANDIDATES);
+    let total_attempts = plan.len();
 
     let mut connected = None;
     let mut last_err = None;
 
-    for attempt in 1..=MAX_ATTEMPTS {
+    for (idx, server_addr) in plan.into_iter().enumerate() {
+        let attempt = idx + 1;
         if *shutdown_rx.borrow() {
             return Ok(None);
         }
         if attempt > 1 {
             note(format!(
-                "{label}首次 AnyTLS 握手超时，正在自动重试 ({attempt}/{MAX_ATTEMPTS})..."
+                "{label} AnyTLS 握手失败，正在重试 {server_addr} ({attempt}/{total_attempts})..."
             ));
         }
         let outcome = tokio::select! {
@@ -806,24 +956,24 @@ async fn connect_anytls_upstream(
         };
         match outcome {
             Ok(Ok(pair)) => {
-                connected = Some(pair);
+                connected = Some((server_addr, pair));
                 break;
             }
             Ok(Err(e)) => {
                 if !classify(&e).is_retryable() {
                     return Err(e);
                 }
-                last_err = Some(e);
+                last_err = Some(e.context(format!("连接 {server_addr} 失败")));
             }
             Err(_) => {
                 last_err = Some(anyhow::anyhow!(
-                    "AnyTLS (TCP) 握手或鉴权超时（请检查网络、TCP 端口或 SNI/证书设置）"
+                    "AnyTLS (TCP) 握手或鉴权超时 ({server_addr})（请检查网络、TCP 端口或 SNI/证书设置）"
                 ));
             }
         }
     }
 
-    let Some((client, initial_rtt_ms)) = connected else {
+    let Some((server_addr, (client, initial_rtt_ms))) = connected else {
         return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("AnyTLS 连接失败")));
     };
     if *shutdown_rx.borrow() {
@@ -948,20 +1098,35 @@ pub async fn probe_node_rtt(
 
     let client_config = build_client_config(insecure, true, 0)?;
 
-    let fut = async {
-        let server_addr = resolve_server_addr(server).await?;
-        let mut endpoint = Endpoint::client(unspecified_bind_for(server_addr))?;
-        endpoint.set_default_client_config(client_config);
-        let authed = connect_and_auth(&endpoint, server_addr, server_name, token, protocol).await?;
-        let rtt_ms = authed.conn.rtt().as_millis() as u64;
-        authed.conn.close(0u32.into(), b"probe_done");
-        endpoint.close(0u32.into(), b"probe_done");
-        Ok::<u64, anyhow::Error>(rtt_ms)
-    };
+    struct EndpointGuard(Endpoint);
+    impl Drop for EndpointGuard {
+        fn drop(&mut self) {
+            self.0.close(0u32.into(), b"probe_done");
+        }
+    }
 
-    tokio::time::timeout(Duration::from_secs(4), fut)
+    let deadline = tokio::time::Instant::now() + PROBE_TOTAL_TIMEOUT;
+    let candidates = tokio::time::timeout_at(deadline, resolve_server_addrs(server))
         .await
-        .context("测速超时 (>4s)")?
+        .context("测速超时 (>4s)")??;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+
+    // Same candidate list as the real connect: even after slow DNS and 3 black-holed IPs,
+    // `race_candidates_within` spaces attempts inside `remaining` so the 4th IP still runs.
+    race_candidates_within(&candidates, remaining, |server_addr| {
+        let client_config = client_config.clone();
+        async move {
+            let mut endpoint = Endpoint::client(unspecified_bind_for(server_addr))?;
+            endpoint.set_default_client_config(client_config);
+            let ep_guard = EndpointGuard(endpoint);
+            let authed =
+                connect_and_auth(&ep_guard.0, server_addr, server_name, token, protocol).await?;
+            let rtt_ms = authed.conn.rtt().as_millis() as u64;
+            authed.conn.close(0u32.into(), b"probe_done");
+            Ok::<u64, anyhow::Error>(rtt_ms)
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

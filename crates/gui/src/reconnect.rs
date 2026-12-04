@@ -47,6 +47,14 @@ impl ReconnectPolicy {
         Some(delay)
     }
 
+    /// The local network changed (NIC switch / new address / wake-from-sleep): forget the
+    /// failure streak and fire attempt #1 right now with the full attempt budget.
+    pub(crate) fn network_changed(&mut self, now: Instant) {
+        self.attempt = 1;
+        self.connected_since = None;
+        self.next_at = Some(now);
+    }
+
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -154,6 +162,23 @@ mod tests {
         // came back but dropped again within the stability window
         let d = p.dropped(at(base, 20)).unwrap();
         assert_eq!(d, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn network_change_resets_backoff_and_fires_now() {
+        let base = Instant::now();
+        let mut p = ReconnectPolicy::default();
+        p.connected(base);
+        let mut now = base;
+        for _ in 0..8 {
+            now += p.dropped(now).unwrap();
+        }
+        assert_eq!(p.attempt(), 8);
+        p.network_changed(now);
+        assert_eq!(p.attempt(), 1);
+        assert!(p.take_due(now), "must fire immediately");
+        // The next failure continues from a fresh streak (2s), not the old 30s cap.
+        assert_eq!(p.dropped(now).unwrap(), Duration::from_secs(2));
     }
 
     #[test]

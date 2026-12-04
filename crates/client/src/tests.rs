@@ -293,7 +293,14 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
     }
 
     let _ = shut_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(3), client_task).await;
+    let clean_exit = tokio::time::timeout(Duration::from_secs(3), client_task)
+        .await
+        .expect("client shutdown timed out")
+        .unwrap();
+    assert!(
+        clean_exit.is_ok(),
+        "user-requested shutdown must return Ok(())"
+    );
     srv_task.abort();
 }
 
@@ -345,11 +352,18 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
                     return;
                 }
                 if auth[..32] != expected_hash {
-                    // Simulate HTTP fallback / rejection on bad password
+                    // Simulate HTTP fallback / rejection on bad password. Drain pipelined client
+                    // frames briefly after `shutdown()` so Windows Winsock does not emit a TCP RST
+                    // (`WSAECONNABORTED` 10053) due to unread bytes in `SO_RCVBUF`.
                     let _ = tls
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                         .await;
                     let _ = tls.shutdown().await;
+                    let mut sink = [0u8; 512];
+                    while matches!(
+                        tokio::time::timeout(Duration::from_millis(100), tls.read(&mut sink)).await,
+                        Ok(Ok(n)) if n > 0
+                    ) {}
                     return;
                 }
                 let pad0 = u16::from_be_bytes([auth[32], auth[33]]) as usize;
@@ -618,6 +632,183 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
     );
 
     let _ = shut_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(3), client_task).await;
+    let clean_exit = tokio::time::timeout(Duration::from_secs(3), client_task)
+        .await
+        .expect("client shutdown timed out")
+        .unwrap();
+    assert!(
+        clean_exit.is_ok(),
+        "user-requested shutdown must return Ok(())"
+    );
     srv_task.abort();
+}
+
+/// Regression: when TUN is off and the primary tunnel disconnects BEFORE `netwatch` confirms a
+/// route change (while the caller's shutdown channel is still `false`), `run_client_with_shutdown`
+/// must return `Err(ConnectError::TunnelLost)` rather than `Ok(())` so the CLI enters reconnect
+/// recovery instead of exiting cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn primary_tunnel_drop_without_user_shutdown_returns_tunnel_lost() {
+    use protocol::anytls::{
+        CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_SERVER_SETTINGS, CMD_SETTINGS, encode_frame,
+        encode_string_map, read_frame,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    );
+    let tls_srv = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls_srv));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let (drop_srv_tx, drop_srv_rx) = watch::channel(false);
+
+    let srv_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let mut drop_rx = drop_srv_rx.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut auth = [0u8; 34];
+                if tls.read_exact(&mut auth).await.is_err() {
+                    return;
+                }
+                let pad0 = u16::from_be_bytes([auth[32], auth[33]]) as usize;
+                let mut skip = vec![0u8; pad0];
+                if tls.read_exact(&mut skip).await.is_err() {
+                    return;
+                }
+                loop {
+                    tokio::select! {
+                        _ = drop_rx.changed() => {
+                            if *drop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        f = read_frame(&mut tls) => match f {
+                            Ok((hdr, _)) if hdr.cmd == CMD_SETTINGS => {
+                                let srv_s = encode_string_map(&[("v", "2")]);
+                                let _ = tls
+                                    .write_all(&encode_frame(CMD_SERVER_SETTINGS, 0, &srv_s).unwrap())
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                            Ok((hdr, _)) if hdr.cmd == CMD_HEART_REQUEST => {
+                                let _ = tls
+                                    .write_all(&encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[]).unwrap())
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (_user_shut_tx, user_shut_rx) = watch::channel(false);
+    let stats = Arc::new(ClientStats::default());
+    let opts = ClientOptions {
+        primary: UpstreamOptions {
+            server: srv_addr.to_string(),
+            server_name: "localhost".to_string(),
+            token: "pw".to_string(),
+            protocol: NodeProtocol::AnyTls,
+            game_dup: false,
+            insecure: true,
+            brutal_mbps: 0,
+        },
+        secondary: None,
+        domestic: DomesticEgress::Direct,
+        listen: free_port,
+        enable_tun: false,
+        route_mode: RouteModeCell::new(crate::rules::RouteMode::Rule),
+        custom_rules: CustomRulesCell::empty(),
+        rules_dir: None,
+    };
+
+    let client_task = tokio::spawn(run_client_with_shutdown(
+        opts,
+        stats.clone(),
+        None,
+        user_shut_rx,
+    ));
+    for _ in 0..40 {
+        if stats.connected.load(Ordering::Relaxed)
+            && tokio::net::TcpStream::connect(free_port).await.is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(stats.connected.load(Ordering::Relaxed));
+
+    // Drop the server-side tunnel immediately (well before netwatch's 2x2s window) while
+    // keeping `_user_shut_tx` alive and `false`.
+    let _ = drop_srv_tx.send(true);
+    let outcome = tokio::time::timeout(Duration::from_secs(3), client_task)
+        .await
+        .expect("client must exit promptly when primary tunnel drops")
+        .unwrap();
+    let err = outcome.expect_err("involuntary primary drop must not return Ok(())");
+    assert!(
+        classify(&err).is_tunnel_lost(),
+        "expected TunnelLost, got: {:?}",
+        classify(&err)
+    );
+    srv_task.abort();
+}
+
+#[test]
+fn resolve_session_exit_preserves_tunnel_lost_when_tun_is_enabled() {
+    let fp: Option<std::net::IpAddr> = Some("192.168.1.10".parse().unwrap());
+
+    // 1. TUN UDP tx loop detected primary tunnel closure first (`tun_err = TunnelLost`).
+    let tun_lost = tun_mode::classify_udp_tx_exit(Ok(true));
+    let out1 = resolve_session_exit(false, Ok(()), Some(tun_lost), None, None, fp, fp);
+    assert!(classify(&out1.unwrap_err()).is_tunnel_lost());
+
+    // 2. Primary watchdog fired AND TUN simultaneously reported a plain task-exit error:
+    //    `tunnel_lost` wins over the secondary TUN error so CLI still enters reconnect recovery.
+    let plain_tun = anyhow::anyhow!("TUN 读包任务异常退出");
+    let out2 = resolve_session_exit(
+        false,
+        Ok(()),
+        Some(plain_tun),
+        None,
+        Some("主隧道已断开".into()),
+        fp,
+        fp,
+    );
+    assert!(classify(&out2.unwrap_err()).is_tunnel_lost());
+
+    // 3. Genuine TUN failure while primary tunnel stayed up preserves the TUN error as `Other`.
+    let out3 = resolve_session_exit(
+        false,
+        Ok(()),
+        Some(anyhow::anyhow!("创建 Wintun 虚拟网卡失败")),
+        None,
+        None,
+        fp,
+        fp,
+    );
+    let c3 = classify(&out3.unwrap_err());
+    assert!(!c3.is_tunnel_lost() && c3.is_retryable());
 }
