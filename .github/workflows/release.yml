@@ -1,6 +1,9 @@
 name: Release
 
 on:
+  # Pull requests run the gate only (lint + tests). Packaging and uploading stay behind
+  # `env.IS_RELEASE` / the `release` job's tag condition, so nothing is published from a PR.
+  pull_request:
   # Pushes to main build + test only. They also keep the Cargo cache warm: GitHub caches are
   # scoped per ref, and only caches saved on the default branch can be restored by tag builds.
   push:
@@ -64,6 +67,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -p protocol -p server -- -D warnings
 
+      # Static guard for the two Win32 pitfalls recorded in
+      # docs/troubleshooting/windows-popup-caption-flash.md. Pure Node, no dependencies.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Win32 guards
+        run: node scripts/check-win32-guards.mjs
+
       # Shell scripts ship in the release tarball, so they get the same gate as Rust.
       # Default severity (style and up): any finding fails the build.
       - name: Shellcheck
@@ -94,6 +107,30 @@ jobs:
       - name: Clippy
         shell: pwsh
         run: cargo clippy --all-targets -p client -p game-accel-gui -- -D warnings
+
+  # Debug-mode tests for the platform-independent crates, on pull requests only.
+  # Pushes and tags keep using the `--release` test run in `build-linux-server`, which shares
+  # compiled dependencies with the release build; this job must not add work to the tag path.
+  # It is deliberately not in `release.needs`: a tag build is gated by the jobs it already lists.
+  test:
+    name: "Test (protocol, server)"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run tests
+        run: cargo test -p protocol -p server
 
   build-windows:
     name: Build Windows x64 (GUI + CLI + Installer)
@@ -184,7 +221,7 @@ jobs:
           cp target/release/server dist/server-stage/
           cp scripts/install.sh dist/server-stage/
           cp scripts/gacl dist/server-stage/
-          cp README.md dist/server-stage/
+          if [[ -f README.md ]]; then cp README.md dist/server-stage/; fi
           chmod +x dist/server-stage/server dist/server-stage/install.sh dist/server-stage/gacl
           tar -C dist/server-stage -czf "dist/game-accel-server-v${VER}-linux-x86_64.tar.gz" .
 
