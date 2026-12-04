@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -236,6 +236,18 @@ pub struct InitParams {
 }
 
 impl AppState {
+    /// 读配置锁。锁中毒（某次持锁期间 panic）时继续使用锁内数据而不是跟着 panic：
+    /// 配置只在 `mutate_and_save` 末尾做一次整体替换，中毒不会留下写了一半的状态，
+    /// 而跟着 panic 会让之后每一个面板请求都失败，等于面板瘫到重启。
+    fn config_read(&self) -> RwLockReadGuard<'_, PanelConfig> {
+        self.config.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 写配置锁，中毒处理同 [`Self::config_read`]。
+    fn config_write(&self) -> RwLockWriteGuard<'_, PanelConfig> {
+        self.config.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn load_or_init(params: InitParams) -> Result<(Arc<Self>, Option<String>)> {
         let (cfg, newly_generated_pass) = if params.data_path.exists() {
             let text = std::fs::read_to_string(&params.data_path)
@@ -368,7 +380,7 @@ impl AppState {
     {
         let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidate = {
-            let cfg = self.config.read().expect("config read lock");
+            let cfg = self.config_read();
             let mut c = cfg.clone();
             for link in &mut c.links {
                 if let Some(live) = self.live.get(&link.id) {
@@ -380,7 +392,7 @@ impl AppState {
         };
         let result = mutate(&mut candidate)?;
         self.write_snapshot_unlocked(&candidate)?;
-        *self.config.write().expect("config write lock") = candidate;
+        *self.config_write() = candidate;
         Ok(result)
     }
 
@@ -390,7 +402,7 @@ impl AppState {
 
     pub fn enforce_limits_and_kick(&self) {
         let to_kick: Vec<String> = {
-            let cfg = self.config.read().expect("config read lock");
+            let cfg = self.config_read();
             cfg.links
                 .iter()
                 .filter_map(|link| {
@@ -463,7 +475,7 @@ impl AppState {
     // ---------- Panel Auth & Sessions Delegation ----------
 
     pub fn verify_login(&self, user: &str, pass: &str) -> Option<String> {
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         if constant_time_eq(user.trim(), &cfg.admin_user) && verify_password(pass, &cfg.admin_pass)
         {
             Some(self.panel_auth.issue_session())
@@ -489,7 +501,7 @@ impl AppState {
     }
 
     pub fn panel_aliases(&self) -> (String, String) {
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         (cfg.sni.clone(), cfg.public_host.clone())
     }
 
@@ -511,7 +523,7 @@ impl AppState {
     // ---------- Data-Plane Token Auth & Live Connection Registry ----------
 
     pub fn authenticate_token(&self, token: &str) -> Result<AuthTicket> {
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         let link = cfg
             .links
             .iter()
@@ -541,7 +553,7 @@ impl AppState {
     /// Evaluates every link with constant-time slice comparison so unknown traffic
     /// falls back cleanly while disabled/expired/over-limit links are explicitly denied.
     pub fn authenticate_token_sha256(&self, hash: &[u8; 32]) -> AnyTlsAuthResult {
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         let mut matched: Option<&LinkRecord> = None;
         for link in &cfg.links {
             let expected = protocol::anytls::password_sha256(&link.token);
@@ -584,7 +596,7 @@ impl AppState {
         ticket: &AuthTicket,
         conn: impl Into<ActiveConn>,
     ) -> Option<ConnGuard> {
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         let link = cfg.links.iter().find(|l| l.id == ticket.link_id)?;
         if !constant_time_eq(&link.token, &ticket.token)
             || !evaluate_link_status(link, &ticket.counters).is_active()
@@ -603,7 +615,7 @@ impl AppState {
     // ---------- Panel Queries & CRUD ----------
 
     pub fn overview(&self) -> OverviewView {
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         let mut active_links = 0usize;
         let mut total_online = 0u64;
         let mut total_tx = 0u64;
@@ -641,7 +653,7 @@ impl AppState {
     }
 
     pub fn list_links(&self) -> Vec<LinkView> {
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         cfg.links
             .iter()
             .map(|link| self.to_link_view(&cfg, link))
@@ -754,7 +766,7 @@ impl AppState {
             c.tx_bytes.store(0, Ordering::Relaxed);
             c.rx_bytes.store(0, Ordering::Relaxed);
         }
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         Ok(self.to_link_view(&cfg, &updated_link))
     }
 
@@ -794,7 +806,7 @@ impl AppState {
         &self,
         token: &str,
     ) -> Result<(SubscriptionPayload, u64, u64, Option<u64>)> {
-        let cfg = self.config.read().expect("config read lock");
+        let cfg = self.config_read();
         let link = cfg
             .links
             .iter()

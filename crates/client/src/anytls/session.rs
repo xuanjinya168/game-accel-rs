@@ -112,7 +112,7 @@ impl AnyTlsSession {
             .context("AnyTLS TLS 握手失败")?;
 
         let (pad0_len, pad_md5) = {
-            let pf = padding.read().expect("padding read lock");
+            let pf = padding.read().unwrap_or_else(|e| e.into_inner());
             (pf.padding0_len(), pf.md5.clone())
         };
         let auth_hdr = encode_auth_header(token, pad0_len);
@@ -199,7 +199,7 @@ impl AnyTlsSession {
                 };
 
                 let records = {
-                    let pf = writer_padding.read().expect("padding read lock");
+                    let pf = writer_padding.read().unwrap_or_else(|e| e.into_inner());
                     shaper.shape_write(&wire, &pf)
                 };
                 let write_res = tokio::select! {
@@ -301,7 +301,7 @@ impl AnyTlsSession {
                                 "AnyTLS 服务端下发新填充策略 (stop={}, md5={})",
                                 updated.stop, updated.md5
                             );
-                            *reader_padding.write().expect("padding write lock") = updated;
+                            *reader_padding.write().unwrap_or_else(|e| e.into_inner()) = updated;
                         }
                     }
                     CMD_ALERT => {
