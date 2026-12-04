@@ -43,11 +43,11 @@ cargo zigbuild --release -p server --target x86_64-unknown-linux-gnu.2.36
 ```
 
 ### Linux VPS 一键部署
-先将你的域名 A 记录解析到 VPS 公网 IP，然后以 `root` 执行（把 `v0.4.10` 换成
+先将你的域名 A 记录解析到 VPS 公网 IP，然后以 `root` 执行（把 `v0.4.11` 换成
 [最新 Release](https://github.com/xuanjinya168/game-accel-rs/releases/latest) 的版本号）：
 
 ```bash
-GACL_BIN_URL="https://github.com/xuanjinya168/game-accel-rs/releases/download/v0.4.10/game-accel-server-v0.4.10-linux-x86_64.tar.gz" \
+GACL_BIN_URL="https://github.com/xuanjinya168/game-accel-rs/releases/download/v0.4.11/game-accel-server-v0.4.11-linux-x86_64.tar.gz" \
 bash <(curl -fsSL https://raw.githubusercontent.com/xuanjinya168/game-accel-rs/main/scripts/install.sh)
 ```
 
