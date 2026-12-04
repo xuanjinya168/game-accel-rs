@@ -234,11 +234,14 @@ cleanup() {
 }
 
 BIN_SRC=""; EXTRACT_DIR=""; PUBLIC_IP=""
-need_certbot=0; INSTALL_CERTBOT=0; LE_CERT=""; CERT_PATH=""; KEY_PATH=""; SITE_ROOT=""
+need_certbot=0; INSTALL_CERTBOT=0; NEED_RESTART=0; LE_CERT=""; CERT_PATH=""; KEY_PATH=""; SITE_ROOT=""
 
 preflight() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行（sudo bash install.sh）"
-  { printf '[%s] [START] install.sh\n' "$(_ts)" >>"$LOG_FILE"; } 2>/dev/null || true
+  # --dry-run 不留痕迹：连日志文件都不创建
+  if [[ "$DRY_RUN" != "1" ]]; then
+    { printf '[%s] [START] install.sh\n' "$(_ts)" >>"$LOG_FILE"; } 2>/dev/null || true
+  fi
 
   local arch
   arch="$(uname -m)"
@@ -388,6 +391,7 @@ step_binary() {
     return 0
   fi
   run install -m 755 "$BIN_SRC" "$BIN_PATH"
+  NEED_RESTART=1
   ok "已安装 ${BIN_PATH}"
 }
 
@@ -440,6 +444,7 @@ with open(tmp, "w") as f:
 os.chmod(tmp, 0o600)
 os.replace(tmp, path)
 PY
+      NEED_RESTART=1
       ok "已按 GACL_PANEL_PASS 重置面板密码"
     fi
   fi
@@ -457,8 +462,8 @@ step_cert() {
   info "通过 Let's Encrypt 为 ${DOMAIN} 签发证书（certbot standalone，需要 80 端口）..."
   run_q certbot certonly --standalone -d "$DOMAIN" --cert-name "$DOMAIN" \
     --non-interactive --agree-tos --keep-until-expiring "${email_args[@]}"
-  [[ "$DRY_RUN" == "1" ]] && return 0
   CERT_PATH="$LE_CERT"; KEY_PATH="/etc/letsencrypt/live/${DOMAIN}/privkey.pem"
+  NEED_RESTART=1
 
   # 续签后重启服务端加载新证书。standalone 续签同样需要 80 端口空闲（本安装器不占用 80）。
   run mkdir -p /etc/letsencrypt/renewal-hooks/deploy
@@ -535,6 +540,9 @@ EOF
   if [[ "$changed" == "1" ]]; then
     run systemctl daemon-reload
     run systemctl enable "$SERVICE_NAME"
+    run systemctl restart "$SERVICE_NAME"
+  elif [[ "$NEED_RESTART" == "1" ]]; then
+    info "二进制、证书或面板密码已更新，重启服务使变更生效"
     run systemctl restart "$SERVICE_NAME"
   elif [[ "$DRY_RUN" != "1" ]] && ! systemctl is-active --quiet "$SERVICE_NAME"; then
     run systemctl start "$SERVICE_NAME"
@@ -616,7 +624,9 @@ main() {
   if [[ "$UNINSTALL" == "1" ]]; then
     [[ $EUID -eq 0 ]] || die "请用 root 运行"
     [[ -x "$CLI_PATH" ]] || die "未找到 ${CLI_PATH}，无法自动卸载"
-    exec "$CLI_PATH" uninstall
+    local -a uninstall_args=()
+    if [[ "$ASSUME_YES" == "1" ]]; then uninstall_args+=(--yes); fi
+    exec "$CLI_PATH" uninstall "${uninstall_args[@]}"
   fi
 
   trap cleanup EXIT

@@ -15,6 +15,7 @@ DATA_FILE="${DATA_DIR}/data.json"
 SYSCTL_FILE="/etc/sysctl.d/99-game-accel.conf"
 SITE_DIR="/var/www/gacl-site"
 SITE_MARKER="${SITE_DIR}/.gacl-managed"
+DEPLOY_HOOK="/etc/letsencrypt/renewal-hooks/deploy/reload-gacl.sh"
 LOG_FILE="/var/log/gacl-install.log"
 
 RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'; NC=$'\033[0m'
@@ -144,6 +145,9 @@ cmd_uninstall() {
   echo "  - 二进制 ${BIN_PATH} 与本 CLI ${CLI_PATH}"
   echo "  - 内核参数 ${SYSCTL_FILE}"
   echo "  - 安装日志 ${LOG_FILE}"
+  if [[ -f "$DEPLOY_HOOK" ]]; then
+    echo "  - 证书续签钩子 ${DEPLOY_HOOK}"
+  fi
   if [[ -f "$SITE_MARKER" ]]; then
     echo "  - 伪装站点 ${SITE_DIR}（由安装器创建）"
   fi
@@ -176,7 +180,9 @@ cmd_uninstall() {
   fi
 
   systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
-  rm -f "$SERVICE_FILE" "$BIN_PATH" "$SYSCTL_FILE" "$LOG_FILE"
+  rm -f "$SERVICE_FILE" "${SERVICE_FILE}.bak" "$BIN_PATH" \
+    "$SYSCTL_FILE" "${SYSCTL_FILE}.bak" "$LOG_FILE" \
+    "$DEPLOY_HOOK" "${DEPLOY_HOOK}.bak"
   if [[ -f "$SITE_MARKER" ]]; then rm -rf "$SITE_DIR"; fi
   if [[ "$keep_data" == "0" ]]; then rm -rf "$DATA_DIR"; fi
   systemctl daemon-reload
