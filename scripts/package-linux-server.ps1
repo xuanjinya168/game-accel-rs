@@ -61,6 +61,9 @@ Copy-Item $BinPath (Join-Path $StageDir "server")
 if (Test-Path (Join-Path $RepoRoot "scripts\install.sh")) {
     Copy-Item (Join-Path $RepoRoot "scripts\install.sh") $StageDir
 }
+if (Test-Path (Join-Path $RepoRoot "scripts\gacl")) {
+    Copy-Item (Join-Path $RepoRoot "scripts\gacl") $StageDir
+}
 if (Test-Path (Join-Path $RepoRoot "README.md")) {
     Copy-Item (Join-Path $RepoRoot "README.md") $StageDir
 }

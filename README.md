@@ -52,6 +52,31 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xuanjinya168/game-accel-rs/m
 ```
 
 脚本 [`scripts/install.sh`](scripts/install.sh) 会自动完成：
-- DNS 解析校验、Let's Encrypt 证书自动申请与续签（Certbot）
-- Nginx HTTPS + Hugo (PaperMod) 静态伪装博客 + HTTP/3 (`--masquerade-dir`) 伪装回落
-- `systemd` 服务配置与 `/usr/local/bin/gacl` 交互式运维菜单（随时运行 `gacl` 查看状态和分享链接）
+- 预检（root / 架构 / 端口占用 / DNS 解析）全部通过后才开始改动系统
+- 下载服务端二进制并用同 Release 的 `SHA256SUMS.txt` 校验
+- Let's Encrypt 证书签发与自动续签（Certbot `--standalone`，需要 80 端口空闲）
+- 伪装站点：服务端用 `--masquerade-dir` 同时在 QUIC/HTTP3 与 AnyTLS TCP 回落上提供，
+  不需要 Nginx；默认生成一个极简占位页
+- `systemd` 服务配置与 `/usr/local/bin/gacl` 运维 CLI
+
+重复执行是安全的：每一步都会先检测「是否已完成」并跳过，配置文件仅在内容变化时重写（覆盖前备份）。
+
+常用参数（完整列表见 `install.sh --help`）：
+
+```bash
+# 用自己的静态目录做伪装（推荐，比占位页更像真实站点）
+bash install.sh --domain example.com --site /srv/www
+
+# 已有证书，跳过 certbot
+bash install.sh --domain example.com --cert /path/fullchain.pem --key /path/privkey.pem
+
+# 只看将要执行什么，不改动系统
+bash install.sh --domain example.com --dry-run
+
+# 卸载（等价于 gacl uninstall）
+bash install.sh --uninstall
+```
+
+运维命令 [`scripts/gacl`](scripts/gacl)：
+`gacl status` / `gacl links`（分享链接）/ `gacl passwd` / `gacl logs` / `gacl uninstall`，
+不带参数进入交互菜单。

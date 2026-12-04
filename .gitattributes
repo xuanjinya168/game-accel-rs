@@ -3,6 +3,8 @@
 *.rs text eol=lf
 *.toml text eol=lf
 *.sh text eol=lf
+# 无扩展名的可执行脚本：必须固定 LF，否则 Windows 检出成 CRLF 会让 shebang 失效
+scripts/gacl text eol=lf
 *.md text eol=lf
 *.html text eol=lf
 *.yml text eol=lf

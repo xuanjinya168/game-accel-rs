@@ -175,8 +175,9 @@ jobs:
           mkdir -p dist/server-stage
           cp target/release/server dist/server-stage/
           cp scripts/install.sh dist/server-stage/
+          cp scripts/gacl dist/server-stage/
           cp README.md dist/server-stage/
-          chmod +x dist/server-stage/server dist/server-stage/install.sh
+          chmod +x dist/server-stage/server dist/server-stage/install.sh dist/server-stage/gacl
           tar -C dist/server-stage -czf "dist/game-accel-server-v${VER}-linux-x86_64.tar.gz" .
 
       - name: Upload Linux server artifact
