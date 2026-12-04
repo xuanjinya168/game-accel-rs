@@ -3,7 +3,9 @@
 
 use crate::dns;
 use crate::masquerade::{serve_masquerade_followup, serve_masquerade_h3};
-use crate::nat::bind_nat_socket;
+use crate::nat::{
+    MAX_NAT_ENTRIES, bind_nat_socket, evict_expired_or_oldest, idle_timeout_for_port,
+};
 use crate::store::{AppState, generate_random_str};
 use crate::{PanelRoute, StreamContext, TCP_CONNECT_TIMEOUT, TcpAuditMeta, splice_and_audit_tcp};
 use anyhow::{Context, Result, bail};
@@ -31,8 +33,6 @@ use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
-
-const HY2_UDP_IDLE_TIMEOUT_SECS: u64 = 180;
 
 struct PrefixedReader<R> {
     prefix: [u8; 4],
@@ -348,15 +348,23 @@ struct Hy2UdpSession {
     socket: Arc<UdpSocket>,
     dual_stack: bool,
     last_active: Arc<AtomicU64>,
+    idle_timeout_secs: AtomicU64,
     seen_full: AtomicBool,
     seen_targets: Mutex<HashSet<String>>,
     rx_task: JoinHandle<()>,
+}
+
+impl Drop for Hy2UdpSession {
+    fn drop(&mut self) {
+        self.rx_task.abort();
+    }
 }
 
 struct Hy2UdpManager {
     conn: quinn::Connection,
     closed: AtomicBool,
     sessions: Arc<DashMap<u32, Arc<Hy2UdpSession>>>,
+    create_lock: Mutex<()>,
     reasm: Mutex<Hy2UdpReassembler>,
     ctx: Arc<StreamContext>,
     tx_packet_id: Arc<AtomicU16>,
@@ -368,32 +376,22 @@ impl Hy2UdpManager {
         let sessions: Arc<DashMap<u32, Arc<Hy2UdpSession>>> = Arc::new(DashMap::new());
         let sessions_bg = sessions.clone();
         let reaper = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tick.tick().await;
                 let now = now_secs();
-                let expired: Vec<u32> = sessions_bg
-                    .iter()
-                    .filter_map(|e| {
-                        let last = e.value().last_active.load(Ordering::Relaxed);
-                        if now.saturating_sub(last) > HY2_UDP_IDLE_TIMEOUT_SECS {
-                            Some(*e.key())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                for sid in expired {
-                    if let Some((_, sess)) = sessions_bg.remove(&sid) {
-                        sess.rx_task.abort();
-                    }
-                }
+                sessions_bg.retain(|_, sess| {
+                    let last = sess.last_active.load(Ordering::Relaxed);
+                    let timeout = sess.idle_timeout_secs.load(Ordering::Relaxed);
+                    now.saturating_sub(last) < timeout
+                });
             }
         });
         Self {
             conn,
             closed: AtomicBool::new(false),
             sessions,
+            create_lock: Mutex::new(()),
             reasm: Mutex::new(Hy2UdpReassembler::default()),
             ctx,
             tx_packet_id: Arc::new(AtomicU16::new(1)),
@@ -404,12 +402,8 @@ impl Hy2UdpManager {
     fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.reaper.abort();
-        let keys: Vec<u32> = self.sessions.iter().map(|e| *e.key()).collect();
-        for k in keys {
-            if let Some((_, sess)) = self.sessions.remove(&k) {
-                sess.rx_task.abort();
-            }
-        }
+        let _guard = self.create_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sessions.clear();
     }
 
     async fn handle_datagram(&self, raw: Bytes) -> Result<()> {
@@ -421,7 +415,13 @@ impl Hy2UdpManager {
             return Ok(());
         }
 
-        let session = self.get_or_create_session(msg.session_id)?;
+        let initial_port = parse_hy2_addr(&msg.addr)
+            .map(|t| match t {
+                TargetAddr::Ip(a) => a.port(),
+                TargetAddr::Domain(_, p) => p,
+            })
+            .unwrap_or(0);
+        let session = self.get_or_create_session(msg.session_id, initial_port)?;
         session.last_active.store(now_secs(), Ordering::Relaxed);
 
         let (addr_str, payload): (String, Bytes) = if msg.frag_count == 1 {
@@ -438,6 +438,13 @@ impl Hy2UdpManager {
         };
 
         let target = parse_hy2_addr(&addr_str)?;
+        let target_port = match &target {
+            TargetAddr::Ip(a) => a.port(),
+            TargetAddr::Domain(_, p) => *p,
+        };
+        session
+            .idle_timeout_secs
+            .fetch_max(idle_timeout_for_port(target_port), Ordering::Relaxed);
         let (domain_host, dst) = match target {
             TargetAddr::Ip(addr) => (None, addr),
             TargetAddr::Domain(host, port) => {
@@ -501,13 +508,33 @@ impl Hy2UdpManager {
         Ok(())
     }
 
-    fn get_or_create_session(&self, session_id: u32) -> Result<Arc<Hy2UdpSession>> {
+    fn get_or_create_session(
+        &self,
+        session_id: u32,
+        target_port: u16,
+    ) -> Result<Arc<Hy2UdpSession>> {
         if self.closed.load(Ordering::Acquire) {
             bail!("hy2 udp manager closed");
         }
         if let Some(existing) = self.sessions.get(&session_id) {
             return Ok(existing.clone());
         }
+
+        let _guard = self.create_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            bail!("hy2 udp manager closed");
+        }
+        if let Some(existing) = self.sessions.get(&session_id) {
+            return Ok(existing.clone());
+        }
+
+        evict_expired_or_oldest(&self.sessions, MAX_NAT_ENTRIES, now_secs(), |sess| {
+            (
+                sess.last_active.load(Ordering::Relaxed),
+                sess.idle_timeout_secs.load(Ordering::Relaxed),
+            )
+        });
+
         let (std_sock, dual_stack) = bind_nat_socket()?;
         let socket = Arc::new(UdpSocket::from_std(std_sock)?);
         let last_active = Arc::new(AtomicU64::new(now_secs()));
@@ -541,24 +568,13 @@ impl Hy2UdpManager {
             socket,
             dual_stack,
             last_active,
+            idle_timeout_secs: AtomicU64::new(idle_timeout_for_port(target_port)),
             seen_full: AtomicBool::new(false),
             seen_targets: Mutex::new(HashSet::new()),
             rx_task,
         });
 
-        match self.sessions.entry(session_id) {
-            dashmap::mapref::entry::Entry::Occupied(o) => {
-                entry.rx_task.abort();
-                Ok(o.get().clone())
-            }
-            dashmap::mapref::entry::Entry::Vacant(v) => {
-                if self.closed.load(Ordering::Acquire) {
-                    entry.rx_task.abort();
-                    bail!("hy2 udp manager closed");
-                }
-                v.insert(entry.clone());
-                Ok(entry)
-            }
-        }
+        self.sessions.insert(session_id, entry.clone());
+        Ok(entry)
     }
 }

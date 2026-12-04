@@ -105,6 +105,69 @@ where
     total
 }
 
+/// Bidirectional splice of two full-duplex streams with a half-close idle timeout:
+/// while both sides are open no timeout applies; once either side hits EOF and shuts down
+/// the opposite write half, the remaining direction must keep making progress within
+/// `half_close_idle_timeout`.
+pub async fn splice_half_close<A, B>(a: A, b: B, half_close_idle_timeout: Duration)
+where
+    A: AsyncRead + AsyncWrite + Send + 'static,
+    B: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+    let (a2b_eof_tx, mut a2b_eof_rx) = watch::channel(false);
+    let (b2a_eof_tx, mut b2a_eof_rx) = watch::channel(false);
+
+    let a2b = tokio::spawn(async move {
+        let mut buf = vec![0u8; COPY_BUF_SIZE];
+        loop {
+            match read_with_half_close_idle(
+                &mut a_read,
+                &mut buf,
+                &mut b2a_eof_rx,
+                half_close_idle_timeout,
+            )
+            .await
+            {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if b_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = b_write.shutdown().await;
+        let _ = a2b_eof_tx.send(true);
+    });
+
+    let b2a = tokio::spawn(async move {
+        let mut buf = vec![0u8; COPY_BUF_SIZE];
+        loop {
+            match read_with_half_close_idle(
+                &mut b_read,
+                &mut buf,
+                &mut a2b_eof_rx,
+                half_close_idle_timeout,
+            )
+            .await
+            {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if a_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = a_write.shutdown().await;
+        let _ = b2a_eof_tx.send(true);
+    });
+
+    let _ = tokio::join!(a2b, b2a);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +281,24 @@ mod tests {
         let total = copy_task.await.unwrap();
         assert_eq!(total, 256);
         assert_eq!(counter.load(Ordering::Relaxed), 256);
+    }
+
+    #[tokio::test]
+    async fn splice_half_close_reaps_zombie_peer_after_one_side_closes() {
+        let (mut a_peer, a_end) = duplex(1024);
+        let (_b_peer, b_end) = duplex(1024);
+
+        let task = tokio::spawn(splice_half_close(a_end, b_end, Duration::from_millis(80)));
+
+        // Close side A while side B stays completely silent forever.
+        a_peer.shutdown().await.unwrap();
+        drop(a_peer);
+
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("splice_half_close should reap half-closed silent peer")
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(60));
     }
 }

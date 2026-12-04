@@ -98,6 +98,9 @@ pub(crate) const TUN_FLOW_MAX: u16 = 65534;
 
 /// Timeout for DIRECT (non-tunnelled) TCP dials from this machine.
 pub(crate) const DIRECT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Idle timeout enforced on the remaining direction of a spliced TCP stream after
+/// the opposite direction reaches EOF (prevents zombie local sockets / `active_tcp` leaks).
+pub(crate) const HALF_CLOSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Default)]
 pub struct ClientStats {
@@ -286,12 +289,21 @@ where
     let _active_guard = ActiveTcpGuard::new(stats.clone());
     let (mut s_read, mut s_write) = tokio::io::split(stream);
     let stream_rx = Arc::new(AtomicU64::new(0));
+    let (u_eof_tx, mut u_eof_rx) = tokio::sync::watch::channel(false);
+    let (d_eof_tx, mut d_eof_rx) = tokio::sync::watch::channel(false);
 
     let stats_u = stats.clone();
     let u = tokio::spawn(async move {
-        let _ =
-            protocol::io::copy_with_counter(&mut s_read, &mut proxy_send, &stats_u.tx_bytes).await;
+        let _ = protocol::io::copy_with_counter_half_close(
+            &mut s_read,
+            &mut proxy_send,
+            &stats_u.tx_bytes,
+            &mut d_eof_rx,
+            HALF_CLOSE_IDLE_TIMEOUT,
+        )
+        .await;
         proxy_send.finish();
+        let _ = u_eof_tx.send(true);
     });
 
     let stats_d = stats.clone();
@@ -301,10 +313,12 @@ where
             NodeProtocol::Gacl => {
                 let ok = matches!(proxy_recv.read_u8().await, Ok(AUTH_OK));
                 if ok {
-                    let _ = protocol::io::copy_with_counter(
+                    let _ = protocol::io::copy_with_counter_half_close(
                         &mut proxy_recv,
                         &mut s_write,
                         &stats_d.rx_bytes,
+                        &mut u_eof_rx,
+                        HALF_CLOSE_IDLE_TIMEOUT,
                     )
                     .await;
                 } else if let Some(reply) = fail_reply {
@@ -317,10 +331,12 @@ where
                     .await
                     .is_ok();
                 if ok {
-                    let _ = protocol::io::copy_with_counter(
+                    let _ = protocol::io::copy_with_counter_half_close(
                         &mut proxy_recv,
                         &mut s_write,
                         &stats_d.rx_bytes,
+                        &mut u_eof_rx,
+                        HALF_CLOSE_IDLE_TIMEOUT,
                     )
                     .await;
                 } else if let Some(reply) = fail_reply {
@@ -347,6 +363,7 @@ where
             }
         };
         let _ = s_write.shutdown().await;
+        let _ = d_eof_tx.send(true);
         ok
     });
 
@@ -424,7 +441,7 @@ pub(crate) async fn relay_direct(
     if !upstream_preamble.is_empty() {
         upstream.write_all(upstream_preamble).await?;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    protocol::io::splice_half_close(client, upstream, HALF_CLOSE_IDLE_TIMEOUT).await;
     Ok(())
 }
 

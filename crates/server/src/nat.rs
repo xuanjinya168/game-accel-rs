@@ -18,8 +18,55 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-const NAT_IDLE_TIMEOUT_SECS: u64 = 180;
-const NAT_SOCKET_BUFFER: usize = 2 * 1024 * 1024;
+pub(crate) const NAT_IDLE_TIMEOUT_SECS: u64 = 180;
+/// Ephemeral DNS queries (`:53`) are reaped much sooner because QUIC/Hy2 datagrams
+/// carry no explicit flow-close signal and Windows opens a new local port per query.
+pub(crate) const NAT_DNS_IDLE_TIMEOUT_SECS: u64 = 15;
+/// Hard per-connection cap on active UDP NAT sockets to prevent FD/memory exhaustion.
+pub(crate) const MAX_NAT_ENTRIES: usize = 1024;
+/// Per-flow UDP socket buffer (512 KB each direction; main QUIC listener uses 8 MB).
+const NAT_SOCKET_BUFFER: usize = 512 * 1024;
+
+pub(crate) fn idle_timeout_for_port(port: u16) -> u64 {
+    if port == 53 {
+        NAT_DNS_IDLE_TIMEOUT_SECS
+    } else {
+        NAT_IDLE_TIMEOUT_SECS
+    }
+}
+
+/// Ensure `map` has room for a new NAT entry below `max_entries`:
+/// first sweeps idle-expired entries, then evicts the least-recently-active entry
+/// if the table is still at capacity.
+pub(crate) fn evict_expired_or_oldest<K, V, F>(
+    map: &DashMap<K, V>,
+    max_entries: usize,
+    now: u64,
+    last_active_and_timeout: F,
+) where
+    K: Eq + std::hash::Hash + Copy,
+    F: Fn(&V) -> (u64, u64),
+{
+    if map.len() < max_entries {
+        return;
+    }
+    map.retain(|_, v| {
+        let (last, timeout) = last_active_and_timeout(v);
+        now.saturating_sub(last) < timeout
+    });
+    while map.len() >= max_entries {
+        let oldest = map
+            .iter()
+            .min_by_key(|e| last_active_and_timeout(e.value()).0)
+            .map(|e| *e.key());
+        match oldest {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
 
 pub(crate) fn bind_nat_socket() -> std::io::Result<(std::net::UdpSocket, bool)> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -45,6 +92,7 @@ pub(crate) fn bind_nat_socket() -> std::io::Result<(std::net::UdpSocket, bool)> 
 
 struct NatMeta {
     last_active: AtomicU64,
+    idle_timeout_secs: AtomicU64,
     game_mode: AtomicBool,
     tx_seq: AtomicU16,
 }
@@ -85,7 +133,7 @@ impl FullConeNat {
         let reaper_entries = entries.clone();
         let reaper_conn = conn.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
                 interval.tick().await;
                 if reaper_conn.close_reason().is_some() {
@@ -95,7 +143,7 @@ impl FullConeNat {
                 let now = now_secs();
                 reaper_entries.retain(|_, entry| {
                     now.saturating_sub(entry.meta.last_active.load(Ordering::Relaxed))
-                        < NAT_IDLE_TIMEOUT_SECS
+                        < entry.meta.idle_timeout_secs.load(Ordering::Relaxed)
                 });
             }
         });
@@ -111,8 +159,16 @@ impl FullConeNat {
 
     pub async fn handle_datagram(&self, raw: Bytes) -> Result<()> {
         let frame = UdpFrame::decode(raw)?;
-        let entry = self.get_or_create_entry(frame.flow_id).await?;
+        let target_port = match &frame.addr {
+            TargetAddr::Ip(addr) => addr.port(),
+            TargetAddr::Domain(_, port) => *port,
+        };
+        let entry = self.get_or_create_entry(frame.flow_id, target_port).await?;
         entry.meta.last_active.store(now_secs(), Ordering::Relaxed);
+        entry
+            .meta
+            .idle_timeout_secs
+            .fetch_max(idle_timeout_for_port(target_port), Ordering::Relaxed);
 
         let is_game = (frame.flags & FLAG_GAME_MODE) != 0;
         entry.meta.game_mode.store(is_game, Ordering::Relaxed);
@@ -197,7 +253,7 @@ impl FullConeNat {
         Ok(())
     }
 
-    async fn get_or_create_entry(&self, flow_id: u16) -> Result<Arc<NatEntry>> {
+    async fn get_or_create_entry(&self, flow_id: u16, target_port: u16) -> Result<Arc<NatEntry>> {
         if let Some(existing) = self.entries.get(&flow_id) {
             return Ok(existing.clone());
         }
@@ -207,10 +263,18 @@ impl FullConeNat {
             return Ok(existing.clone());
         }
 
+        evict_expired_or_oldest(&self.entries, MAX_NAT_ENTRIES, now_secs(), |entry| {
+            (
+                entry.meta.last_active.load(Ordering::Relaxed),
+                entry.meta.idle_timeout_secs.load(Ordering::Relaxed),
+            )
+        });
+
         let (std_sock, dual_stack) = bind_nat_socket()?;
         let socket = Arc::new(UdpSocket::from_std(std_sock)?);
         let meta = Arc::new(NatMeta {
             last_active: AtomicU64::new(now_secs()),
+            idle_timeout_secs: AtomicU64::new(idle_timeout_for_port(target_port)),
             game_mode: AtomicBool::new(false),
             tx_seq: AtomicU16::new(0),
         });
@@ -270,5 +334,42 @@ impl FullConeNat {
 
         *entry.recv_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_port_uses_short_timeout_and_other_ports_use_full_timeout() {
+        assert_eq!(idle_timeout_for_port(53), NAT_DNS_IDLE_TIMEOUT_SECS);
+        assert_eq!(idle_timeout_for_port(443), NAT_IDLE_TIMEOUT_SECS);
+        assert_eq!(idle_timeout_for_port(3074), NAT_IDLE_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn evict_sweeps_expired_dns_before_evicting_oldest_active() {
+        let map: DashMap<u16, (u64, u64)> = DashMap::new();
+        // Flow 1: DNS flow, last active at t=100 (expired at t=120 because 20 >= 15)
+        map.insert(1, (100, NAT_DNS_IDLE_TIMEOUT_SECS));
+        // Flow 2: Game flow, last active at t=105 (still alive at t=120)
+        map.insert(2, (105, NAT_IDLE_TIMEOUT_SECS));
+        // Flow 3: Game flow, last active at t=115 (still alive at t=120)
+        map.insert(3, (115, NAT_IDLE_TIMEOUT_SECS));
+
+        // Cap = 3: sweeping expired flow 1 frees a slot without touching active flow 2.
+        evict_expired_or_oldest(&map, 3, 120, |&(last, timeout)| (last, timeout));
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&2));
+        assert!(map.contains_key(&3));
+
+        // Now add flow 4 at t=118 (len=3, all active). Cap = 3 must evict oldest (flow 2).
+        map.insert(4, (118, NAT_IDLE_TIMEOUT_SECS));
+        evict_expired_or_oldest(&map, 3, 120, |&(last, timeout)| (last, timeout));
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key(&2));
+        assert!(map.contains_key(&3));
+        assert!(map.contains_key(&4));
     }
 }

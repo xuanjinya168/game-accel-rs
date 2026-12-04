@@ -6,11 +6,38 @@
 //! so no per-prefix routing table entries are needed for split routing.
 
 use protocol::frame::TargetAddr;
+use protocol::happy_eyeballs::{HAPPY_EYEBALLS_DELAY, connect_happy_eyeballs_with};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+
+fn configure_direct_tcp(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let sock = socket2::SockRef::from(tcp);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = sock.set_tcp_keepalive(&ka);
+}
+
+async fn connect_tcp_with_interface(addr: SocketAddr, if4: Option<u32>) -> io::Result<TcpStream> {
+    let sock = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    if addr.is_ipv4()
+        && !addr.ip().is_loopback()
+        && let Some(idx) = if4
+    {
+        pin_v4(&sock, idx)?;
+    }
+    let stream = sock.connect(addr).await?;
+    configure_direct_tcp(&stream);
+    Ok(stream)
+}
 
 #[derive(Debug, Default)]
 pub struct DirectDialer {
@@ -32,23 +59,11 @@ impl DirectDialer {
 
     /// Connect to one address, pinned to the physical NIC when TUN is active.
     pub async fn connect_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        let sock = if addr.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        if addr.is_ipv4()
-            && !addr.ip().is_loopback()
-            && let Some(idx) = self.interface()
-        {
-            pin_v4(&sock, idx)?;
-        }
-        let stream = sock.connect(addr).await?;
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+        connect_tcp_with_interface(addr, self.interface()).await
     }
 
-    /// Resolve (OS resolver) and connect within `total`, trying each address in turn.
+    /// Resolve (OS resolver) and connect within `total` using RFC 8305 Happy Eyeballs
+    /// address racing so a broken IPv6 path falls over to IPv4 in ~200ms instead of stalling.
     pub async fn connect_target(
         &self,
         target: &TargetAddr,
@@ -58,38 +73,27 @@ impl DirectDialer {
         let addrs: Vec<SocketAddr> = match target {
             TargetAddr::Ip(a) => vec![*a],
             TargetAddr::Domain(h, p) => {
-                tokio::time::timeout(total, tokio::net::lookup_host((h.as_str(), *p)))
+                let mut dedup = Vec::new();
+                for addr in tokio::time::timeout(total, tokio::net::lookup_host((h.as_str(), *p)))
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timed out"))??
-                    .collect()
+                {
+                    if !dedup.contains(&addr) {
+                        dedup.push(addr);
+                    }
+                }
+                dedup
             }
         };
-        let mut last_err = None;
-        for (i, addr) in addrs.iter().enumerate() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let left = (addrs.len() - i) as u32;
-            let budget = if left > 1 {
-                (remaining / left)
-                    .max(Duration::from_secs(2))
-                    .min(remaining)
-            } else {
-                remaining
-            };
-            match tokio::time::timeout(budget, self.connect_tcp(*addr)).await {
-                Ok(Ok(s)) => return Ok(s),
-                Ok(Err(e)) => last_err = Some(e),
-                Err(_) => {
-                    last_err = Some(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("{addr} timed out"),
-                    ))
-                }
-            }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
         }
-        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address")))
+        let if4 = self.interface();
+        connect_happy_eyeballs_with(addrs, remaining, HAPPY_EYEBALLS_DELAY, move |addr| {
+            connect_tcp_with_interface(addr, if4)
+        })
+        .await
     }
 
     /// Unconnected IPv4 UDP socket for direct traffic, pinned like `connect_tcp`.
@@ -196,7 +200,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let s = dialer
             .connect_target(&TargetAddr::Ip(addr), Duration::from_secs(2))
-            .await;
-        assert!(s.is_ok());
+            .await
+            .unwrap();
+        assert!(s.nodelay().unwrap());
     }
 }

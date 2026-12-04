@@ -953,7 +953,8 @@ async fn handle_tun_tcp(
         if !first_chunk.is_empty() {
             upstream.write_all(&first_chunk).await?;
         }
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        protocol::io::splice_half_close(stream, upstream, crate::relay::HALF_CLOSE_IDLE_TIMEOUT)
+            .await;
         return Ok(());
     };
 

@@ -4,6 +4,7 @@ pub mod brutal;
 pub mod dedup;
 pub mod domain;
 pub mod frame;
+pub mod happy_eyeballs;
 pub mod hy2;
 pub mod io;
 pub mod pacer;
