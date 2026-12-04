@@ -319,10 +319,8 @@ impl GameAccelApp {
             RouteMode::Rule => "大陆网站直连，海外与游戏流量走加速隧道".to_string(),
             RouteMode::Dual => match self.cfg.domestic_node() {
                 Some(dom) => {
-                    let same_as_primary = self
-                        .cfg
-                        .active_node()
-                        .is_some_and(|act| act.id == dom.id);
+                    let same_as_primary =
+                        self.cfg.active_node().is_some_and(|act| act.id == dom.id);
                     if self.state == ConnState::Connected {
                         if same_as_primary {
                             format!("海外与国内均走「{}」", dom.name)
@@ -432,7 +430,11 @@ impl GameAccelApp {
                         } else {
                             "--".to_string()
                         },
-                        if is_live { p.text_primary } else { p.text_muted },
+                        if is_live {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        },
                     )
                 } else if is_live {
                     let pct = lq.loss_percent();
@@ -453,7 +455,11 @@ impl GameAccelApp {
                     ("0".to_string(), p.text_muted)
                 };
 
-                let rtt_title = if is_tcp_node { "链路延迟" } else { "游戏延迟" };
+                let rtt_title = if is_tcp_node {
+                    "链路延迟"
+                } else {
+                    "游戏延迟"
+                };
                 let cells = [
                     (rtt_title, rtt_val, rtt_col),
                     ("网络抖动", jit_val, jit_col),
@@ -546,8 +552,10 @@ impl GameAccelApp {
                                             f.layout_no_wrap(text, FontId::monospace(11.5), txt_col)
                                         });
                                         let w = 9.0 + 4.0 + galley.size().x;
-                                        let (r, resp) = ui
-                                            .allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(w, 18.0),
+                                            Sense::hover(),
+                                        );
                                         icons::draw_flow_arrow(
                                             ui.painter(),
                                             Pos2::new(r.left() + 4.5, r.center().y),
@@ -627,21 +635,14 @@ impl GameAccelApp {
                                         format!("国内 {sec_rtt} ms"),
                                     );
                                     ui.add_space(2.0);
-                                    paint_legend_item(
-                                        ui,
-                                        p.data_primary,
-                                        format!("主 {last} ms"),
-                                    );
+                                    paint_legend_item(ui, p.data_primary, format!("主 {last} ms"));
                                 } else {
                                     let summary = if is_live
                                         && let Some(&last) = self.telemetry.rtt_history.back()
                                     {
-                                        let avg: u64 = self
-                                            .telemetry
-                                            .rtt_history
-                                            .iter()
-                                            .sum::<u64>()
-                                            / self.telemetry.rtt_history.len().max(1) as u64;
+                                        let avg: u64 =
+                                            self.telemetry.rtt_history.iter().sum::<u64>()
+                                                / self.telemetry.rtt_history.len().max(1) as u64;
                                         format!("当前 {last} ms · 均值 {avg} ms")
                                     } else {
                                         "1s 实时采样".to_string()
@@ -666,13 +667,7 @@ impl GameAccelApp {
                     ChartMode::Rtt => {
                         let sec_hist = (self.cfg.route_mode == RouteMode::Dual)
                             .then_some(&self.telemetry.secondary_rtt_history);
-                        draw_rtt_sparkline(
-                            ui,
-                            &self.telemetry.rtt_history,
-                            sec_hist,
-                            is_live,
-                            p,
-                        )
+                        draw_rtt_sparkline(ui, &self.telemetry.rtt_history, sec_hist, is_live, p)
                     }
                 }
             },
@@ -820,9 +815,8 @@ impl GameAccelApp {
                         );
 
                         let dom_node = self.cfg.domestic_node();
-                        let same_as_primary = dom_node.is_some_and(|d| {
-                            self.cfg.active_node().is_some_and(|a| a.id == d.id)
-                        });
+                        let same_as_primary = dom_node
+                            .is_some_and(|d| self.cfg.active_node().is_some_and(|a| a.id == d.id));
                         let dot_col = if self.state == ConnState::Connected {
                             if dom_node.is_some()
                                 && (same_as_primary
@@ -1061,7 +1055,11 @@ impl GameAccelApp {
                         }
 
                         if node_count > 0 {
-                            let probe_lbl = if any_probing { "测速中…" } else { "测速" };
+                            let probe_lbl = if any_probing {
+                                "测速中…"
+                            } else {
+                                "测速"
+                            };
                             let pr = ui.add(
                                 egui::Label::new(
                                     RichText::new(probe_lbl).size(11.5).color(p.text_muted),
@@ -1246,20 +1244,18 @@ impl GameAccelApp {
     }
 }
 
-fn draw_state_capsule(
-    ui: &mut egui::Ui,
-    text: &str,
-    dot_col: Color32,
-    bg: Color32,
-    fg: Color32,
-) {
+fn draw_state_capsule(ui: &mut egui::Ui, text: &str, dot_col: Color32, bg: Color32, fg: Color32) {
     let font = font_bold(11.5);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, fg));
     let w = galley.size().x + 25.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(11), bg);
-    painter.circle_filled(Pos2::new(rect.left() + 10.0, rect.center().y), 3.25, dot_col);
+    painter.circle_filled(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        3.25,
+        dot_col,
+    );
     let ty = galley_center_y(rect, &galley);
     painter.galley(Pos2::new(rect.left() + 17.5, ty), galley, fg);
 }
@@ -1267,10 +1263,7 @@ fn draw_state_capsule(
 fn draw_mono_tag(ui: &mut egui::Ui, text: &str, p: ThemePalette) {
     let font = FontId::monospace(FONT_XS);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, p.tag_text));
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + 12.0, 20.0),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 12.0, 20.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(4), p.tag_bg);
     let ty = galley_center_y(rect, &galley);

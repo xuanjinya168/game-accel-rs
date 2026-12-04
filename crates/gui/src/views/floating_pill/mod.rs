@@ -674,7 +674,8 @@ fn menu_row(
     let galley =
         ui.fonts(|f| f.layout_no_wrap(label.to_string(), FontId::proportional(FONT_SM), text_col));
     let ty = galley_center_y(rect, &galley);
-    ui.painter().galley(Pos2::new(rect.left() + 28.0, ty), galley, text_col);
+    ui.painter()
+        .galley(Pos2::new(rect.left() + 28.0, ty), galley, text_col);
     resp
 }
 
@@ -707,7 +708,11 @@ fn draw_light(
             painter.circle_filled(center, 2.7, color);
         }
         PillLightStyle::Orbit => {
-            painter.circle_stroke(center, 6.0, Stroke::new(1.2_f32, color.gamma_multiply(0.19)));
+            painter.circle_stroke(
+                center,
+                6.0,
+                Stroke::new(1.2_f32, color.gamma_multiply(0.19)),
+            );
             let points = (0..=10)
                 .map(|i| center + Vec2::angled(angle + 1.7 * i as f32 / 10.0) * 6.0)
                 .collect();

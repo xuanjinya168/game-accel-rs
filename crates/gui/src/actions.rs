@@ -317,30 +317,29 @@ impl GameAccelApp {
             }
         });
 
-        let (secondary, domestic, dialed_secondary_id) =
-            if self.cfg.route_mode == RouteMode::Dual {
-                match self.cfg.domestic_node().cloned() {
-                    Some(dom) if dom.id == node.id => (None, DomesticEgress::Primary, None),
-                    Some(dom) if client::validate_server_addr(dom.server.trim()).is_ok() => (
-                        Some(upstream_options(&dom)),
-                        DomesticEgress::Secondary,
-                        Some(dom.id),
-                    ),
-                    Some(dom) => {
-                        self.push_log(format!(
-                            "国内出口「{}」地址无效，国内流量暂回退直连",
-                            dom.name
-                        ));
-                        (None, DomesticEgress::Direct, None)
-                    }
-                    None => {
-                        self.push_log("尚未选择国内出口节点，国内流量暂回退直连");
-                        (None, DomesticEgress::Direct, None)
-                    }
+        let (secondary, domestic, dialed_secondary_id) = if self.cfg.route_mode == RouteMode::Dual {
+            match self.cfg.domestic_node().cloned() {
+                Some(dom) if dom.id == node.id => (None, DomesticEgress::Primary, None),
+                Some(dom) if client::validate_server_addr(dom.server.trim()).is_ok() => (
+                    Some(upstream_options(&dom)),
+                    DomesticEgress::Secondary,
+                    Some(dom.id),
+                ),
+                Some(dom) => {
+                    self.push_log(format!(
+                        "国内出口「{}」地址无效，国内流量暂回退直连",
+                        dom.name
+                    ));
+                    (None, DomesticEgress::Direct, None)
                 }
-            } else {
-                (None, DomesticEgress::Direct, None)
-            };
+                None => {
+                    self.push_log("尚未选择国内出口节点，国内流量暂回退直连");
+                    (None, DomesticEgress::Direct, None)
+                }
+            }
+        } else {
+            (None, DomesticEgress::Direct, None)
+        };
         self.session_secondary_node_id = dialed_secondary_id;
 
         let opts = ClientOptions {
@@ -1044,7 +1043,9 @@ mod tests {
         assert!(is_tunnel_panel_url("http://PANEL.GACL.LOCAL:9090/sub/abc"));
         assert!(is_tunnel_panel_url("http://198.18.0.1/sub/abc123"));
         assert!(!is_tunnel_panel_url("https://www.goldpeak.top/sub/abc"));
-        assert!(!is_tunnel_panel_url("https://panel.gacl.local.evil.com/sub"));
+        assert!(!is_tunnel_panel_url(
+            "https://panel.gacl.local.evil.com/sub"
+        ));
     }
 
     #[test]

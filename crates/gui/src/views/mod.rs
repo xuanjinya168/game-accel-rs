@@ -188,16 +188,10 @@ impl GameAccelApp {
             // Soft recessed well port badge (`127.0.0.1:1080`, click to copy)
             let addr_str = self.cfg.listen_addr.clone();
             let port_galley = ui.fonts(|f| {
-                f.layout_no_wrap(
-                    addr_str.clone(),
-                    FontId::monospace(11.5),
-                    p.text_muted,
-                )
+                f.layout_no_wrap(addr_str.clone(), FontId::monospace(11.5), p.text_muted)
             });
-            let (p_rect, p_resp) = ui.allocate_exact_size(
-                Vec2::new(port_galley.size().x + 16.0, 22.0),
-                Sense::click(),
-            );
+            let (p_rect, p_resp) = ui
+                .allocate_exact_size(Vec2::new(port_galley.size().x + 16.0, 22.0), Sense::click());
             ui.painter().rect_filled(
                 p_rect,
                 CornerRadius::same(6),
@@ -255,7 +249,11 @@ impl GameAccelApp {
                     p.text_secondary,
                 );
                 if x_resp
-                    .on_hover_text(if is_maximized { "还原窗口" } else { "最大化" })
+                    .on_hover_text(if is_maximized {
+                        "还原窗口"
+                    } else {
+                        "最大化"
+                    })
                     .clicked()
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));

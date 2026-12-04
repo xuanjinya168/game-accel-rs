@@ -32,9 +32,10 @@ pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     }
     let key = host.to_ascii_lowercase();
     if let Some(hit) = CACHE.get(&key)
-        && hit.1.elapsed() < CACHE_TTL {
-            return Ok(hit.0.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
-        }
+        && hit.1.elapsed() < CACHE_TTL
+    {
+        return Ok(hit.0.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
+    }
 
     let mut ips: Vec<IpAddr> = Vec::new();
     for addr in tokio::net::lookup_host((key.as_str(), 0)).await? {

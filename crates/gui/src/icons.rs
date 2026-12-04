@@ -96,10 +96,26 @@ fn draw_terracotta_squircle(
 
     const SEG: usize = 6;
     let corners = [
-        (Pos2::new(inner.right() - r_in, inner.top() + r_in), -FRAC_PI_2, 0.0),
-        (Pos2::new(inner.right() - r_in, inner.bottom() - r_in), 0.0, FRAC_PI_2),
-        (Pos2::new(inner.left() + r_in, inner.bottom() - r_in), FRAC_PI_2, PI),
-        (Pos2::new(inner.left() + r_in, inner.top() + r_in), PI, 1.5 * PI),
+        (
+            Pos2::new(inner.right() - r_in, inner.top() + r_in),
+            -FRAC_PI_2,
+            0.0,
+        ),
+        (
+            Pos2::new(inner.right() - r_in, inner.bottom() - r_in),
+            0.0,
+            FRAC_PI_2,
+        ),
+        (
+            Pos2::new(inner.left() + r_in, inner.bottom() - r_in),
+            FRAC_PI_2,
+            PI,
+        ),
+        (
+            Pos2::new(inner.left() + r_in, inner.top() + r_in),
+            PI,
+            1.5 * PI,
+        ),
     ];
     let mut perimeter = Vec::with_capacity(corners.len() * (SEG + 1));
     for (cc, a0, a1) in corners {
@@ -164,7 +180,13 @@ pub fn draw_brand_logo(painter: &Painter, rect: Rect, p: ThemePalette, visual: B
         );
     }
 
-    draw_terracotta_squircle(painter, rect, radius, (hover * 0.6 + pulse * 0.8).min(1.0), p);
+    draw_terracotta_squircle(
+        painter,
+        rect,
+        radius,
+        (hover * 0.6 + pulse * 0.8).min(1.0),
+        p,
+    );
 
     let c = rect.center();
     let half = sz * 0.5;

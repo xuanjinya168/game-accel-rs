@@ -87,8 +87,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
     transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
     srv_cfg.transport_config(Arc::new(transport));
 
-    let srv_ep =
-        Endpoint::server(srv_cfg, "127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+    let srv_ep = Endpoint::server(srv_cfg, "127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
     let srv_addr = srv_ep.local_addr().unwrap();
 
     // Spawn minimal Hysteria2 server handling Auth, 0x401 TCP echo, and UDP echo
@@ -286,11 +285,10 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
         pkt.extend_from_slice(msg);
         local_udp.send_to(&pkt, udp_relay).await.unwrap();
         let mut rbuf = [0u8; 256];
-        let (n, _) =
-            tokio::time::timeout(Duration::from_secs(2), local_udp.recv_from(&mut rbuf))
-                .await
-                .expect("udp echo timeout")
-                .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), local_udp.recv_from(&mut rbuf))
+            .await
+            .expect("udp echo timeout")
+            .unwrap();
         assert_eq!(&rbuf[10..n], msg);
     }
 
@@ -302,10 +300,9 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
 #[tokio::test(flavor = "multi_thread")]
 async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
     use protocol::anytls::{
-        CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
-        CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_WASTE, UotRequest, encode_frame,
-        encode_string_map, encode_uot_packet, is_uot_v2_target, password_sha256, read_frame,
-        read_uot_packet,
+        CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS,
+        CMD_SYN, CMD_SYNACK, CMD_WASTE, UotRequest, encode_frame, encode_string_map,
+        encode_uot_packet, is_uot_v2_target, password_sha256, read_frame, read_uot_packet,
     };
     use protocol::frame::TargetAddr;
     use std::sync::atomic::AtomicUsize;
@@ -386,10 +383,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
                         }
                         CMD_HEART_REQUEST => {
                             let _ = tx
-                                .send(
-                                    encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[])
-                                        .unwrap(),
-                                )
+                                .send(encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[]).unwrap())
                                 .await;
                         }
                         CMD_SYN => {
@@ -408,14 +402,12 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
                                         }
                                     }
                                 });
-                                let Ok(dst) = TargetAddr::read_socks_addr(&mut pipe_r).await
-                                else {
+                                let Ok(dst) = TargetAddr::read_socks_addr(&mut pipe_r).await else {
                                     pump.abort();
                                     return;
                                 };
-                                let _ = tx_s
-                                    .send(encode_frame(CMD_SYNACK, sid, &[]).unwrap())
-                                    .await;
+                                let _ =
+                                    tx_s.send(encode_frame(CMD_SYNACK, sid, &[]).unwrap()).await;
                                 if is_uot_v2_target(&dst) {
                                     if let Ok(req) = UotRequest::read_from(&mut pipe_r).await {
                                         while let Ok((paddr, pdata)) = read_uot_packet(
@@ -425,12 +417,9 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
                                         )
                                         .await
                                         {
-                                            let reply = encode_uot_packet(
-                                                req.is_connect,
-                                                &paddr,
-                                                &pdata,
-                                            )
-                                            .unwrap();
+                                            let reply =
+                                                encode_uot_packet(req.is_connect, &paddr, &pdata)
+                                                    .unwrap();
                                             if tx_s
                                                 .send(encode_frame(CMD_PSH, sid, &reply).unwrap())
                                                 .await
@@ -447,9 +436,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
                                             break;
                                         }
                                         if tx_s
-                                            .send(
-                                                encode_frame(CMD_PSH, sid, &buf[..n]).unwrap(),
-                                            )
+                                            .send(encode_frame(CMD_PSH, sid, &buf[..n]).unwrap())
                                             .await
                                             .is_err()
                                         {
@@ -604,11 +591,10 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
         pkt.extend_from_slice(msg.as_bytes());
         local_udp.send_to(&pkt, udp_relay).await.unwrap();
         let mut rbuf = [0u8; 256];
-        let (n, _) =
-            tokio::time::timeout(Duration::from_secs(2), local_udp.recv_from(&mut rbuf))
-                .await
-                .expect("AnyTLS UoT udp echo timeout")
-                .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), local_udp.recv_from(&mut rbuf))
+            .await
+            .expect("AnyTLS UoT udp echo timeout")
+            .unwrap();
         assert_eq!(&rbuf[10..n], msg.as_bytes());
         udp_ctrls.push((ctrl, local_udp));
     }

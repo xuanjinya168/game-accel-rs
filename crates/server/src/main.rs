@@ -76,8 +76,7 @@ struct Args {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -93,17 +92,16 @@ async fn main() -> Result<()> {
         }
     }
 
-    let tcp_listen = if args.tcp_listen.eq_ignore_ascii_case("none")
-        || args.tcp_listen.trim().is_empty()
-    {
-        None
-    } else {
-        Some(
-            args.tcp_listen
-                .parse::<SocketAddr>()
-                .with_context(|| format!("invalid --tcp-listen address: {}", args.tcp_listen))?,
-        )
-    };
+    let tcp_listen =
+        if args.tcp_listen.eq_ignore_ascii_case("none") || args.tcp_listen.trim().is_empty() {
+            None
+        } else {
+            Some(
+                args.tcp_listen.parse::<SocketAddr>().with_context(|| {
+                    format!("invalid --tcp-listen address: {}", args.tcp_listen)
+                })?,
+            )
+        };
 
     run_server(ServerOptions {
         listen: args.listen,

@@ -29,6 +29,64 @@ env:
   IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
 
 jobs:
+  # Style + lint gate. Kept as its own job so a lint failure shows up as a separate red check
+  # instead of hiding behind a compile error in the build jobs.
+  # - Formatting is platform independent, so it runs on the faster Linux runner together with
+  #   clippy for the platform-independent crates (`protocol`, `server`), which also lints their
+  #   `#[cfg(unix)]` code paths.
+  # - `client` and the GUI are Windows-only (eframe / tray-icon / Wintun FFI), so they are
+  #   linted on Windows.
+  lint:
+    name: "Lint (fmt + clippy: protocol, server)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        # This action always installs the `minimal` profile (rustc + rust-std + cargo), so
+        # rustfmt / clippy have to be requested explicitly. Without this they only exist when
+        # the runner image happens to ship the same stable it is asked for; once stable moves
+        # ahead of the image, `cargo fmt` / `cargo clippy` fail with "not installed".
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -p protocol -p server -- -D warnings
+
+  lint-windows:
+    name: "Lint (clippy: client, GUI)"
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        # `minimal` profile only — see the note in the `lint` job above.
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy
+        shell: pwsh
+        run: cargo clippy --all-targets -p client -p game-accel-gui -- -D warnings
+
   build-windows:
     name: Build Windows x64 (GUI + CLI + Installer)
     runs-on: windows-latest
@@ -131,7 +189,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-linux-server]
+    # Lint jobs are part of the gate: a tag must not publish if fmt / clippy fail.
+    needs: [lint, lint-windows, build-windows, build-linux-server]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

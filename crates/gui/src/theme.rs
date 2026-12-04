@@ -74,9 +74,9 @@ impl ThemePalette {
             // Warm Studio Linen (exact match to v03_cockpit_preview.html [data-theme="light"])
             ThemeMode::Light => Self {
                 is_dark: false,
-                bg_root: Color32::from_rgb(246, 244, 238),    // #F6F4EE
+                bg_root: Color32::from_rgb(246, 244, 238), // #F6F4EE
                 bg_sidebar: Color32::from_rgb(237, 234, 225), // #EDEAE1
-                bg_card: Color32::from_rgb(255, 255, 255),    // #FFFFFF
+                bg_card: Color32::from_rgb(255, 255, 255), // #FFFFFF
                 bg_card_alt: Color32::from_rgb(239, 236, 228), // #EFECE4 (--c-well)
                 bg_input: Color32::from_rgb(255, 255, 255),
                 bg_nav_active: Color32::from_rgb(255, 255, 255),
@@ -89,20 +89,20 @@ impl ThemePalette {
                     spread: 0,
                     color: Color32::from_black_alpha(8),
                 },
-                text_primary: Color32::from_rgb(27, 26, 24),   // #1B1A18
+                text_primary: Color32::from_rgb(27, 26, 24), // #1B1A18
                 text_secondary: Color32::from_rgb(81, 78, 72), // #514E48
-                text_muted: Color32::from_rgb(111, 106, 96),   // #6F6A60 (>=4.5:1 on canvas/card/tag)
-                accent: Color32::from_rgb(217, 119, 87),       // #D97757
+                text_muted: Color32::from_rgb(111, 106, 96), // #6F6A60 (>=4.5:1 on canvas/card/tag)
+                accent: Color32::from_rgb(217, 119, 87),     // #D97757
                 accent_soft: Color32::from_rgb(249, 235, 228), // #F9EBE4
-                accent_text: Color32::from_rgb(173, 72, 40),   // #AD4828
+                accent_text: Color32::from_rgb(173, 72, 40), // #AD4828
                 success_soft: Color32::from_rgb(226, 243, 236), // #E2F3EC
-                success_text: Color32::from_rgb(21, 122, 80),  // #157A50
-                warn_soft: Color32::from_rgb(253, 241, 220),   // #FDF1DC
-                warn_text: Color32::from_rgb(180, 105, 14),    // #B4690E
-                danger: Color32::from_rgb(196, 59, 55),        // #C43B37
+                success_text: Color32::from_rgb(21, 122, 80), // #157A50
+                warn_soft: Color32::from_rgb(253, 241, 220), // #FDF1DC
+                warn_text: Color32::from_rgb(180, 105, 14),  // #B4690E
+                danger: Color32::from_rgb(196, 59, 55),      // #C43B37
                 danger_soft: Color32::from_rgb(252, 234, 233), // #FCEAE9
                 danger_text: Color32::from_rgb(196, 59, 55),
-                data_primary: Color32::from_rgb(73, 99, 122),    // #49637A
+                data_primary: Color32::from_rgb(73, 99, 122), // #49637A
                 data_secondary: Color32::from_rgb(127, 161, 142), // #7FA18E
                 tag_bg: Color32::from_rgb(239, 236, 228),
                 tag_text: Color32::from_rgb(111, 106, 96), // #6F6A60
@@ -110,30 +110,30 @@ impl ThemePalette {
             // Studio Obsidian (exact match to v03_cockpit_preview.html [data-theme="dark"])
             ThemeMode::Dark => Self {
                 is_dark: true,
-                bg_root: Color32::from_rgb(29, 29, 27),       // #1D1D1B
-                bg_sidebar: Color32::from_rgb(22, 22, 21),    // #161615
-                bg_card: Color32::from_rgb(38, 37, 35),       // #262523
-                bg_card_alt: Color32::from_rgb(24, 24, 22),   // #181816 (--c-well)
+                bg_root: Color32::from_rgb(29, 29, 27), // #1D1D1B
+                bg_sidebar: Color32::from_rgb(22, 22, 21), // #161615
+                bg_card: Color32::from_rgb(38, 37, 35), // #262523
+                bg_card_alt: Color32::from_rgb(24, 24, 22), // #181816 (--c-well)
                 bg_input: Color32::from_rgb(24, 24, 22),
                 bg_nav_active: Color32::from_rgb(38, 37, 35), // #262523 (--c-surface)
                 bg_nav_hover: Color32::from_rgb(49, 48, 44),  // #31302C (--c-hover)
                 border_subtle: Color32::from_rgb(53, 52, 48),
                 border_strong: Color32::from_rgb(74, 72, 66),
                 card_shadow: Shadow::NONE,
-                text_primary: Color32::from_rgb(243, 241, 235),   // #F3F1EB
+                text_primary: Color32::from_rgb(243, 241, 235), // #F3F1EB
                 text_secondary: Color32::from_rgb(196, 192, 183), // #C4C0B7
-                text_muted: Color32::from_rgb(139, 135, 126),     // #8B877E
-                accent: Color32::from_rgb(217, 119, 87),          // #D97757
-                accent_soft: Color32::from_rgb(66, 43, 35),       // #422B23
-                accent_text: Color32::from_rgb(243, 166, 140),    // #F3A68C
-                success_soft: Color32::from_rgb(27, 54, 43),      // #1B362B
-                success_text: Color32::from_rgb(71, 209, 149),    // #47D195
-                warn_soft: Color32::from_rgb(59, 46, 24),         // #3B2E18
-                warn_text: Color32::from_rgb(244, 183, 82),       // #F4B752
-                danger: Color32::from_rgb(240, 121, 117),         // #F07975
-                danger_soft: Color32::from_rgb(64, 32, 32),       // #402020
+                text_muted: Color32::from_rgb(139, 135, 126),   // #8B877E
+                accent: Color32::from_rgb(217, 119, 87),        // #D97757
+                accent_soft: Color32::from_rgb(66, 43, 35),     // #422B23
+                accent_text: Color32::from_rgb(243, 166, 140),  // #F3A68C
+                success_soft: Color32::from_rgb(27, 54, 43),    // #1B362B
+                success_text: Color32::from_rgb(71, 209, 149),  // #47D195
+                warn_soft: Color32::from_rgb(59, 46, 24),       // #3B2E18
+                warn_text: Color32::from_rgb(244, 183, 82),     // #F4B752
+                danger: Color32::from_rgb(240, 121, 117),       // #F07975
+                danger_soft: Color32::from_rgb(64, 32, 32),     // #402020
                 danger_text: Color32::from_rgb(240, 121, 117),
-                data_primary: Color32::from_rgb(136, 166, 194),   // #88A6C2
+                data_primary: Color32::from_rgb(136, 166, 194), // #88A6C2
                 data_secondary: Color32::from_rgb(104, 184, 148), // #68B894
                 tag_bg: Color32::from_rgb(24, 24, 22),
                 tag_text: Color32::from_rgb(139, 135, 126),
@@ -217,7 +217,11 @@ pub fn build_brand_icon(fill_ratio: f32) -> egui::IconData {
     let fill_clamped = fill_ratio.clamp(0.0, 1.0);
     let y_cut = 0.58 - 1.16 * fill_clamped;
     // Crisp ~1.8px stroke at 32x32 (scales cleanly down to 16x16 Windows tray)
-    let stroke_half = if fill_clamped < 0.99 { 0.056_f32 } else { 0.042_f32 };
+    let stroke_half = if fill_clamped < 0.99 {
+        0.056_f32
+    } else {
+        0.042_f32
+    };
 
     let half = size as f32 * 0.5;
     let corner_r = size as f32 * 0.25;

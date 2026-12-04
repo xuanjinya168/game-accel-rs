@@ -454,8 +454,12 @@ pub(crate) fn reveal_popup_window(title: &str, rect: PopupRect, vctx: &egui::Con
         let _ = (vctx, pos);
         #[link(name = "user32")]
         unsafe extern "system" {
-            fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32)
-                -> i32;
+            fn SetLayeredWindowAttributes(
+                hwnd: isize,
+                cr_key: u32,
+                b_alpha: u8,
+                dw_flags: u32,
+            ) -> i32;
             fn SetWindowPos(
                 hwnd: isize,
                 insert_after: isize,
@@ -508,8 +512,12 @@ pub(crate) fn hide_popup_window(title: &str) {
     {
         #[link(name = "user32")]
         unsafe extern "system" {
-            fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32)
-                -> i32;
+            fn SetLayeredWindowAttributes(
+                hwnd: isize,
+                cr_key: u32,
+                b_alpha: u8,
+                dw_flags: u32,
+            ) -> i32;
             fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
         }
         const SW_HIDE: i32 = 0;
@@ -688,7 +696,11 @@ pub(crate) fn apply_win11_rounded_corners_to(hwnd: isize, round: bool) -> bool {
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
         const DWMWCP_DONOTROUND: u32 = 1;
         const DWMWCP_ROUND: u32 = 2;
-        let pref: u32 = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+        let pref: u32 = if round {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
         unsafe {
             DwmSetWindowAttribute(
                 hwnd as *mut c_void,

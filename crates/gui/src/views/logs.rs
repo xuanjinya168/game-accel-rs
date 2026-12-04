@@ -51,9 +51,8 @@ impl GameAccelApp {
                 .filter_map(|line| {
                     let is_err =
                         line.contains("异常") || line.contains("失败") || line.contains("无效");
-                    let is_ok = line.contains("成功")
-                        || line.contains("已开启")
-                        || line.contains("已启动");
+                    let is_ok =
+                        line.contains("成功") || line.contains("已开启") || line.contains("已启动");
                     let pass_level = match self.log_filter {
                         LogFilter::All => true,
                         LogFilter::Success => is_ok,

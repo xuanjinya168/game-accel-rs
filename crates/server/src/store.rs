@@ -1,7 +1,7 @@
 pub use crate::audit_log::{AccessLogEntry, AccessLogService, AccessLogsResponse};
 use crate::auth_guard::PanelSessionGuard;
-pub use crate::crypto::{generate_random_str, hash_password, verify_password};
 use crate::crypto::{PBKDF2_PREFIX, constant_time_eq, constant_time_eq_bytes};
+pub use crate::crypto::{generate_random_str, hash_password, verify_password};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use dashmap::DashMap;
@@ -264,11 +264,11 @@ impl AppState {
             (cfg, None)
         } else {
             // Only surface the password when we generated it; never echo a user-supplied one.
-            let (admin_pass, generated) =
-                match params.initial_panel_pass.filter(|s| !s.is_empty()) {
-                    Some(p) => (p, false),
-                    None => (generate_random_str(12), true),
-                };
+            let (admin_pass, generated) = match params.initial_panel_pass.filter(|s| !s.is_empty())
+            {
+                Some(p) => (p, false),
+                None => (generate_random_str(12), true),
+            };
             let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
             let default_link = LinkRecord {
                 id: format!("lnk-{}", generate_random_str(8).to_lowercase()),
@@ -521,9 +521,7 @@ impl AppState {
         let counters = self
             .live
             .entry(link.id.clone())
-            .or_insert_with(|| {
-                Arc::new(LiveCounters::from_persisted(link.tx_bytes, link.rx_bytes))
-            })
+            .or_insert_with(|| Arc::new(LiveCounters::from_persisted(link.tx_bytes, link.rx_bytes)))
             .clone();
 
         match evaluate_link_status(link, &counters) {
@@ -558,9 +556,7 @@ impl AppState {
         let counters = self
             .live
             .entry(link.id.clone())
-            .or_insert_with(|| {
-                Arc::new(LiveCounters::from_persisted(link.tx_bytes, link.rx_bytes))
-            })
+            .or_insert_with(|| Arc::new(LiveCounters::from_persisted(link.tx_bytes, link.rx_bytes)))
             .clone();
 
         match evaluate_link_status(link, &counters) {
@@ -720,9 +716,7 @@ impl AppState {
             Ok((self.to_link_view(cfg, &cloned), kick))
         })?;
 
-        if kick_needed
-            && let Some(c) = self.live.get(id)
-        {
+        if kick_needed && let Some(c) = self.live.get(id) {
             c.kick_all();
         }
         Ok(view)
@@ -1171,9 +1165,14 @@ mod tests {
 
         // First init with a supplied password: used, but not returned for logging.
         let (state, gen_pass) = AppState::load_or_init(params(Some("firstPass1"))).unwrap();
-        assert!(gen_pass.is_none(), "user-supplied password must not be echoed");
+        assert!(
+            gen_pass.is_none(),
+            "user-supplied password must not be echoed"
+        );
         assert!(state.verify_login("admin", "firstPass1").is_some());
-        state.update_admin_password("firstPass1", "changedInPanel2").unwrap();
+        state
+            .update_admin_password("firstPass1", "changedInPanel2")
+            .unwrap();
         drop(state);
 
         // Restart with the same (stale) flag: must NOT revert the panel-changed password.

@@ -22,7 +22,10 @@ pub async fn write_auth_request<W: AsyncWrite + Unpin>(writer: &mut W, token: &s
 
 pub async fn read_auth_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
     let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).await.context("read auth magic")?;
+    reader
+        .read_exact(&mut magic)
+        .await
+        .context("read auth magic")?;
     if &magic != AUTH_MAGIC {
         bail!("invalid auth magic");
     }
@@ -33,7 +36,10 @@ pub async fn read_auth_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<S
 /// has already been consumed (used by dual-protocol servers dispatching GACL vs Hysteria2).
 pub async fn read_auth_request_after_magic<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
     let mut header = [0u8; 2];
-    reader.read_exact(&mut header).await.context("read auth header")?;
+    reader
+        .read_exact(&mut header)
+        .await
+        .context("read auth header")?;
     if header[0] != PROTOCOL_VERSION {
         bail!("unsupported protocol version: {}", header[0]);
     }

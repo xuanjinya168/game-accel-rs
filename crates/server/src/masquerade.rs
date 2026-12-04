@@ -173,7 +173,8 @@ pub(crate) async fn serve_masquerade_followup(conn: &quinn::Connection, root: &P
             if let Ok(headers) = read_h3_headers(&mut recv).await {
                 let method = header_val(&headers, ":method").unwrap_or("GET");
                 let path = header_val(&headers, ":path").unwrap_or("/");
-                let _ = serve_masquerade_h3(&mut send, method, path, Some(root_clone.as_path())).await;
+                let _ =
+                    serve_masquerade_h3(&mut send, method, path, Some(root_clone.as_path())).await;
             }
             let _ = send.finish();
         });
@@ -201,7 +202,9 @@ mod tests {
         let root_idx = resolve_static_file(&dir, "/").unwrap();
         assert!(root_idx.ends_with("index.html"));
         let posts_idx = resolve_static_file(&dir, "/posts/?v=1").unwrap();
-        assert!(posts_idx.ends_with("posts\\index.html") || posts_idx.ends_with("posts/index.html"));
+        assert!(
+            posts_idx.ends_with("posts\\index.html") || posts_idx.ends_with("posts/index.html")
+        );
         assert_eq!(
             content_type_for(&resolve_static_file(&dir, "/style.css").unwrap()),
             "text/css; charset=utf-8"

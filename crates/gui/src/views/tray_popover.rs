@@ -132,7 +132,10 @@ impl GameAccelApp {
                         } else if self.tray_popover_ever_focused && focused == Some(false) {
                             close_popover = true;
                         }
-                        if is_popup_dismissed(TRAY_POPOVER_TITLE, &mut self.tray_popover_ever_focused) {
+                        if is_popup_dismissed(
+                            TRAY_POPOVER_TITLE,
+                            &mut self.tray_popover_ever_focused,
+                        ) {
                             close_popover = true;
                         } else if !self.tray_popover_ever_focused {
                             vctx.request_repaint_after(Duration::from_millis(50));
@@ -249,8 +252,10 @@ impl GameAccelApp {
                                     );
                                     ui.label(RichText::new("·").size(FONT_SM).color(p.text_muted));
 
-                                    let proto_reserve = if active_node.is_some() { 52.0 } else { 0.0 };
-                                    let max_name_w = (ui.available_width() - proto_reserve).max(40.0);
+                                    let proto_reserve =
+                                        if active_node.is_some() { 52.0 } else { 0.0 };
+                                    let max_name_w =
+                                        (ui.available_width() - proto_reserve).max(40.0);
                                     let raw_name = active_node
                                         .as_ref()
                                         .map(|n| n.name.as_str())
@@ -272,7 +277,12 @@ impl GameAccelApp {
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                pill(ui, node.protocol.label(), p.tag_bg, p.tag_text);
+                                                pill(
+                                                    ui,
+                                                    node.protocol.label(),
+                                                    p.tag_bg,
+                                                    p.tag_text,
+                                                );
                                             },
                                         );
                                     }
@@ -324,10 +334,12 @@ impl GameAccelApp {
                                         );
                                         ui.spacing_mut().item_spacing.x = 3.0;
                                         ui.label(
-                                            RichText::new(format_speed(self.telemetry.tx_speed_bps))
-                                                .size(FONT_XS)
-                                                .monospace()
-                                                .color(p.text_secondary),
+                                            RichText::new(format_speed(
+                                                self.telemetry.tx_speed_bps,
+                                            ))
+                                            .size(FONT_XS)
+                                            .monospace()
+                                            .color(p.text_secondary),
                                         );
                                         ui.add_space(5.0);
 
@@ -342,10 +354,12 @@ impl GameAccelApp {
                                             down_col,
                                         );
                                         ui.label(
-                                            RichText::new(format_speed(self.telemetry.rx_speed_bps))
-                                                .size(FONT_XS)
-                                                .monospace()
-                                                .color(p.text_secondary),
+                                            RichText::new(format_speed(
+                                                self.telemetry.rx_speed_bps,
+                                            ))
+                                            .size(FONT_XS)
+                                            .monospace()
+                                            .color(p.text_secondary),
                                         );
                                     } else if let Some(ref node) = active_node {
                                         let srv = elide_text(
@@ -396,7 +410,12 @@ impl GameAccelApp {
                                         } else {
                                             p.warn_soft
                                         };
-                                        (f, Stroke::new(1.0_f32, p.warn_text), p.warn_text, "取消连接")
+                                        (
+                                            f,
+                                            Stroke::new(1.0_f32, p.warn_text),
+                                            p.warn_text,
+                                            "取消连接",
+                                        )
                                     }
                                     ConnState::Connected => {
                                         let f = if btn_resp.hovered() {
@@ -447,7 +466,11 @@ impl GameAccelApp {
 
                         // 3. Proxy mode & route mode rows (locked 28px height -> 0px center offset!)
                         aligned_row(ui, 28.0, |ui| {
-                            ui.label(RichText::new("代理模式").size(FONT_SM).color(p.text_secondary));
+                            ui.label(
+                                RichText::new("代理模式")
+                                    .size(FONT_SM)
+                                    .color(p.text_secondary),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if let Some(m) = segmented_control(
                                     ui,
@@ -468,7 +491,11 @@ impl GameAccelApp {
                         });
 
                         aligned_row(ui, 28.0, |ui| {
-                            ui.label(RichText::new("分流策略").size(FONT_SM).color(p.text_secondary));
+                            ui.label(
+                                RichText::new("分流策略")
+                                    .size(FONT_SM)
+                                    .color(p.text_secondary),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if let Some(r) = segmented_control(
                                     ui,
@@ -563,9 +590,11 @@ impl GameAccelApp {
                                             aligned_row(ui, 42.0, |ui| {
                                                 ui.vertical_centered(|ui| {
                                                     ui.label(
-                                                        RichText::new("暂无节点，打开主界面导入或新建")
-                                                            .size(FONT_SM)
-                                                            .color(p.text_muted),
+                                                        RichText::new(
+                                                            "暂无节点，打开主界面导入或新建",
+                                                        )
+                                                        .size(FONT_SM)
+                                                        .color(p.text_muted),
                                                     );
                                                 });
                                             });

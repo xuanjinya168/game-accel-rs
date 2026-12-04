@@ -524,8 +524,8 @@ pub(crate) async fn api_toggle_logs(
         .text()
         .await
         .map_err(|e| AdminApiErr::Message(format!("读取响应失败: {e}")))?;
-    let parsed: ToggleLogsResp =
-        serde_json::from_str(&text).map_err(|e| AdminApiErr::Message(format!("解析响应失败: {e}")))?;
+    let parsed: ToggleLogsResp = serde_json::from_str(&text)
+        .map_err(|e| AdminApiErr::Message(format!("解析响应失败: {e}")))?;
     Ok(parsed.enabled)
 }
 

@@ -75,8 +75,12 @@ impl Drop for StreamGuard {
 
 type ReserveFuture = Pin<
     Box<
-        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<WriteCmd>, mpsc::error::SendError<()>>>
-            + Send,
+        dyn Future<
+                Output = std::result::Result<
+                    mpsc::OwnedPermit<WriteCmd>,
+                    mpsc::error::SendError<()>,
+                >,
+            > + Send,
     >,
 >;
 
@@ -108,7 +112,11 @@ impl AsyncWrite for AnyTlsSendHalf {
             return Poll::Ready(Ok(0));
         }
         if self.guard.session.is_closed()
-            || !self.guard.session.streams.contains_key(&self.guard.stream_id)
+            || !self
+                .guard
+                .session
+                .streams
+                .contains_key(&self.guard.stream_id)
         {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -215,10 +223,7 @@ impl AsyncRead for AnyTlsRecvHalf {
                 Poll::Ready(Some(StreamEvent::SynAckErr(msg))) => {
                     self.eof = true;
                     self.dial_failed = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        msg,
-                    )));
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionRefused, msg)));
                 }
                 Poll::Ready(Some(StreamEvent::Eof)) | Poll::Ready(None) => {
                     self.eof = true;

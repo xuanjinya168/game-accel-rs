@@ -78,7 +78,10 @@ pub fn build_panel_router(state: Arc<AppState>) -> Router {
         .route("/api/login", post(login_handler))
         .route("/api/logout", post(logout_handler))
         .route("/api/overview", get(overview_handler))
-        .route("/api/links", get(list_links_handler).post(create_link_handler))
+        .route(
+            "/api/links",
+            get(list_links_handler).post(create_link_handler),
+        )
         .route(
             "/api/links/{id}",
             put(update_link_handler).delete(delete_link_handler),

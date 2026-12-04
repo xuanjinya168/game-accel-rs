@@ -29,8 +29,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -143,7 +143,14 @@ impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
 
 fn looks_like_http_request(buf: &[u8]) -> bool {
     const METHODS: &[&[u8]] = &[
-        b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"PRI ",
+        b"GET ",
+        b"POST ",
+        b"HEAD ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"PRI ",
     ];
     METHODS.iter().any(|m| buf.starts_with(m))
 }
@@ -385,8 +392,7 @@ async fn run_anytls_session(
                     && v >= 2
                 {
                     peer_version.store(v, Ordering::Relaxed);
-                    let srv_settings =
-                        encode_string_map(&[("v", &PROTOCOL_VERSION.to_string())]);
+                    let srv_settings = encode_string_map(&[("v", &PROTOCOL_VERSION.to_string())]);
                     let _ = write_tx
                         .send(ServerWriteCmd::Frame {
                             cmd: CMD_SERVER_SETTINGS,
@@ -796,10 +802,7 @@ async fn handle_anytls_uot_stream(
             TargetAddr::Ip(addr) => (*addr, addr.ip().to_string()),
             TargetAddr::Domain(host, port) => match dns::resolve(host, *port).await {
                 Ok(addrs) => {
-                    let Some(addr) = addrs
-                        .into_iter()
-                        .find(|a| dual_stack || a.is_ipv4())
-                    else {
+                    let Some(addr) = addrs.into_iter().find(|a| dual_stack || a.is_ipv4()) else {
                         continue;
                     };
                     (addr, host.clone())

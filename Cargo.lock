@@ -549,7 +549,6 @@ dependencies = [
  "netstack-smoltcp",
  "protocol",
  "quinn",
- "rand 0.8.8",
  "rcgen",
  "ring",
  "rustls",

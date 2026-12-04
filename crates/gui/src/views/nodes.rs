@@ -66,26 +66,33 @@ impl GameAccelApp {
             let ctx = ui.ctx().clone();
             let mut close_import = false;
             let mut do_import = false;
-            let dismissed = modal_dialog(&ctx, "import_nodes_modal", "导入节点链接", 460.0, p, |ui| {
-                styled_multiline(
-                    ui,
-                    &mut self.import_text,
-                    "粘贴 gacl://、hysteria2://、anytls:// 分享链接（支持多行）或订阅 JSON…",
-                    5,
-                    p,
-                );
-                ui.add_space(14.0);
-                aligned_row(ui, 30.0, |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_btn(ui, "导入", p).clicked() {
-                            do_import = true;
-                        }
-                        if soft_btn(ui, "取消", p).clicked() {
-                            close_import = true;
-                        }
+            let dismissed = modal_dialog(
+                &ctx,
+                "import_nodes_modal",
+                "导入节点链接",
+                460.0,
+                p,
+                |ui| {
+                    styled_multiline(
+                        ui,
+                        &mut self.import_text,
+                        "粘贴 gacl://、hysteria2://、anytls:// 分享链接（支持多行）或订阅 JSON…",
+                        5,
+                        p,
+                    );
+                    ui.add_space(14.0);
+                    aligned_row(ui, 30.0, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_btn(ui, "导入", p).clicked() {
+                                do_import = true;
+                            }
+                            if soft_btn(ui, "取消", p).clicked() {
+                                close_import = true;
+                            }
+                        });
                     });
-                });
-            });
+                },
+            );
             if do_import {
                 match parse_import_text(&self.import_text) {
                     Ok(nodes) => {
@@ -115,7 +122,11 @@ impl GameAccelApp {
                 aligned_row(ui, 32.0, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(!sub_loading, |ui| {
-                            let lbl = if sub_loading { "同步中…" } else { "同步订阅" };
+                            let lbl = if sub_loading {
+                                "同步中…"
+                            } else {
+                                "同步订阅"
+                            };
                             if primary_btn(ui, lbl, p).clicked() {
                                 fetch_url = Some(self.sub_url_input.clone());
                             }
@@ -152,17 +163,11 @@ impl GameAccelApp {
                                     sub.url,
                                     sub.last_updated.as_deref().unwrap_or("-")
                                 );
-                                let shown = elide_text(
-                                    ui,
-                                    &raw,
-                                    FontId::proportional(FONT_SM),
-                                    max_w,
-                                );
+                                let shown =
+                                    elide_text(ui, &raw, FontId::proportional(FONT_SM), max_w);
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.label(
-                                        RichText::new(shown)
-                                            .size(FONT_SM)
-                                            .color(p.text_secondary),
+                                        RichText::new(shown).size(FONT_SM).color(p.text_secondary),
                                     );
                                 });
                             });
@@ -251,14 +256,7 @@ impl GameAccelApp {
                                 .size(FONT_BODY)
                                 .color(p.text_secondary),
                         );
-                        styled_input(
-                            ui,
-                            &mut ed.server,
-                            "hk1.example.com:8443",
-                            310.0,
-                            false,
-                            p,
-                        );
+                        styled_input(ui, &mut ed.server, "hk1.example.com:8443", 310.0, false, p);
                         ui.end_row();
 
                         ui.label(
@@ -266,14 +264,7 @@ impl GameAccelApp {
                                 .size(FONT_BODY)
                                 .color(p.text_secondary),
                         );
-                        styled_input(
-                            ui,
-                            &mut ed.sni,
-                            "留空默认与服务器域名相同",
-                            310.0,
-                            false,
-                            p,
-                        );
+                        styled_input(ui, &mut ed.sni, "留空默认与服务器域名相同", 310.0, false, p);
                         ui.end_row();
 
                         ui.label(

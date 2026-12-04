@@ -36,7 +36,9 @@ impl PartialOrd for ScheduledDup {
 
 impl Ord for ScheduledDup {
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.due.cmp(&other.due).then_with(|| self.seq.cmp(&other.seq))
+        self.due
+            .cmp(&other.due)
+            .then_with(|| self.seq.cmp(&other.seq))
     }
 }
 

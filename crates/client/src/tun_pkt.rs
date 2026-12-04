@@ -221,7 +221,16 @@ impl TunIngressParser {
                     return TunIngressPacket::Drop;
                 };
                 let mut rebuilt = Vec::with_capacity(new_total as usize);
-                write_ipv4_header(&mut rebuilt, new_total, ident, 0, pkt[8], PROTO_TCP, src_ip, dst_ip);
+                write_ipv4_header(
+                    &mut rebuilt,
+                    new_total,
+                    ident,
+                    0,
+                    pkt[8],
+                    PROTO_TCP,
+                    src_ip,
+                    dst_ip,
+                );
                 rebuilt.extend_from_slice(&assembled);
                 TunIngressPacket::Tcp(rebuilt)
             }
@@ -254,9 +263,11 @@ impl TunIngressParser {
         }
 
         match raw[6] {
-            PROTO_UDP => {
-                parse_udp_datagram(IpAddr::V6(src_ip), IpAddr::V6(dst_ip), &raw[IPV6_HEADER_LEN..total_len])
-            }
+            PROTO_UDP => parse_udp_datagram(
+                IpAddr::V6(src_ip),
+                IpAddr::V6(dst_ip),
+                &raw[IPV6_HEADER_LEN..total_len],
+            ),
             PROTO_TCP => TunIngressPacket::Tcp(raw[..total_len].to_vec()),
             _ => TunIngressPacket::Drop,
         }
@@ -504,7 +515,11 @@ mod tests {
         let payload: Vec<u8> = (0..1400).map(|i| (i % 251) as u8).collect();
 
         let pkts = build_udp_ip_packets(&payload, src, dst, 1120, &ident);
-        assert_eq!(pkts.len(), 2, "1408B UDP must split into 2 IPv4 fragments at MTU 1120");
+        assert_eq!(
+            pkts.len(),
+            2,
+            "1408B UDP must split into 2 IPv4 fragments at MTU 1120"
+        );
         assert!(pkts.iter().all(|p| p.len() <= 1120));
 
         // Verify out-of-order reassembly (Fragment 2 before Fragment 1)

@@ -106,13 +106,8 @@ pub(super) fn compute_card_menu_pos(
             let mh = (MENU_H * ppp).round() as i32;
             let gap = (8.0 * ppp).round() as i32;
             let margin = (8.0 * ppp).round() as i32;
-            let [mx, my] = place_menu_outside_card(
-                [cx, cy, cw, ch],
-                [mw, mh],
-                [wl, wt, wr, wb],
-                gap,
-                margin,
-            );
+            let [mx, my] =
+                place_menu_outside_card([cx, cy, cw, ch], [mw, mh], [wl, wt, wr, wb], gap, margin);
             return (Pos2::new(mx as f32 / ppp, my as f32 / ppp), Some([mx, my]));
         }
     }
@@ -586,16 +581,15 @@ pub(super) fn ensure_floating_card_window(
             // is unsupported.
             static CARD_ROUNDED_HWND: std::sync::atomic::AtomicIsize =
                 std::sync::atomic::AtomicIsize::new(0);
-            let win11_rounded = if CARD_ROUNDED_HWND.load(std::sync::atomic::Ordering::Relaxed)
-                == hwnd
-            {
-                true
-            } else if crate::tray::apply_win11_rounded_corners_to(hwnd, true) {
-                CARD_ROUNDED_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
-                true
-            } else {
-                false
-            };
+            let win11_rounded =
+                if CARD_ROUNDED_HWND.load(std::sync::atomic::Ordering::Relaxed) == hwnd {
+                    true
+                } else if crate::tray::apply_win11_rounded_corners_to(hwnd, true) {
+                    CARD_ROUNDED_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                };
 
             if !win11_rounded {
                 let mut rgn_rc = WinRect {
@@ -620,7 +614,14 @@ pub(super) fn ensure_floating_card_window(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (ppp, card_w, always_on_top, fs_hidden, force_raise, own_popup_open);
+        let _ = (
+            ppp,
+            card_w,
+            always_on_top,
+            fs_hidden,
+            force_raise,
+            own_popup_open,
+        );
     }
 }
 

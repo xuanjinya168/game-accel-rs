@@ -12,7 +12,6 @@ futures-util.workspace = true
 netstack-smoltcp.workspace = true
 protocol = { path = "../protocol" }
 quinn.workspace = true
-rand.workspace = true
 ring.workspace = true
 rustls.workspace = true
 serde.workspace = true

@@ -212,8 +212,14 @@ mod tests {
 
     #[test]
     fn link_status_wire_serialization_matches_legacy_strings() {
-        assert_eq!(serde_json::to_string(&LinkStatus::Active).unwrap(), "\"active\"");
-        assert_eq!(serde_json::to_string(&LinkStatus::OverLimit).unwrap(), "\"over_limit\"");
+        assert_eq!(
+            serde_json::to_string(&LinkStatus::Active).unwrap(),
+            "\"active\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LinkStatus::OverLimit).unwrap(),
+            "\"over_limit\""
+        );
         let parsed: LinkStatus = serde_json::from_str("\"expired\"").unwrap();
         assert_eq!(parsed, LinkStatus::Expired);
     }

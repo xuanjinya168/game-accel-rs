@@ -286,11 +286,8 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         None
     };
 
-    let (certs, key) = load_or_generate_cert_key(
-        opts.cert.as_deref(),
-        opts.key.as_deref(),
-        &opts.dev_domain,
-    )?;
+    let (certs, key) =
+        load_or_generate_cert_key(opts.cert.as_deref(), opts.key.as_deref(), &opts.dev_domain)?;
     let masquerade_dir = opts.masquerade_dir.map(Arc::new);
 
     // Optional AnyTLS TCP listener sharing the exact same cert, tokens, counters, and panel route

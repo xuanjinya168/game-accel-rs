@@ -417,9 +417,10 @@ pub async fn run_tun_mode(
     router.dialer.set_interface(phys_if);
     let _dialer_guard = DialerIfGuard(router.clone());
 
-    let route_guard = tokio::task::spawn_blocking(move || RouteGuard::install(&server_ips, if_index))
-        .await
-        .context("安装 TUN 路由任务异常中止")??;
+    let route_guard =
+        tokio::task::spawn_blocking(move || RouteGuard::install(&server_ips, if_index))
+            .await
+            .context("安装 TUN 路由任务异常中止")??;
     if *shutdown_rx.borrow() {
         let _ = tokio::task::spawn_blocking(move || drop(route_guard)).await;
         drop_tun_device_cleanly(dev).await;
@@ -793,13 +794,8 @@ pub async fn run_tun_mode(
         let next_ip_id = AtomicU16::new(1);
         while let Some((data, remote_src, local_dst, count_rx)) = out_rx.recv().await {
             let len = data.len() as u64;
-            let pkts = build_udp_ip_packets(
-                &data,
-                remote_src,
-                local_dst,
-                TUN_MTU as usize,
-                &next_ip_id,
-            );
+            let pkts =
+                build_udp_ip_packets(&data, remote_src, local_dst, TUN_MTU as usize, &next_ip_id);
             let mut sent_ok = !pkts.is_empty();
             for pkt in pkts {
                 if udp_egress_tx.send(pkt).await.is_err() {

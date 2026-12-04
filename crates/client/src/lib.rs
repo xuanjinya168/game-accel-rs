@@ -383,7 +383,9 @@ pub async fn run_client_with_shutdown(
         let log = log_tx.clone();
         sec.spawn_watchdog(move || {
             cell.set(DomesticEgress::Direct);
-            sec_stats.secondary_connected.store(false, Ordering::Relaxed);
+            sec_stats
+                .secondary_connected
+                .store(false, Ordering::Relaxed);
             sec_stats.secondary_rtt_ms.store(0, Ordering::Relaxed);
             let msg = "国内节点连接已断开，国内流量回退直连（仅影响新连接）".to_string();
             info!("{}", msg);
@@ -431,9 +433,7 @@ pub async fn run_client_with_shutdown(
                 && !sec_handle.is_closed()
                 && let Some(sec_rtt) = sec_handle.sample_rtt_ms(tick_index).await
             {
-                rtt_stats
-                    .secondary_rtt_ms
-                    .store(sec_rtt, Ordering::Relaxed);
+                rtt_stats.secondary_rtt_ms.store(sec_rtt, Ordering::Relaxed);
             }
         }
     });

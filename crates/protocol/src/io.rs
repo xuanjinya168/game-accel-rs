@@ -10,11 +10,7 @@ const COPY_BUF_SIZE: usize = 64 * 1024;
 /// 1. Keeps live throughput / traffic meters accurate during long-lived HTTP/2, YouTube,
 ///    or WebSocket TCP streams;
 /// 2. Preserves all bytes already transferred even if the peer resets the connection.
-pub async fn copy_with_counter<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    counter: &AtomicU64,
-) -> u64
+pub async fn copy_with_counter<R, W>(reader: &mut R, writer: &mut W, counter: &AtomicU64) -> u64
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -51,9 +47,10 @@ mod tests {
         let counter = Arc::new(AtomicU64::new(0));
         let counter_bg = counter.clone();
 
-        let copy_task = tokio::spawn(async move {
-            copy_with_counter(&mut src_r, &mut dst_w, &counter_bg).await
-        });
+        let copy_task =
+            tokio::spawn(
+                async move { copy_with_counter(&mut src_r, &mut dst_w, &counter_bg).await },
+            );
 
         // Send first chunk WITHOUT closing the stream (simulating long-lived HTTP/2 / YouTube)
         src_w.write_all(&vec![b'A'; 400]).await.unwrap();
@@ -71,7 +68,10 @@ mod tests {
         drop(src_w);
 
         let total = copy_task.await.unwrap();
-        assert!(total >= 400, "already-delivered bytes must not be lost on error");
+        assert!(
+            total >= 400,
+            "already-delivered bytes must not be lost on error"
+        );
         assert_eq!(counter.load(Ordering::Relaxed), total);
     }
 }

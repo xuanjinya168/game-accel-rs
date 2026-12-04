@@ -106,10 +106,7 @@ impl TunnelSession {
         })
     }
 
-    pub(crate) fn new_anytls(
-        client: Arc<AnyTlsClient>,
-        udp_dispatch: UdpDispatchMap,
-    ) -> Arc<Self> {
+    pub(crate) fn new_anytls(client: Arc<AnyTlsClient>, udp_dispatch: UdpDispatchMap) -> Arc<Self> {
         Arc::new(Self {
             transport: TunnelTransport::AnyTls { client },
             udp_dispatch,

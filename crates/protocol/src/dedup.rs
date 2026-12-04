@@ -118,7 +118,10 @@ mod tests {
             assert!(w.check_and_insert(s));
         }
         assert!(w.check_and_insert(0), "restarted seq must be accepted");
-        assert!(!w.check_and_insert(0), "duplicates after resync still dropped");
+        assert!(
+            !w.check_and_insert(0),
+            "duplicates after resync still dropped"
+        );
         assert!(w.check_and_insert(1));
         assert!(w.check_and_insert(2));
         assert!(!w.check_and_insert(1));

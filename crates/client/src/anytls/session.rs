@@ -481,7 +481,10 @@ impl AnyTlsSession {
                     .await
                     .is_err()
                 {
-                    debug!("anytls session {} synack timeout on stream {}", sess.seq, sid);
+                    debug!(
+                        "anytls session {} synack timeout on stream {}",
+                        sess.seq, sid
+                    );
                     sess.close();
                 }
             });

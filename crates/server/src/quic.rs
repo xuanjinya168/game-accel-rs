@@ -112,9 +112,9 @@ pub(crate) fn build_server_config_from_cert(
             "server congestion control: Brutal ({} Mbps target, queue-guarded; applies to listener QUIC transport)",
             brutal_mbps.clamp(1, 1000)
         );
-        transport.congestion_controller_factory(Arc::new(
-            protocol::brutal::BrutalConfig::new(brutal_mbps),
-        ));
+        transport.congestion_controller_factory(Arc::new(protocol::brutal::BrutalConfig::new(
+            brutal_mbps,
+        )));
     } else {
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }

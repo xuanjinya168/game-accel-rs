@@ -6,7 +6,9 @@ use protocol::share::SubscriptionPayload;
 use reqwest::StatusCode;
 use reqwest::header::{COOKIE, SET_COOKIE};
 use server::panel::build_panel_router;
-use server::store::{AppState, CreateLinkInput, InitParams, LinkView, OverviewView, UpdateLinkInput};
+use server::store::{
+    AppState, CreateLinkInput, InitParams, LinkView, OverviewView, UpdateLinkInput,
+};
 use std::net::SocketAddr;
 
 #[tokio::test]
@@ -42,7 +44,11 @@ async fn panel_http_lifecycle_and_subscription_contract() {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. Unauthenticated overview must return 401
-    let unauth = client.get(format!("{base}/api/overview")).send().await.unwrap();
+    let unauth = client
+        .get(format!("{base}/api/overview"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
     // 2. Login and extract session cookie

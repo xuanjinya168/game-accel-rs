@@ -417,7 +417,10 @@ fn remove_udp_flow_if_same(client: &AnyTlsClient, flow_id: u16, flow_gen: u64) {
         .remove_if(&flow_id, |_, (cur_gen, _)| *cur_gen == flow_gen);
 }
 
-pub(crate) fn parse_server_name(raw: &str, fallback_addr: SocketAddr) -> Result<ServerName<'static>> {
+pub(crate) fn parse_server_name(
+    raw: &str,
+    fallback_addr: SocketAddr,
+) -> Result<ServerName<'static>> {
     let s = raw.trim().trim_matches(['[', ']']);
     if !s.is_empty()
         && let Ok(name) = ServerName::try_from(s.to_string())
@@ -477,8 +480,7 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
-        let key_der =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
         let srv_cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)

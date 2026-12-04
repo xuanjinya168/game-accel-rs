@@ -211,7 +211,9 @@ fn is_valid_domain_host(h: &str) -> bool {
             || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
-            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return false;
         }
@@ -281,7 +283,11 @@ impl CustomRule {
         if !is_valid_domain_host(&h) {
             return None;
         }
-        if exact { Some(format!("full:{h}")) } else { Some(h) }
+        if exact {
+            Some(format!("full:{h}"))
+        } else {
+            Some(h)
+        }
     }
 
     /// Human-readable classification badge for UI display.
@@ -337,7 +343,9 @@ pub fn parse_bulk_custom_rules_checked(text: &str) -> Result<Vec<CustomRule>, St
         };
         let action = match parts.next() {
             Some(tok) => CustomRuleAction::parse_token(tok).ok_or_else(|| {
-                format!("第 {line_no} 行出口动作无效：「{tok}」（支持 direct / domestic / primary）")
+                format!(
+                    "第 {line_no} 行出口动作无效：「{tok}」（支持 direct / domestic / primary）"
+                )
             })?,
             None => CustomRuleAction::Direct,
         };
@@ -364,7 +372,9 @@ pub fn parse_bulk_custom_rules(text: &str) -> Vec<CustomRule> {
 /// Format rules into editable bulk text (paused rules are prefixed with `!` to preserve state).
 pub fn format_bulk_custom_rules(rules: &[CustomRule]) -> String {
     let mut lines = Vec::with_capacity(rules.len() + 2);
-    lines.push("# 格式: 域名或IP/CIDR, direct | domestic | primary（行首加 ! 表示暂停）".to_string());
+    lines.push(
+        "# 格式: 域名或IP/CIDR, direct | domestic | primary（行首加 ! 表示暂停）".to_string(),
+    );
     lines.push("# 示例: steampowered.com, direct   或   45.67.89.10/32, domestic".to_string());
     for r in rules {
         let prefix = if r.enabled { "" } else { "!" };
@@ -471,12 +481,12 @@ impl CompiledCustomRules {
                     let v = u32::from(v4);
                     v >= *s && v <= *end
                 }
-                (CompiledMatcher::Ipv4Range(s, end), IpAddr::V6(v6)) => v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| {
+                (CompiledMatcher::Ipv4Range(s, end), IpAddr::V6(v6)) => {
+                    v6.to_ipv4_mapped().is_some_and(|v4| {
                         let v = u32::from(v4);
                         v >= *s && v <= *end
-                    }),
+                    })
+                }
                 (CompiledMatcher::Ipv6Range(s, end), IpAddr::V6(v6)) => {
                     let v = u128::from(v6);
                     v >= *s && v <= *end
@@ -553,12 +563,18 @@ pub fn preview_route_match(
         .trim_matches(['[', ']'])
         .parse::<IpAddr>()
         .ok()
-        .or_else(|| host_only.parse::<std::net::SocketAddr>().ok().map(|s| s.ip()));
+        .or_else(|| {
+            host_only
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|s| s.ip())
+        });
 
     let mk = |source: String, action: CustomRuleAction| RoutePreview {
         source,
         action,
-        domestic_fallback_to_direct: action == CustomRuleAction::Domestic && mode != RouteMode::Dual,
+        domestic_fallback_to_direct: action == CustomRuleAction::Domestic
+            && mode != RouteMode::Dual,
     };
 
     if mode == RouteMode::Direct {
@@ -567,7 +583,10 @@ pub fn preview_route_match(
 
     if let Some(ip) = ip_opt {
         if is_local_ip(ip) {
-            return Some(mk("局域网 / 本机地址".to_string(), CustomRuleAction::Direct));
+            return Some(mk(
+                "局域网 / 本机地址".to_string(),
+                CustomRuleAction::Direct,
+            ));
         }
         if mode == RouteMode::Global {
             return Some(mk("全局代理模式".to_string(), CustomRuleAction::Primary));
@@ -586,7 +605,10 @@ pub fn preview_route_match(
                 },
             ));
         }
-        return Some(mk("内置规则（海外默认）".to_string(), CustomRuleAction::Primary));
+        return Some(mk(
+            "内置规则（海外默认）".to_string(),
+            CustomRuleAction::Primary,
+        ));
     }
 
     let host = normalize_host(host_only.split(':').next().unwrap_or(""));
@@ -597,7 +619,10 @@ pub fn preview_route_match(
         return Some(mk("本机地址".to_string(), CustomRuleAction::Direct));
     }
     if host.ends_with(".local") {
-        return Some(mk("隧道内域名 (.local)".to_string(), CustomRuleAction::Primary));
+        return Some(mk(
+            "隧道内域名 (.local)".to_string(),
+            CustomRuleAction::Primary,
+        ));
     }
     if mode == RouteMode::Global {
         return Some(mk("全局代理模式".to_string(), CustomRuleAction::Primary));
@@ -608,7 +633,10 @@ pub fn preview_route_match(
         return Some(mk(format!("命中自定义 {pat}"), act));
     }
     if data.proxy.matches(&host) {
-        return Some(mk("内置规则（海外代理表）".to_string(), CustomRuleAction::Primary));
+        return Some(mk(
+            "内置规则（海外代理表）".to_string(),
+            CustomRuleAction::Primary,
+        ));
     }
     if data.direct.matches(&host) {
         return Some(mk(

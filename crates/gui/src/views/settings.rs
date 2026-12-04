@@ -227,7 +227,8 @@ impl GameAccelApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.add_space(6.0);
                     // Crisp vector L-branch connector aligned optically to sub-label centerline
-                    let (br, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
+                    let (br, _) =
+                        ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
                     let s = egui::Stroke::new(1.25_f32, p.border_strong);
                     let x0 = br.left() + 2.0;
                     let cy = br.center().y;

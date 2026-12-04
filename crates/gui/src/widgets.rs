@@ -435,10 +435,7 @@ pub fn accent_chip_btn(
 pub fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     let font = FontId::proportional(FONT_XS);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, fg));
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + 14.0, 20.0),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 14.0, 20.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(6), bg);
     let ty = galley_center_y(rect, &galley);
@@ -496,7 +493,11 @@ pub fn draw_hero_action_button(
             } else {
                 base
             };
-            let lbl = if has_nodes { "开启加速" } else { "添加节点" };
+            let lbl = if has_nodes {
+                "开启加速"
+            } else {
+                "添加节点"
+            };
             (f, Stroke::new(1.0_f32, base), Color32::WHITE, lbl)
         }
         ConnState::Connecting => {
@@ -505,7 +506,12 @@ pub fn draw_hero_action_button(
             } else {
                 p.warn_soft
             };
-            (f, Stroke::new(1.0_f32, p.warn_text), p.warn_text, "取消连接")
+            (
+                f,
+                Stroke::new(1.0_f32, p.warn_text),
+                p.warn_text,
+                "取消连接",
+            )
         }
         ConnState::Connected => {
             if resp.hovered() {
@@ -563,7 +569,15 @@ pub fn styled_input(
     password: bool,
     p: ThemePalette,
 ) -> egui::Response {
-    styled_input_exact(ui, text, hint, Vec2::new(width, 30.0), FONT_BODY, password, p)
+    styled_input_exact(
+        ui,
+        text,
+        hint,
+        Vec2::new(width, 30.0),
+        FONT_BODY,
+        password,
+        p,
+    )
 }
 
 /// Deterministic exact-size single-line text input (`size.x x size.y` outer box, never overflows
@@ -726,7 +740,11 @@ fn measure_y_axis_pad(ui: &egui::Ui, labels: &[&str], min_pad: f32) -> f32 {
     let max_w = ui.fonts(|f| {
         labels
             .iter()
-            .map(|s| f.layout_no_wrap((*s).to_string(), font.clone(), Color32::WHITE).size().x)
+            .map(|s| {
+                f.layout_no_wrap((*s).to_string(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            })
             .fold(0.0_f32, f32::max)
     });
     (max_w + 10.0).ceil().max(min_pad)
@@ -802,7 +820,13 @@ pub fn draw_rtt_sparkline(
         .and_then(|h| h.iter().flatten().copied().max())
         .unwrap_or(0);
     let has_dual = secondary_history.is_some_and(|h| h.iter().filter(|v| v.is_some()).count() >= 2);
-    let peak = history.iter().copied().max().unwrap_or(100).max(sec_max).max(50);
+    let peak = history
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(100)
+        .max(sec_max)
+        .max(50);
     let max_val = ((peak as f32 * 1.35) / 10.0).ceil() * 10.0;
     let lbl_top = format!("{} ms", max_val as u64);
     let lbl_mid = format!("{} ms", (max_val * 0.5) as u64);
@@ -992,7 +1016,9 @@ pub fn draw_traffic_sparkline(
         .collect();
 
     let mut mesh = egui::Mesh::default();
-    let top_col = p.data_primary.gamma_multiply(if p.is_dark { 0.22 } else { 0.14 });
+    let top_col = p
+        .data_primary
+        .gamma_multiply(if p.is_dark { 0.22 } else { 0.14 });
     let bot_col = p.data_primary.gamma_multiply(0.0);
     for (i, pt) in rx_points.iter().enumerate() {
         let base_idx = (i * 2) as u32;

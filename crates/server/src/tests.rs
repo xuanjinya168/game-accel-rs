@@ -104,7 +104,9 @@ async fn spawn_loopback_quic() -> (Endpoint, quinn::Connection, PathBuf) {
         .unwrap();
 
     let (mut s, mut r) = conn.open_bi().await.unwrap();
-    write_auth_request(&mut s, "test-tok-loopback").await.unwrap();
+    write_auth_request(&mut s, "test-tok-loopback")
+        .await
+        .unwrap();
     let _ = s.finish();
     assert_eq!(r.read_u8().await.unwrap(), AUTH_OK);
 
@@ -219,8 +221,14 @@ async fn hysteria2_auth_tcp_and_udp_end_to_end() {
 
     let resp_bytes = auth_recv.read_to_end(4096).await.unwrap();
     let resp_str = String::from_utf8_lossy(&resp_bytes);
-    assert!(resp_str.contains("233"), "expected 233 auth ok, got {resp_str:?}");
-    assert!(resp_str.contains("hysteria-udp"), "expected hysteria-udp header");
+    assert!(
+        resp_str.contains("233"),
+        "expected 233 auth ok, got {resp_str:?}"
+    );
+    assert!(
+        resp_str.contains("hysteria-udp"),
+        "expected hysteria-udp header"
+    );
 
     let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_addr = tcp_echo.local_addr().unwrap();
@@ -276,7 +284,10 @@ async fn hysteria2_auth_tcp_and_udp_end_to_end() {
         .await
         .expect("udp reply timeout")
         .unwrap();
-    assert_eq!(u32::from_be_bytes([reply[0], reply[1], reply[2], reply[3]]), 77);
+    assert_eq!(
+        u32::from_be_bytes([reply[0], reply[1], reply[2], reply[3]]),
+        77
+    );
     assert!(reply.ends_with(b"hello-hy2-udp"));
 
     conn.close(0u32.into(), b"done");
@@ -464,10 +475,10 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     use crate::store::UpdateLinkInput;
     use bytes::BytesMut;
     use protocol::anytls::{
-        CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS,
-        CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING_SCHEME, UOT_V2_MAGIC_HOST, UotRequest,
-        decode_string_map, encode_auth_header, encode_frame, encode_string_map,
-        encode_uot_packet, read_frame, read_uot_packet,
+        CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYN,
+        CMD_SYNACK, CMD_UPDATE_PADDING_SCHEME, UOT_V2_MAGIC_HOST, UotRequest, decode_string_map,
+        encode_auth_header, encode_frame, encode_string_map, encode_uot_packet, read_frame,
+        read_uot_packet,
     };
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
@@ -594,7 +605,10 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
 
     let (h_srv, p_srv) = read_frame(&mut tls).await.unwrap();
     assert_eq!(h_srv.cmd, CMD_SERVER_SETTINGS);
-    assert_eq!(decode_string_map(&p_srv).get("v").map(String::as_str), Some("2"));
+    assert_eq!(
+        decode_string_map(&p_srv).get("v").map(String::as_str),
+        Some("2")
+    );
 
     // 2a. Heartbeat round-trip
     tls.write_all(&encode_frame(CMD_HEART_REQUEST, 42, &[]).unwrap())
@@ -737,7 +751,10 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     let kicked = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut tls))
         .await
         .expect("kicked session must close promptly");
-    assert!(kicked.is_err(), "disabled link must terminate AnyTLS TLS session");
+    assert!(
+        kicked.is_err(),
+        "disabled link must terminate AnyTLS TLS session"
+    );
 
     srv_task.abort();
     fb_task.abort();

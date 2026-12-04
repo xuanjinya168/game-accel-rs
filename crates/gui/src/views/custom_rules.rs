@@ -1,3 +1,4 @@
+use crate::GameAccelApp;
 use crate::icons;
 use crate::storage::{CustomRule, CustomRuleAction, RouteMode, config_dir};
 use crate::theme::{FONT_SM, FONT_SUB, FONT_XS, ThemePalette, font_bold};
@@ -5,7 +6,6 @@ use crate::widgets::{
     aligned_row, card_frame, elide_text, galley_center_y, pill, primary_btn, segmented_control,
     soft_btn, styled_input_exact, styled_multiline,
 };
-use crate::GameAccelApp;
 use client::rules::{
     RoutePreview, RuleData, format_bulk_custom_rules, parse_bulk_custom_rules_checked,
     preview_route_match,
@@ -862,9 +862,7 @@ impl GameAccelApp {
                     let msg = if enabled_cnt == total_cnt {
                         format!("已应用 {enabled_cnt} 条自定义分流规则（无需重连，热生效）")
                     } else {
-                        format!(
-                            "已保存 {total_cnt} 条自定义规则（生效 {enabled_cnt} 条，热生效）"
-                        )
+                        format!("已保存 {total_cnt} 条自定义规则（生效 {enabled_cnt} 条，热生效）")
                     };
                     self.push_log(msg.clone());
                     self.show_toast(msg);
@@ -890,10 +888,6 @@ fn action_style(action: CustomRuleAction, p: ThemePalette) -> (Color32, Color32,
             p.success_text,
             p.success_text.gamma_multiply(0.45),
         ),
-        CustomRuleAction::Primary => (
-            p.accent_soft,
-            p.accent_text,
-            p.accent.gamma_multiply(0.45),
-        ),
+        CustomRuleAction::Primary => (p.accent_soft, p.accent_text, p.accent.gamma_multiply(0.45)),
     }
 }

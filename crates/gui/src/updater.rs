@@ -418,11 +418,7 @@ pub fn open_url(url: &str) {
 /// `https://github.com/owner/repo/releases/tag/v0.2.4` -> `Some("v0.2.4")`.
 fn parse_tag_from_location(location: &str) -> Option<String> {
     let rest = location.split_once("/releases/tag/")?.1;
-    let tag = rest
-        .split(['?', '#', '/'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let tag = rest.split(['?', '#', '/']).next().unwrap_or("").trim();
     (!tag.is_empty()).then(|| tag.to_string())
 }
 
@@ -490,7 +486,9 @@ mod tests {
     #[test]
     fn redirect_tag_parsing() {
         assert_eq!(
-            parse_tag_from_location("https://github.com/xuanjinya168/game-accel-rs/releases/tag/v0.2.4"),
+            parse_tag_from_location(
+                "https://github.com/xuanjinya168/game-accel-rs/releases/tag/v0.2.4"
+            ),
             Some("v0.2.4".into())
         );
         assert_eq!(

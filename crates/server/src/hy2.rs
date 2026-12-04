@@ -11,14 +11,14 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use protocol::domain::{AccessLogRecord, AccessOutcome};
 use protocol::frame::TargetAddr;
+#[cfg(test)]
+pub(crate) use protocol::hy2::encode_varint;
+pub(crate) use protocol::hy2::read_varint;
 use protocol::hy2::{
     HY2_TCP_STREAM_TYPE, Hy2UdpReassembler, decode_hy2_udp_message, encode_h3_control_stream,
     encode_hy2_udp_datagrams, header_val, parse_hy2_addr, read_h3_headers, write_h3_response,
     write_varint,
 };
-#[cfg(test)]
-pub(crate) use protocol::hy2::encode_varint;
-pub(crate) use protocol::hy2::read_varint;
 use protocol::sniff::extract_root_domain;
 use protocol::unix_now_secs as now_secs;
 use std::collections::HashSet;
@@ -230,9 +230,7 @@ async fn run_hy2_session(conn: quinn::Connection, ctx: Arc<StreamContext>) -> Re
                         });
                     }
                     Err(_) => {
-                        debug!(
-                            "dropping domain-targeted hy2 udp datagram: dns resolve queue full"
-                        );
+                        debug!("dropping domain-targeted hy2 udp datagram: dns resolve queue full");
                     }
                 }
             } else if let Err(e) = dgram_nat.handle_datagram(data).await {
@@ -470,7 +468,10 @@ impl Hy2UdpManager {
 
         if self.ctx.state.is_access_log_enabled() && !session.seen_full.load(Ordering::Relaxed) {
             let is_new_target = {
-                let mut seen = session.seen_targets.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen = session
+                    .seen_targets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if seen.len() >= 64 {
                     session.seen_full.store(true, Ordering::Relaxed);
                     false

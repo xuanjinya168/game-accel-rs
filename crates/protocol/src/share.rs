@@ -185,7 +185,8 @@ impl NodeProfile {
                             }
                         }
                         "insecure" | "allow-insecure" | "allowinsecure" | "skip-cert-verify" => {
-                            insecure = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+                            insecure =
+                                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
                         }
                         "brutal" | "brutal_mbps" => {
                             if !protocol.is_tcp()
@@ -395,8 +396,10 @@ mod tests {
 
         // Unsupported obfs parameter returns a clear error
         assert!(
-            NodeProfile::from_share_uri("hysteria2://pw@example.com:443/?obfs=salamander&obfs-password=abc")
-                .is_err()
+            NodeProfile::from_share_uri(
+                "hysteria2://pw@example.com:443/?obfs=salamander&obfs-password=abc"
+            )
+            .is_err()
         );
     }
 

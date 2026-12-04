@@ -145,7 +145,9 @@ impl BrutalController {
         let Some(min_rtt) = self.min_rtt else {
             return false;
         };
-        let threshold = min_rtt.saturating_mul(2).saturating_add(QUEUE_RTT_ABS_MARGIN);
+        let threshold = min_rtt
+            .saturating_mul(2)
+            .saturating_add(QUEUE_RTT_ABS_MARGIN);
         self.smoothed_rtt > threshold
     }
 
@@ -226,11 +228,7 @@ impl BrutalController {
         let (effective_bps, base_rtt, bdp_gain) = if queuing {
             // Drain the queue: throttle against propagation min_rtt (not inflated queuing RTT)
             // with 1.0x BDP so cwnd genuinely drops below the clean-path window.
-            (
-                (target_bps as f64) * QUEUE_THROTTLE_FACTOR,
-                min_rtt,
-                1.0,
-            )
+            ((target_bps as f64) * QUEUE_THROTTLE_FACTOR, min_rtt, 1.0)
         } else {
             // 1.5x BDP keeps the pipe full under QUIC ACK aggregation while bounding queue depth
             (
@@ -352,12 +350,7 @@ mod tests {
         assert_eq!(cfg.target_bps(), 10_000_000);
         let mut ctrl = BrutalController::new(cfg.target_bps(), t0, 1200);
         let init_win = ctrl.initial_window();
-        ctrl.record_rtt_sample(
-            t0,
-            t0,
-            Duration::from_millis(50),
-            Duration::from_millis(50),
-        );
+        ctrl.record_rtt_sample(t0, t0, Duration::from_millis(50), Duration::from_millis(50));
 
         // Clean path: 10 MB/s * 0.05s * 1.5 = 750_000 bytes
         ctrl.slot_mut(t0).acked_bytes = 100_000;
@@ -502,7 +495,12 @@ mod tests {
         );
 
         // After backoff window expires (> 200ms), cwnd recovers
-        ctrl.on_ack_sample(t0 + Duration::from_millis(300), t0 + Duration::from_millis(250), 20_000, sample_rtt);
+        ctrl.on_ack_sample(
+            t0 + Duration::from_millis(300),
+            t0 + Duration::from_millis(250),
+            20_000,
+            sample_rtt,
+        );
         assert!(ctrl.window() > ctrl.min_cwnd());
     }
 }

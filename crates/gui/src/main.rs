@@ -480,9 +480,14 @@ impl GameAccelApp {
                     max_txt_w,
                 );
                 let galley = ui.fonts(|f| {
-                    f.layout_no_wrap(shown_msg, egui::FontId::proportional(theme::FONT_SM), text_col)
+                    f.layout_no_wrap(
+                        shown_msg,
+                        egui::FontId::proportional(theme::FONT_SM),
+                        text_col,
+                    )
                 });
-                let pill_w = (14.0 + 7.0 + 8.0 + galley.size().x + 16.0).min(right_rect.width() - 32.0);
+                let pill_w =
+                    (14.0 + 7.0 + 8.0 + galley.size().x + 16.0).min(right_rect.width() - 32.0);
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(pill_w, 34.0), egui::Sense::click());
                 let painter = ui.painter();

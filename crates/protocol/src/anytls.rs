@@ -103,7 +103,10 @@ impl FrameHeader {
 /// Encode a single AnyTLS frame (`[cmd: 1B][stream_id: 4B][len: 2B][data]`).
 pub fn encode_frame(cmd: u8, stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
     if data.len() > u16::MAX as usize {
-        bail!("anytls frame payload exceeds u16::MAX ({} bytes)", data.len());
+        bail!(
+            "anytls frame payload exceeds u16::MAX ({} bytes)",
+            data.len()
+        );
     }
     let hdr = FrameHeader {
         cmd,
@@ -117,7 +120,9 @@ pub fn encode_frame(cmd: u8, stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Read one AnyTLS frame header and its payload from `reader`.
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<(FrameHeader, Bytes)> {
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<(FrameHeader, Bytes)> {
     let mut raw_hdr = [0u8; FRAME_HEADER_LEN];
     reader.read_exact(&mut raw_hdr).await?;
     let hdr = FrameHeader::decode(&raw_hdr);
@@ -173,7 +178,8 @@ pub struct PaddingFactory {
 
 impl PaddingFactory {
     pub fn default_scheme() -> Self {
-        Self::parse(DEFAULT_PADDING_SCHEME.as_bytes()).expect("built-in default padding scheme valid")
+        Self::parse(DEFAULT_PADDING_SCHEME.as_bytes())
+            .expect("built-in default padding scheme valid")
     }
 
     pub fn parse(raw_scheme: &[u8]) -> Option<Self> {
@@ -332,7 +338,14 @@ impl PaddingShaper {
                     .saturating_sub(remain)
                     .saturating_sub(FRAME_HEADER_LEN)
                     .min(u16::MAX as usize);
-                let mut rec = Vec::with_capacity(remain + if pad_len > 0 { FRAME_HEADER_LEN + pad_len } else { 0 });
+                let mut rec = Vec::with_capacity(
+                    remain
+                        + if pad_len > 0 {
+                            FRAME_HEADER_LEN + pad_len
+                        } else {
+                            0
+                        },
+                );
                 rec.extend_from_slice(b);
                 if pad_len > 0 {
                     let waste_hdr = FrameHeader {
@@ -394,7 +407,10 @@ impl UotRequest {
 
     pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
         let bytes = self.encode()?;
-        writer.write_all(&bytes).await.context("write UoT v2 request")
+        writer
+            .write_all(&bytes)
+            .await
+            .context("write UoT v2 request")
     }
 
     pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
@@ -546,10 +562,7 @@ pub fn md5_digest(input: &[u8]) -> [u8; 16] {
             let tmp = d;
             d = c;
             c = b;
-            let sum = a
-                .wrapping_add(f)
-                .wrapping_add(K[i])
-                .wrapping_add(m[g]);
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
             b = b.wrapping_add(sum.rotate_left(S[i]));
             a = tmp;
         }
@@ -668,8 +681,9 @@ mod tests {
         ] {
             let pkt = encode_uot_packet(false, &target, b"udp-query").unwrap();
             let mut cur = Cursor::new(pkt);
-            let (got_addr, got_payload) =
-                read_uot_packet(&mut cur, false, &req.destination).await.unwrap();
+            let (got_addr, got_payload) = read_uot_packet(&mut cur, false, &req.destination)
+                .await
+                .unwrap();
             assert_eq!(got_addr, target);
             assert_eq!(got_payload.as_ref(), b"udp-query");
         }

@@ -235,7 +235,8 @@ impl FullConeNat {
             loop {
                 match socket.recv_from(&mut buf).await {
                     Ok((n, src_addr)) => {
-                        let src_addr = SocketAddr::new(src_addr.ip().to_canonical(), src_addr.port());
+                        let src_addr =
+                            SocketAddr::new(src_addr.ip().to_canonical(), src_addr.port());
                         meta.last_active.store(now_secs(), Ordering::Relaxed);
                         counters_rx.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                         let is_game = meta.game_mode.load(Ordering::Relaxed);

@@ -1,6 +1,4 @@
-use crate::admin::{
-    AdminLinkEditor, AdminServerEditor, AdminSubTab, LinkView, format_uptime,
-};
+use crate::admin::{AdminLinkEditor, AdminServerEditor, AdminSubTab, LinkView, format_uptime};
 use crate::icons;
 use crate::storage::{AdminServerProfile, format_bytes, save_config};
 use crate::theme::{FONT_BODY, FONT_SM, FONT_SUB, FONT_TITLE, FONT_XS, ThemePalette};
@@ -137,13 +135,7 @@ impl GameAccelApp {
                     _ => format!("UDP :{}", ov.udp_port),
                 };
                 let kpis = [
-                    (
-                        "监听节点",
-                        endpoint_val,
-                        host_sub,
-                        host_tip,
-                        ov.insecure,
-                    ),
+                    ("监听节点", endpoint_val, host_sub, host_tip, ov.insecure),
                     (
                         "在线连接",
                         ov.total_online_conns.to_string(),
@@ -176,9 +168,9 @@ impl GameAccelApp {
                 ];
 
                 for (i, (label, val, sub, tooltip, is_insecure)) in kpis.into_iter().enumerate() {
-                    card_frame(p)
-                        .inner_margin(Margin::symmetric(14, 11))
-                        .show(&mut cols[i], |ui| {
+                    card_frame(p).inner_margin(Margin::symmetric(14, 11)).show(
+                        &mut cols[i],
+                        |ui| {
                             ui.set_width(ui.available_width());
                             ui.set_min_height(68.0);
                             aligned_row(ui, 20.0, |ui| {
@@ -208,7 +200,8 @@ impl GameAccelApp {
                             );
                             ui.label(RichText::new(sub_shown).size(FONT_XS).color(p.text_muted))
                                 .on_hover_text(tooltip);
-                        });
+                        },
+                    );
                 }
             });
             ui.add_space(8.0);
@@ -451,18 +444,24 @@ impl GameAccelApp {
                                             .on_hover_text(&l.name);
 
                                             match l.status {
-                                                LinkStatus::Active => {
-                                                    pill(ui, "启用中", p.success_soft, p.success_text)
-                                                }
+                                                LinkStatus::Active => pill(
+                                                    ui,
+                                                    "启用中",
+                                                    p.success_soft,
+                                                    p.success_text,
+                                                ),
                                                 LinkStatus::Disabled => {
                                                     pill(ui, "已禁用", p.bg_card, p.text_muted)
                                                 }
                                                 LinkStatus::Expired => {
                                                     pill(ui, "已过期", p.warn_soft, p.warn_text)
                                                 }
-                                                LinkStatus::OverLimit => {
-                                                    pill(ui, "流量超额", p.danger_soft, p.danger_text)
-                                                }
+                                                LinkStatus::OverLimit => pill(
+                                                    ui,
+                                                    "流量超额",
+                                                    p.danger_soft,
+                                                    p.danger_text,
+                                                ),
                                             }
                                             if l.game_dup {
                                                 pill(ui, "双发", p.bg_card, p.text_secondary);
@@ -483,7 +482,8 @@ impl GameAccelApp {
                                                 .traffic_limit_gb
                                                 .map(|g| format!("{g} GB"))
                                                 .unwrap_or_else(|| "不限".to_string());
-                                            let exp_str = l.expire_at.as_deref().unwrap_or("长期有效");
+                                            let exp_str =
+                                                l.expire_at.as_deref().unwrap_or("长期有效");
                                             ui.label(
                                                 RichText::new(format!(
                                                     "{} / {} · {}",
@@ -626,8 +626,11 @@ impl GameAccelApp {
                                         close_more = true;
                                     }
 
-                                    let toggle_lbl =
-                                        if l.enabled { "禁用链接" } else { "启用链接" };
+                                    let toggle_lbl = if l.enabled {
+                                        "禁用链接"
+                                    } else {
+                                        "启用链接"
+                                    };
                                     if popover_menu_item(ui, toggle_lbl, false, p).clicked() {
                                         self.admin_toggle_link(l.id.clone(), !l.enabled);
                                         close_more = true;
@@ -668,8 +671,11 @@ impl GameAccelApp {
 
                                     let confirm_del = self.admin.confirm_action.as_ref()
                                         == Some(&("delete".to_string(), l.id.clone()));
-                                    let del_lbl =
-                                        if confirm_del { "确认删除" } else { "删除链接" };
+                                    let del_lbl = if confirm_del {
+                                        "确认删除"
+                                    } else {
+                                        "删除链接"
+                                    };
                                     if popover_menu_item(ui, del_lbl, true, p).clicked() {
                                         if confirm_del {
                                             self.admin_delete_link(l.id.clone());
@@ -1250,9 +1256,7 @@ impl GameAccelApp {
                 });
         });
 
-        if revert_node
-            && let Some(ov) = self.admin.overview.clone()
-        {
+        if revert_node && let Some(ov) = self.admin.overview.clone() {
             self.admin.sync_node_form_from(&ov);
         }
         if save_node {
@@ -1353,8 +1357,7 @@ impl GameAccelApp {
                 self.show_toast("请填写名称和以 http:// 或 https:// 开头的地址");
             } else {
                 if let Some(eid) = &ed.editing_id {
-                    if let Some(existing) =
-                        self.cfg.admin_servers.iter_mut().find(|s| s.id == *eid)
+                    if let Some(existing) = self.cfg.admin_servers.iter_mut().find(|s| s.id == *eid)
                     {
                         existing.name = name;
                         existing.base_url = url;
@@ -1421,14 +1424,7 @@ impl GameAccelApp {
 
                 cols[2].label(RichText::new("到期日期").size(FONT_XS).color(p.text_muted));
                 let w2 = cols[2].available_width();
-                styled_input(
-                    &mut cols[2],
-                    &mut ed.expire_at,
-                    "YYYY-MM-DD",
-                    w2,
-                    false,
-                    p,
-                );
+                styled_input(&mut cols[2], &mut ed.expire_at, "YYYY-MM-DD", w2, false, p);
             });
             ui.add_space(10.0);
             aligned_row(ui, 24.0, |ui| {
@@ -1559,6 +1555,7 @@ fn popover_menu_item(
     let galley =
         ui.fonts(|f| f.layout_no_wrap(label.to_string(), FontId::proportional(FONT_SM), fg));
     let ty = galley_center_y(rect, &galley);
-    ui.painter().galley(Pos2::new(rect.left() + 10.0, ty), galley, fg);
+    ui.painter()
+        .galley(Pos2::new(rect.left() + 10.0, ty), galley, fg);
     resp
 }
