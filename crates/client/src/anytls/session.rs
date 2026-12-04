@@ -24,6 +24,9 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 const CLIENT_IDENT: &str = concat!("game-accel-rs/", env!("CARGO_PKG_VERSION"));
+const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const AUTH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNACK_WATCH_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_RX_QUEUE: usize = 128;
 const SESSION_TX_QUEUE: usize = 256;
@@ -99,16 +102,49 @@ impl AnyTlsSession {
         idle_pool: Option<IdlePool>,
         all_sessions: Option<AllSessions>,
     ) -> Result<Arc<Self>> {
-        let tcp = TcpStream::connect(server_addr)
+        Self::dial_with_timeouts(
+            seq,
+            server_addr,
+            server_name,
+            token,
+            tls_config,
+            padding,
+            start_buffering,
+            idle_pool,
+            all_sessions,
+            TCP_DIAL_TIMEOUT,
+            TLS_HANDSHAKE_TIMEOUT,
+            AUTH_WRITE_TIMEOUT,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dial_with_timeouts(
+        seq: u64,
+        server_addr: SocketAddr,
+        server_name: ServerName<'static>,
+        token: &str,
+        tls_config: Arc<rustls::ClientConfig>,
+        padding: Arc<RwLock<PaddingFactory>>,
+        start_buffering: bool,
+        idle_pool: Option<IdlePool>,
+        all_sessions: Option<AllSessions>,
+        tcp_timeout: Duration,
+        tls_timeout: Duration,
+        auth_timeout: Duration,
+    ) -> Result<Arc<Self>> {
+        let tcp = tokio::time::timeout(tcp_timeout, TcpStream::connect(server_addr))
             .await
+            .with_context(|| format!("TCP 连接 {server_addr} 超时"))?
             .with_context(|| format!("TCP 连接 {server_addr} 失败"))?;
         let _ = tcp.set_nodelay(true);
         configure_tcp_keepalive(&tcp);
 
         let connector = TlsConnector::from(tls_config);
-        let mut tls = connector
-            .connect(server_name, tcp)
+        let mut tls = tokio::time::timeout(tls_timeout, connector.connect(server_name, tcp))
             .await
+            .context("AnyTLS TLS 握手超时")?
             .context("AnyTLS TLS 握手失败")?;
 
         let (pad0_len, pad_md5) = {
@@ -116,10 +152,14 @@ impl AnyTlsSession {
             (pf.padding0_len(), pf.md5.clone())
         };
         let auth_hdr = encode_auth_header(token, pad0_len);
-        tls.write_all(&auth_hdr)
-            .await
-            .context("发送 AnyTLS 认证头失败")?;
-        tls.flush().await.context("刷新 AnyTLS 认证头失败")?;
+        tokio::time::timeout(auth_timeout, async {
+            tls.write_all(&auth_hdr)
+                .await
+                .context("发送 AnyTLS 认证头失败")?;
+            tls.flush().await.context("刷新 AnyTLS 认证头失败")
+        })
+        .await
+        .context("发送 AnyTLS 认证头超时")??;
 
         let (tls_read, mut tls_write) = tokio::io::split(tls);
         let (write_tx, mut write_rx) = mpsc::channel::<WriteCmd>(SESSION_TX_QUEUE);
@@ -539,5 +579,58 @@ impl AnyTlsSession {
         let send = AnyTlsSendHalf::new(guard.clone());
         let recv = AnyTlsRecvHalf::new(guard, ev_rx);
         Ok((send, recv))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quic::build_rustls_client_config;
+
+    #[tokio::test]
+    async fn dial_times_out_on_stalled_tls_handshake() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Accept TCP and hold the socket open without speaking TLS.
+        let stall_server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let tls_cfg = Arc::new(build_rustls_client_config(true, None));
+        let padding = Arc::new(RwLock::new(PaddingFactory::default_scheme()));
+        let sni = ServerName::try_from("localhost").unwrap().to_owned();
+
+        let started = Instant::now();
+        let err = AnyTlsSession::dial_with_timeouts(
+            1,
+            addr,
+            sni,
+            "test-token",
+            tls_cfg,
+            padding,
+            false,
+            None,
+            None,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .expect("stalled TLS handshake must time out");
+
+        assert!(
+            format!("{err:#}").contains("超时"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dial took too long: {:?}",
+            started.elapsed()
+        );
+        stall_server.abort();
     }
 }
