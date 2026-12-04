@@ -552,8 +552,7 @@ EOF
 
   [[ "$DRY_RUN" == "1" ]] && return 0
   # 服务初始化（绑定端口、生成 data.json）可能要几秒，最多等 10 秒再判定失败
-  local i
-  for i in $(seq 1 10); do
+  for _ in $(seq 1 10); do
     if systemctl is-active --quiet "$SERVICE_NAME"; then break; fi
     sleep 1
   done

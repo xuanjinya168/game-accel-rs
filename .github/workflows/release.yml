@@ -37,7 +37,7 @@ jobs:
   # - `client` and the GUI are Windows-only (eframe / tray-icon / Wintun FFI), so they are
   #   linted on Windows.
   lint:
-    name: "Lint (fmt + clippy: protocol, server)"
+    name: "Lint (fmt, clippy, shellcheck)"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -63,6 +63,14 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets -p protocol -p server -- -D warnings
+
+      # Shell scripts ship in the release tarball, so they get the same gate as Rust.
+      # Default severity (style and up): any finding fails the build.
+      - name: Shellcheck
+        run: |
+          command -v shellcheck >/dev/null \
+            || sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck scripts/install.sh scripts/gacl scripts/smoke-test.sh
 
   lint-windows:
     name: "Lint (clippy: client, GUI)"
