@@ -299,7 +299,6 @@ async fn handle_hy2_tcp_stream(
         .unwrap_or_else(|| target.clone());
     let tcp = match dns::connect_tcp(&dial_addr, TCP_CONNECT_TIMEOUT).await {
         Ok(s) => {
-            let _ = s.set_nodelay(true);
             quic_send.write_all(&[0x00, 0x00, 0x00]).await?;
             s
         }

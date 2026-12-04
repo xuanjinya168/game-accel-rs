@@ -35,12 +35,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::{error, info, warn};
 
 const INTERNAL_PANEL_HOST: &str = "panel.gacl.local";
 const INTERNAL_PANEL_TUN_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
 pub(crate) const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle timeout enforced on the remaining direction of a spliced TCP stream after
+/// the opposite direction reaches EOF (prevents half-closed zombie FD exhaustion).
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Validated runtime options passed from the CLI binary into the server engine.
 #[derive(Debug, Clone)]
@@ -142,14 +145,23 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let (c2s_eof_tx, mut c2s_eof_rx) = tokio::sync::watch::channel(false);
+    let (s2c_eof_tx, mut s2c_eof_rx) = tokio::sync::watch::channel(false);
 
     // Start reverse pipe (server -> client) IMMEDIATELY so server-first protocols
     // (SSH, MySQL, game banners) suffer ZERO sniff delay, counting bytes per chunk in real time.
     let c_rx = ctx.counters.clone();
     let s2c = tokio::spawn(async move {
-        let n_total =
-            protocol::io::copy_with_counter(&mut tcp_read, &mut proxy_send, &c_rx.rx_bytes).await;
+        let n_total = protocol::io::copy_with_counter_half_close(
+            &mut tcp_read,
+            &mut proxy_send,
+            &c_rx.rx_bytes,
+            &mut c2s_eof_rx,
+            HALF_CLOSE_IDLE_TIMEOUT,
+        )
+        .await;
         let _ = proxy_send.shutdown().await;
+        let _ = s2c_eof_tx.send(true);
         n_total
     });
 
@@ -171,7 +183,13 @@ where
         let mut n_total = 0u64;
 
         let mut first_buf = vec![0u8; 4096];
-        if let Ok(first_n) = proxy_recv.read(&mut first_buf).await
+        if let Ok(first_n) = protocol::io::read_with_half_close_idle(
+            &mut proxy_recv,
+            &mut first_buf,
+            &mut s2c_eof_rx,
+            HALF_CLOSE_IDLE_TIMEOUT,
+        )
+        .await
             && first_n > 0
         {
             if let Some((sniffed_proto, sniffed_host)) = sniff_first_packet(&first_buf[..first_n]) {
@@ -183,15 +201,18 @@ where
             if tcp_write.write_all(&first_buf[..first_n]).await.is_ok() {
                 c_tx.tx_bytes.fetch_add(first_n as u64, Ordering::Relaxed);
                 n_total += first_n as u64;
-                n_total += protocol::io::copy_with_counter(
+                n_total += protocol::io::copy_with_counter_half_close(
                     &mut proxy_recv,
                     &mut tcp_write,
                     &c_tx.tx_bytes,
+                    &mut s2c_eof_rx,
+                    HALF_CLOSE_IDLE_TIMEOUT,
                 )
                 .await;
             }
         }
         let _ = tcp_write.shutdown().await;
+        let _ = c2s_eof_tx.send(true);
         (n_total, proto, final_host)
     });
 
@@ -499,7 +520,6 @@ async fn handle_tcp_stream(
         .unwrap_or_else(|| target.clone());
     let tcp = match dns::connect_tcp(&dial_addr, TCP_CONNECT_TIMEOUT).await {
         Ok(s) => {
-            let _ = s.set_nodelay(true);
             quic_send.write_all(&[AUTH_OK]).await?;
             s
         }

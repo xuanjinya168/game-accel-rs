@@ -705,7 +705,6 @@ async fn handle_anytls_stream(
 
     let tcp = match dns::connect_tcp(&dial_addr, TCP_CONNECT_TIMEOUT).await {
         Ok(s) => {
-            let _ = s.set_nodelay(true);
             send_synack(&write_tx, &peer_version, stream_id, None).await;
             s
         }
