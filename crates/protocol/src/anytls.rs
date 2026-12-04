@@ -279,6 +279,12 @@ impl PaddingShaper {
         self.buffering = buffering;
     }
 
+    /// Returns `true` while the shaper is still buffering or applying initial per-packet
+    /// padding rules; once `false`, writes pass straight through and may be safely batched.
+    pub fn is_shaping(&self) -> bool {
+        self.send_padding || self.buffering
+    }
+
     /// Shape outgoing wire bytes into one or more TLS write records according to `factory`.
     pub fn shape_write(&mut self, incoming: &[u8], factory: &PaddingFactory) -> Vec<Vec<u8>> {
         if self.buffering {
@@ -661,6 +667,16 @@ mod tests {
         let rec2 = shaper.shape_write(&small, &factory);
         assert_eq!(rec2.len(), 1);
         assert!((400..500).contains(&rec2[0].len()));
+        assert!(shaper.is_shaping());
+
+        // Advance through remaining shaping packets until `stop` (8), after which batching is allowed.
+        for _ in 3..factory.stop {
+            let _ = shaper.shape_write(&small, &factory);
+            assert!(shaper.is_shaping());
+        }
+        let steady = shaper.shape_write(&small, &factory);
+        assert!(!shaper.is_shaping());
+        assert_eq!(steady, vec![small]);
     }
 
     #[tokio::test]

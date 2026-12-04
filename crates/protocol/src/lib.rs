@@ -14,11 +14,15 @@ pub mod sniff;
 pub const ALPN_PROTOCOL: &[u8] = b"h3";
 pub const DEFAULT_INITIAL_MTU: u16 = 1200;
 
-/// TUN interface MTU. Kept well below the QUIC datagram payload limit at
-/// `DEFAULT_INITIAL_MTU` (~1160B minus a 12–24B `UdpFrame` header), so a full-size
-/// UDP packet from the TUN never exceeds `max_datagram_size` and gets dropped
-/// before (or without) path MTU discovery raising the limit.
+/// TUN interface MTU when any active tunnel uses QUIC/Hysteria2. Kept well below
+/// the QUIC datagram payload limit at `DEFAULT_INITIAL_MTU` (~1160B minus a 12–24B
+/// `UdpFrame` header), so a full-size UDP packet from the TUN never exceeds
+/// `max_datagram_size` and gets dropped before (or without) path MTU discovery.
 pub const TUN_MTU: u16 = 1120;
+
+/// TUN interface MTU when every active tunnel is TCP-based (`AnyTLS`), which has no
+/// 1200B QUIC datagram cap; leaves 100B headroom below 1500B Ethernet for PPPoE/encap.
+pub const TUN_MTU_TCP: u16 = 1400;
 
 /// QUIC keep-alive interval: frequent enough to keep NAT mappings warm and to feed
 /// loss detection so a dead path is noticed quickly.

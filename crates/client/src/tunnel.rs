@@ -63,6 +63,19 @@ impl Tunnels {
         Arc::ptr_eq(&self.primary, tunnel)
     }
 
+    /// Preferred TUN interface MTU for this session: `TUN_MTU_TCP` (1400) when every
+    /// active tunnel uses TCP (`AnyTLS`), otherwise `TUN_MTU` (1120) so QUIC/Hysteria2
+    /// UDP datagrams stay safely below `DEFAULT_INITIAL_MTU`.
+    pub fn preferred_tun_mtu(&self) -> u16 {
+        let primary_tcp = self.primary.is_tcp_transport();
+        let secondary_tcp = self.secondary.as_ref().is_none_or(|s| s.is_tcp_transport());
+        if primary_tcp && secondary_tcp {
+            protocol::TUN_MTU_TCP
+        } else {
+            protocol::TUN_MTU
+        }
+    }
+
     /// Tunnel that should carry `route`. `Direct` yields `None`; a missing domestic lane also
     /// yields `None`, so callers never send domestic traffic through the foreign node.
     pub fn for_route(&self, route: Route) -> Option<&Arc<TunnelSession>> {
@@ -117,6 +130,10 @@ impl TunnelSession {
 
     pub fn game_dup_enabled(&self) -> bool {
         self.game_dup
+    }
+
+    pub fn is_tcp_transport(&self) -> bool {
+        matches!(self.transport, TunnelTransport::AnyTls { .. })
     }
 
     pub fn is_udp_closed(&self) -> bool {

@@ -30,6 +30,8 @@ const AUTH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNACK_WATCH_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_RX_QUEUE: usize = 128;
 const SESSION_TX_QUEUE: usize = 256;
+const CLIENT_WRITE_BATCH_BYTES: usize = 64 * 1024;
+const CLIENT_WRITE_BATCH_MAX_CMDS: usize = 32;
 
 fn configure_tcp_keepalive(tcp: &TcpStream) {
     let sock = socket2::SockRef::from(tcp);
@@ -194,11 +196,41 @@ impl AnyTlsSession {
         tokio::spawn(async move {
             let mut shaper = PaddingShaper::new(true);
             shaper.set_buffering(start_buffering);
+            let mut wire = Vec::with_capacity(CLIENT_WRITE_BATCH_BYTES);
+            let encode_into =
+                |out: &mut Vec<u8>, shaper: &mut PaddingShaper, cmd: WriteCmd| -> bool {
+                    match cmd {
+                        WriteCmd::Control {
+                            cmd,
+                            stream_id,
+                            data,
+                            set_buffering,
+                        } => {
+                            if let Some(b) = set_buffering {
+                                shaper.set_buffering(b);
+                            }
+                            match encode_frame(cmd, stream_id, &data) {
+                                Ok(bytes) => out.extend_from_slice(&bytes),
+                                Err(e) => warn!("anytls encode control frame failed: {e:#}"),
+                            }
+                            false
+                        }
+                        WriteCmd::Data { stream_id, data } => {
+                            for chunk in data.chunks(MAX_PSH_PAYLOAD) {
+                                if let Ok(frame) = encode_frame(CMD_PSH, stream_id, chunk) {
+                                    out.extend_from_slice(&frame);
+                                }
+                            }
+                            false
+                        }
+                        WriteCmd::Close => true,
+                    }
+                };
             loop {
                 if *writer_closed.borrow() {
                     break;
                 }
-                let cmd = tokio::select! {
+                let first_cmd = tokio::select! {
                     biased;
                     _ = writer_closed.changed() => break,
                     c = write_rx.recv() => match c {
@@ -206,61 +238,54 @@ impl AnyTlsSession {
                         None => break,
                     }
                 };
-                let wire = match cmd {
-                    WriteCmd::Control {
-                        cmd,
-                        stream_id,
-                        data,
-                        set_buffering,
-                    } => {
-                        if let Some(b) = set_buffering {
-                            shaper.set_buffering(b);
-                        }
-                        match encode_frame(cmd, stream_id, &data) {
-                            Ok(bytes) => bytes,
-                            Err(e) => {
-                                warn!("anytls encode control frame failed: {e:#}");
-                                continue;
-                            }
-                        }
-                    }
-                    WriteCmd::Data { stream_id, data } => {
-                        let mut combined = Vec::with_capacity(data.len() + 32);
-                        for chunk in data.chunks(MAX_PSH_PAYLOAD) {
-                            if let Ok(frame) = encode_frame(CMD_PSH, stream_id, chunk) {
-                                combined.extend_from_slice(&frame);
-                            }
-                        }
-                        combined
-                    }
-                    WriteCmd::Close => {
-                        break;
-                    }
-                };
+                wire.clear();
+                let mut should_close = encode_into(&mut wire, &mut shaper, first_cmd);
+                let mut count = 1usize;
 
-                let records = {
-                    let pf = writer_padding.read().unwrap_or_else(|e| e.into_inner());
-                    shaper.shape_write(&wire, &pf)
-                };
-                let write_res = tokio::select! {
-                    biased;
-                    _ = writer_closed.changed() => None,
-                    r = async {
-                        for rec in &records {
-                            tls_write.write_all(rec).await?;
-                            tls_write.flush().await?;
+                // Only coalesce queued frames after the initial PaddingShaper phase finishes,
+                // preserving exact per-packet TLS record shaping during session startup.
+                while !should_close
+                    && !shaper.is_shaping()
+                    && wire.len() < CLIENT_WRITE_BATCH_BYTES
+                    && count < CLIENT_WRITE_BATCH_MAX_CMDS
+                {
+                    match write_rx.try_recv() {
+                        Ok(next) => {
+                            should_close = encode_into(&mut wire, &mut shaper, next);
+                            count += 1;
                         }
-                        Ok::<(), io::Error>(())
-                    } => Some(r),
-                };
-                match write_res {
-                    None => break,
-                    Some(Ok(())) => {}
-                    Some(Err(e)) => {
-                        debug!("anytls writer failed on session {}: {e}", writer_sess.seq);
-                        writer_sess.close();
-                        return;
+                        Err(_) => break,
                     }
+                }
+
+                if !wire.is_empty() {
+                    let records = {
+                        let pf = writer_padding.read().unwrap_or_else(|e| e.into_inner());
+                        shaper.shape_write(&wire, &pf)
+                    };
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = writer_closed.changed() => None,
+                        r = async {
+                            for rec in &records {
+                                tls_write.write_all(rec).await?;
+                                tls_write.flush().await?;
+                            }
+                            Ok::<(), io::Error>(())
+                        } => Some(r),
+                    };
+                    match write_res {
+                        None => break,
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => {
+                            debug!("anytls writer failed on session {}: {e}", writer_sess.seq);
+                            writer_sess.close();
+                            return;
+                        }
+                    }
+                }
+                if should_close {
+                    break;
                 }
             }
             let _ = tokio::time::timeout(Duration::from_millis(200), tls_write.shutdown()).await;

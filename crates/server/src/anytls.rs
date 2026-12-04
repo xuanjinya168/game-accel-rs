@@ -36,15 +36,18 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_ANYTLS_CONCURRENT_CONNS: usize = 1024;
 const SERVER_TX_QUEUE: usize = 256;
+const SERVER_WRITE_BATCH_BYTES: usize = 64 * 1024;
+const SERVER_WRITE_BATCH_MAX_CMDS: usize = 32;
 const STREAM_RX_QUEUE: usize = 128;
 
 pub(crate) struct AnyTlsServerOptions {
@@ -62,6 +65,7 @@ pub(crate) async fn run_anytls_server(opts: AnyTlsServerOptions) -> Result<()> {
         .with_context(|| format!("bind AnyTLS TCP listener {}", opts.listen))?;
     let acceptor = TlsAcceptor::from(opts.tls_config);
     let padding = Arc::new(PaddingFactory::default_scheme());
+    let conn_slots = Arc::new(Semaphore::new(MAX_ANYTLS_CONCURRENT_CONNS));
 
     info!("AnyTLS TCP server listening on tls://{}", opts.listen);
     if let Some(fb) = opts.fallback_addr {
@@ -72,6 +76,14 @@ pub(crate) async fn run_anytls_server(opts: AnyTlsServerOptions) -> Result<()> {
 
     loop {
         let (tcp, remote) = listener.accept().await?;
+        let Ok(permit) = conn_slots.clone().try_acquire_owned() else {
+            warn!(
+                "AnyTLS concurrent connection cap ({MAX_ANYTLS_CONCURRENT_CONNS}) reached; dropping {}",
+                remote
+            );
+            drop(tcp);
+            continue;
+        };
         let _ = tcp.set_nodelay(true);
         let sock = socket2::SockRef::from(&tcp);
         let ka = socket2::TcpKeepalive::new()
@@ -86,6 +98,7 @@ pub(crate) async fn run_anytls_server(opts: AnyTlsServerOptions) -> Result<()> {
         let padding = padding.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle_anytls_tcp_conn(
                 tcp,
                 remote,
@@ -310,37 +323,56 @@ async fn run_anytls_session(
     let session_closed = Arc::new(AtomicBool::new(false));
     let writer_closed = session_closed.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(cmd) = write_rx.recv().await {
+        let mut batch = Vec::with_capacity(SERVER_WRITE_BATCH_BYTES);
+        let append_cmd = |out: &mut Vec<u8>, cmd: ServerWriteCmd| -> bool {
             match cmd {
                 ServerWriteCmd::Frame {
                     cmd,
                     stream_id,
                     data,
                 } => {
-                    if let Ok(wire) = encode_frame(cmd, stream_id, &data)
-                        && (tls_write.write_all(&wire).await.is_err()
-                            || tls_write.flush().await.is_err())
-                    {
-                        break;
+                    if let Ok(wire) = encode_frame(cmd, stream_id, &data) {
+                        out.extend_from_slice(&wire);
                     }
+                    false
                 }
                 ServerWriteCmd::Data { stream_id, data } => {
                     for chunk in data.chunks(MAX_PSH_PAYLOAD) {
-                        if let Ok(wire) = encode_frame(CMD_PSH, stream_id, chunk)
-                            && tls_write.write_all(&wire).await.is_err()
-                        {
-                            writer_closed.store(true, Ordering::Release);
-                            return;
+                        if let Ok(wire) = encode_frame(CMD_PSH, stream_id, chunk) {
+                            out.extend_from_slice(&wire);
                         }
                     }
-                    if tls_write.flush().await.is_err() {
-                        break;
+                    false
+                }
+                ServerWriteCmd::Close => true,
+            }
+        };
+
+        while let Some(first_cmd) = write_rx.recv().await {
+            batch.clear();
+            let mut should_close = append_cmd(&mut batch, first_cmd);
+            let mut count = 1usize;
+            while !should_close
+                && batch.len() < SERVER_WRITE_BATCH_BYTES
+                && count < SERVER_WRITE_BATCH_MAX_CMDS
+            {
+                match write_rx.try_recv() {
+                    Ok(next) => {
+                        should_close = append_cmd(&mut batch, next);
+                        count += 1;
                     }
+                    Err(_) => break,
                 }
-                ServerWriteCmd::Close => {
-                    let _ = tls_write.shutdown().await;
-                    break;
-                }
+            }
+
+            if !batch.is_empty()
+                && (tls_write.write_all(&batch).await.is_err() || tls_write.flush().await.is_err())
+            {
+                break;
+            }
+            if should_close {
+                let _ = tls_write.shutdown().await;
+                break;
             }
         }
         writer_closed.store(true, Ordering::Release);

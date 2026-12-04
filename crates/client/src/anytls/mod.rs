@@ -31,7 +31,8 @@ use tracing::debug;
 
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
-const MIN_IDLE_SESSION: usize = 1;
+const MIN_IDLE_SESSION: usize = 2;
+const PREWARM_IDLE_SESSIONS: usize = 2;
 const MAX_IDLE_SESSIONS: usize = 16;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const UOT_FLOW_SAFETY_IDLE_TIMEOUT: Duration = Duration::from_secs(200);
@@ -152,7 +153,63 @@ impl AnyTlsClient {
             _cleanup_task: cleanup_task,
         });
 
+        // Prewarm idle pooled TLS sessions asynchronously so initial concurrent page loads
+        // skip cold TCP + TLS 1.3 handshakes without delaying `connect()`.
+        client.spawn_prewarm(PREWARM_IDLE_SESSIONS);
+
         Ok((client, initial_rtt))
+    }
+
+    fn spawn_prewarm(self: &Arc<Self>, count: usize) {
+        for _ in 0..count {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let Some(client) = weak.upgrade() else {
+                    return;
+                };
+                if client.is_closed() {
+                    return;
+                }
+                let already_warm = client
+                    .idle_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
+                if already_warm >= count {
+                    return;
+                }
+                match client.dial_pooled_session().await {
+                    Ok(sess) => client.push_idle_session(sess),
+                    Err(e) => debug!("anytls pool prewarm dial skipped: {e:#}"),
+                }
+            });
+        }
+    }
+
+    fn push_idle_session(&self, sess: Arc<AnyTlsSession>) {
+        if self.is_closed() || sess.is_closed() {
+            sess.close();
+            return;
+        }
+        let evicted = {
+            let mut pool = self.idle_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_closed() || sess.is_closed() {
+                drop(pool);
+                sess.close();
+                return;
+            }
+            pool.insert(sess.seq, (Instant::now(), sess));
+            let mut extra = Vec::new();
+            while pool.len() > MAX_IDLE_SESSIONS {
+                if let Some((_, (_, oldest))) = pool.pop_first() {
+                    extra.push(oldest);
+                }
+            }
+            extra
+        };
+        for old in evicted {
+            old.close();
+        }
     }
 
     pub(crate) fn is_closed(&self) -> bool {

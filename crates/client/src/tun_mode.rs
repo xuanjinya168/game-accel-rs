@@ -7,7 +7,6 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::StackBuilder;
-use protocol::TUN_MTU;
 use protocol::dedup::DedupWindow;
 use protocol::frame::{TargetAddr, UdpFrame};
 use protocol::unix_now_secs as now_secs;
@@ -301,14 +300,14 @@ fn is_retryable_wintun_create_error(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(1247 | 183))
 }
 
-fn build_tun_device_sync() -> std::io::Result<tun_rs::AsyncDevice> {
+fn build_tun_device_sync(tun_mtu: u16) -> std::io::Result<tun_rs::AsyncDevice> {
     let mut builder = tun_rs::DeviceBuilder::new()
         .name(TUN_NAME)
         .ipv4(TUN_IP, TUN_PREFIX, None);
 
     #[cfg(target_os = "windows")]
     {
-        builder = builder.mtu_v4(TUN_MTU);
+        builder = builder.mtu_v4(tun_mtu);
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
@@ -320,7 +319,7 @@ fn build_tun_device_sync() -> std::io::Result<tun_rs::AsyncDevice> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        builder = builder.mtu(TUN_MTU);
+        builder = builder.mtu(tun_mtu);
     }
 
     builder.build_async()
@@ -340,6 +339,7 @@ async fn drop_tun_device_cleanly(dev: tun_rs::AsyncDevice) {
 /// on transient Windows PnP teardown overlap (`os error 1247` / `183`).
 /// Returns `Ok(None)` if shutdown was requested before or during device creation.
 async fn create_tun_device_cancellable(
+    tun_mtu: u16,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<tun_rs::AsyncDevice>> {
     const MAX_ATTEMPTS: usize = 6;
@@ -349,7 +349,7 @@ async fn create_tun_device_cancellable(
         if *shutdown_rx.borrow() {
             return Ok(None);
         }
-        let build_res = tokio::task::spawn_blocking(build_tun_device_sync)
+        let build_res = tokio::task::spawn_blocking(move || build_tun_device_sync(tun_mtu))
             .await
             .context("创建 Wintun 虚拟网卡任务异常中止")?;
 
@@ -408,7 +408,8 @@ pub async fn run_tun_mode(
         bail!("TUN 模式需要管理员权限，请点击「以管理员身份重启」后再开启 TUN");
     }
 
-    let Some(dev) = create_tun_device_cancellable(&mut shutdown_rx).await? else {
+    let tun_mtu = tunnels.preferred_tun_mtu();
+    let Some(dev) = create_tun_device_cancellable(tun_mtu, &mut shutdown_rx).await? else {
         return Ok(());
     };
 
@@ -427,7 +428,7 @@ pub async fn run_tun_mode(
         return Ok(());
     }
     emit(format!(
-        "TUN 虚拟网卡已启动 ({TUN_NAME} {TUN_IP}/{TUN_PREFIX}, MTU {TUN_MTU}, 物理出口网卡 {:?}, 智能分流已启用)",
+        "TUN 虚拟网卡已启动 ({TUN_NAME} {TUN_IP}/{TUN_PREFIX}, MTU {tun_mtu}, 物理出口网卡 {:?}, 智能分流已启用)",
         phys_if
     ));
 
@@ -439,7 +440,7 @@ pub async fn run_tun_mode(
     let (stack, runner, _udp_socket, tcp_listener) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(false)
-        .mtu(TUN_MTU as usize)
+        .mtu(tun_mtu as usize)
         .build()
         .context("初始化用户态 TCP/IP 协议栈失败")?;
 
@@ -795,7 +796,7 @@ pub async fn run_tun_mode(
         while let Some((data, remote_src, local_dst, count_rx)) = out_rx.recv().await {
             let len = data.len() as u64;
             let pkts =
-                build_udp_ip_packets(&data, remote_src, local_dst, TUN_MTU as usize, &next_ip_id);
+                build_udp_ip_packets(&data, remote_src, local_dst, tun_mtu as usize, &next_ip_id);
             let mut sent_ok = !pkts.is_empty();
             for pkt in pkts {
                 if udp_egress_tx.send(pkt).await.is_err() {
