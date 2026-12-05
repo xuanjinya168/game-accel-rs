@@ -958,11 +958,14 @@ impl GameAccelApp {
             && self.update_notified.as_deref() != Some(info.version.as_str())
         {
             self.update_notified = Some(info.version.clone());
-            self.push_log(format!(
-                "发现新版本 v{}，可在「设置 → 软件更新」中一键升级",
-                info.version
-            ));
-            self.show_toast(format!("发现新版本 v{}，可在设置中一键更新", info.version));
+            // macOS 只能跳转下载，不能一键安装，措辞要跟着平台走。
+            let action = if cfg!(target_os = "macos") {
+                "可在「设置 → 更新与数据」中前往下载"
+            } else {
+                "可在「设置 → 更新与数据」中一键升级"
+            };
+            self.push_log(format!("发现新版本 v{}，{action}", info.version));
+            self.show_toast(format!("发现新版本 v{}，{action}", info.version));
         }
     }
 

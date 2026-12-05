@@ -235,6 +235,18 @@ async fn fetch_latest() -> Result<Option<ReleaseInfo>> {
         return Ok(None);
     }
 
+    // macOS 分发的是 DMG，Release 里没有 Inno Setup 安装器，也不需要校验清单；
+    // 这里只取版本号和发布页链接，由界面引导用户去下载。
+    if cfg!(target_os = "macos") {
+        return Ok(Some(ReleaseInfo {
+            version,
+            html_url: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+            installer_url: String::new(),
+            installer_name: String::new(),
+            expected_sha256: String::new(),
+        }));
+    }
+
     let client = http_client()?;
     let sums_url = format!("https://github.com/{REPO}/releases/download/{tag}/SHA256SUMS.txt");
     let sums_resp = tokio::time::timeout(Duration::from_secs(20), client.get(&sums_url).send())
@@ -388,6 +400,7 @@ pub fn launch_installer(installer: &std::path::Path, relaunch_admin: bool) -> Re
 }
 
 /// Whether this exe runs from the installed location (Program Files).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn is_installed_copy() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -408,9 +421,16 @@ pub fn open_url(url: &str) {
             .creation_flags(0x0800_0000)
             .spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = url;
+        // macOS 没有 rundll32，交给 open(1) 用默认浏览器打开。
+        if let Err(e) = std::process::Command::new("open").arg(url).spawn() {
+            log_line("WARN", &format!("打开链接失败: {e}"));
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
 
