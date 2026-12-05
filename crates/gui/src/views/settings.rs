@@ -309,7 +309,7 @@ impl GameAccelApp {
         ctx: &egui::Context,
         p: ThemePalette,
     ) {
-        use crate::updater::{CURRENT_VERSION, UpdateStatus, is_installed_copy, open_url};
+        use crate::updater::{CURRENT_VERSION, UpdateStatus, open_url};
 
         ui.label(
             RichText::new("更新与数据")
@@ -334,6 +334,9 @@ impl GameAccelApp {
                             .color(p.text_primary),
                     );
 
+                    if cfg!(target_os = "macos") {
+                        return;
+                    }
                     let (status_line, status_col) = match &status {
                         UpdateStatus::Idle => (String::new(), p.text_muted),
                         UpdateStatus::Checking => ("正在检查…".to_string(), p.text_muted),
@@ -416,6 +419,7 @@ impl GameAccelApp {
                 hairline_divider(ui, p);
 
                 // 3.2 Auto Check Update (unified pill_toggle)
+                #[cfg(not(target_os = "macos"))]
                 aligned_row(ui, 34.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
@@ -424,7 +428,7 @@ impl GameAccelApp {
                             .strong()
                             .color(p.text_primary),
                     );
-                    if !is_installed_copy() {
+                    if !crate::updater::is_installed_copy() {
                         ui.label(
                             RichText::new("非安装版升级时将安装至系统目录")
                                 .size(FONT_SM)
@@ -460,6 +464,13 @@ impl GameAccelApp {
                             {
                                 let _ = std::process::Command::new("notepad").arg(log_path).spawn();
                             }
+                            #[cfg(target_os = "macos")]
+                            {
+                                let _ = std::process::Command::new("/usr/bin/open")
+                                    .args(["-t"])
+                                    .arg(log_path)
+                                    .spawn();
+                            }
                         }
                         if soft_btn(ui, "配置目录", p).clicked() {
                             let dir = config_dir();
@@ -467,6 +478,11 @@ impl GameAccelApp {
                             #[cfg(target_os = "windows")]
                             {
                                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                let _ =
+                                    std::process::Command::new("/usr/bin/open").arg(dir).spawn();
                             }
                         }
                     });

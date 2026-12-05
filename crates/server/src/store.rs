@@ -80,6 +80,10 @@ impl ActiveConn {
 
 #[derive(Debug, Default)]
 pub struct LiveCounters {
+    #[cfg(test)]
+    pub(crate) bulk_udp_received: AtomicU64,
+    #[cfg(test)]
+    pub(crate) bulk_quic_accepted: AtomicU64,
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
     pub online_conns: AtomicU64,
@@ -92,7 +96,7 @@ impl LiveCounters {
             tx_bytes: AtomicU64::new(tx),
             rx_bytes: AtomicU64::new(rx),
             online_conns: AtomicU64::new(0),
-            active_conns: DashMap::new(),
+            ..Self::default()
         }
     }
 

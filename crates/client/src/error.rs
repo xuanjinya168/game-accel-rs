@@ -8,6 +8,8 @@ pub enum ConnectError {
     AuthRejected { detail: String },
     /// The local proxy port is already taken. Retrying cannot succeed.
     PortInUse { detail: String },
+    /// Authorization or local network setup failed and requires a user action.
+    NetworkControl { detail: String },
     /// Handshake, network, or tunnel failure. Retrying may succeed.
     Other(String),
     /// An established primary tunnel disconnected without a user stop request
@@ -38,6 +40,7 @@ impl ConnectError {
         match self {
             Self::AuthRejected { detail }
             | Self::PortInUse { detail }
+            | Self::NetworkControl { detail }
             | Self::Other(detail)
             | Self::TunnelLost { detail }
             | Self::NetworkChanged { detail } => detail,

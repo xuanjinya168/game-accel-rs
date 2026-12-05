@@ -5,7 +5,7 @@ use dashmap::DashMap;
 use protocol::dedup::DedupWindow;
 use protocol::domain::{AccessLogRecord, AccessOutcome};
 use protocol::frame::{FLAG_GAME_MODE, TargetAddr, UdpFrame};
-use protocol::pacer::{UdpDupPacer, send_datagram_checked};
+use protocol::pacer::{DatagramSendOutcome, UdpDupPacer, send_datagram_outcome};
 use protocol::sniff::extract_root_domain;
 use protocol::unix_now_secs as now_secs;
 use quinn::Connection;
@@ -507,6 +507,12 @@ impl FullConeNat {
                         meta.last_active.store(now_secs(), Ordering::Relaxed);
                         counters_rx.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                         let is_game = meta.game_mode.load(Ordering::Relaxed);
+                        #[cfg(test)]
+                        if !is_game {
+                            counters_rx
+                                .bulk_udp_received
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         let seq = tx_seqs_rx.next_seq(flow_id);
 
                         let payload = Bytes::copy_from_slice(&buf[..n]);
@@ -519,7 +525,14 @@ impl FullConeNat {
                             payload,
                         };
                         if let Ok(encoded) = frame.encode() {
-                            if !send_datagram_checked(&conn, encoded.clone()) {
+                            let outcome = send_datagram_outcome(&conn, encoded.clone());
+                            #[cfg(test)]
+                            if !is_game && outcome == DatagramSendOutcome::Accepted {
+                                counters_rx
+                                    .bulk_quic_accepted
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            if outcome == DatagramSendOutcome::Closed {
                                 break;
                             }
                             if is_game && n < 200 {

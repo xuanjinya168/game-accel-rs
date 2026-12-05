@@ -24,14 +24,30 @@ pub async fn run_mixed_proxy_server(
     stats: Arc<ClientStats>,
     router: Arc<Router>,
     log_tx: Option<mpsc::UnboundedSender<String>>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let listener = TcpListener::bind(listen_addr)
+    let listener = bind_mixed_proxy(listen_addr).await?;
+    serve_mixed_proxy(listener, tunnels, stats, router, log_tx, shutdown_rx).await
+}
+
+pub(crate) async fn bind_mixed_proxy(listen_addr: SocketAddr) -> Result<TcpListener> {
+    Ok(TcpListener::bind(listen_addr)
         .await
         .map_err(|_| ConnectError::PortInUse {
             detail: format!("本地端口 {listen_addr} 被占用，无法监听聚合代理"),
-        })?;
+        })?)
+}
+
+pub(crate) async fn serve_mixed_proxy(
+    listener: TcpListener,
+    tunnels: Arc<Tunnels>,
+    stats: Arc<ClientStats>,
+    router: Arc<Router>,
+    log_tx: Option<mpsc::UnboundedSender<String>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
     let next_flow_id = Arc::new(AtomicU16::new(SOCKS_FLOW_MIN));
+    let listen_addr = listener.local_addr()?;
     let msg = format!("本地聚合代理 (HTTP + SOCKS5) 已监听 {listen_addr}");
     info!("{}", msg);
     if let Some(tx) = &log_tx {

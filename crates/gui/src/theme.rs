@@ -299,6 +299,10 @@ pub fn build_brand_icon(fill_ratio: f32) -> egui::IconData {
 }
 
 /// Generate the solid 32x32 window/taskbar RGBA icon matching `assets/app.ico`.
+///
+/// macOS 不走这里：Dock 图标来自 bundle 里的 `GameAccel.icns`，运行时再设一次
+/// 会用这张全出血位图盖掉它（见 `main` 里 viewport icon 的说明）。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn build_app_icon() -> egui::IconData {
     build_brand_icon(1.0)
 }
@@ -306,7 +310,10 @@ pub fn build_app_icon() -> egui::IconData {
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
+    #[cfg(target_os = "macos")]
+    let mono_candidates = ["/System/Library/Fonts/Monaco.ttf"];
     // Real tabular monospace font first for IP:port columns, speeds, RTTs, and log timestamps
+    #[cfg(not(target_os = "macos"))]
     let mono_candidates = [
         r"C:\Windows\Fonts\consola.ttf",
         r"C:\Windows\Fonts\CascadiaMono.ttf",
@@ -321,17 +328,20 @@ pub fn configure_fonts(ctx: &egui::Context) {
             mono_data.tweak.y_offset_factor = 0.08;
             fonts
                 .font_data
-                .insert("win_mono".to_owned(), Arc::new(mono_data));
+                .insert("system_mono".to_owned(), Arc::new(mono_data));
             fonts
                 .families
                 .entry(FontFamily::Monospace)
                 .or_default()
-                .insert(0, "win_mono".to_owned());
+                .insert(0, "system_mono".to_owned());
             break;
         }
     }
 
-    // Crisp Microsoft YaHei Regular (`msyh.ttc`) for UI copy + CJK fallback in Monospace
+    #[cfg(target_os = "macos")]
+    let cn_candidates = ["/System/Library/Fonts/Hiragino Sans GB.ttc"];
+    // CJK font for UI copy and monospace fallback.
+    #[cfg(not(target_os = "macos"))]
     let cn_candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",

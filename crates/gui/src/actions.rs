@@ -155,6 +155,21 @@ impl GameAccelApp {
         if self.cfg.proxy_mode == mode {
             return;
         }
+        #[cfg(target_os = "macos")]
+        {
+            if self.state != ConnState::Disconnected {
+                self.show_toast("请先断开当前连接，再切换接管模式");
+                return;
+            }
+            self.cfg.proxy_mode = mode;
+            save_config(&self.cfg);
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.switch_proxy_mode_active(mode);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn switch_proxy_mode_active(&mut self, mode: ProxyMode) {
         // TUN needs admin rights: ask first, and only switch once the user agrees to restart
         // elevated (the current mode stays untouched if they cancel).
         if mode == ProxyMode::Tun && !self.is_admin {
@@ -264,7 +279,7 @@ impl GameAccelApp {
             }
         };
 
-        if self.cfg.proxy_mode == ProxyMode::Tun && !self.is_admin {
+        if !cfg!(target_os = "macos") && self.cfg.proxy_mode == ProxyMode::Tun && !self.is_admin {
             if reconnect {
                 let err = "TUN 模式需要管理员权限，请以管理员身份重启".to_string();
                 self.last_error = Some(err.clone());
@@ -291,7 +306,7 @@ impl GameAccelApp {
         self.telemetry.reset();
         self.state = ConnState::Connecting;
 
-        if self.cfg.proxy_mode == ProxyMode::SystemProxy {
+        if !cfg!(target_os = "macos") && self.cfg.proxy_mode == ProxyMode::SystemProxy {
             match sys_proxy::enable_system_proxy(&listen.to_string()) {
                 Ok(()) => {
                     if !self.sys_proxy_flag.swap(true, Ordering::SeqCst) {
@@ -354,11 +369,23 @@ impl GameAccelApp {
         };
         let stats = self.stats.clone();
         let ev_tx = self.event_tx.clone();
+        #[cfg(target_os = "macos")]
+        let macos_mode = match self.cfg.proxy_mode {
+            ProxyMode::Tun => Some(client::macos_network::Mode::Tun),
+            ProxyMode::SystemProxy => Some(client::macos_network::Mode::SystemProxy),
+            ProxyMode::Manual => None,
+        };
 
         self.rt.spawn(async move {
-            if let Err(e) =
+            #[cfg(target_os = "macos")]
+            let result = if let Some(mode) = macos_mode {
+                client::run_client_macos(opts, stats, Some(raw_log_tx), shutdown_rx, mode).await
+            } else {
                 run_client_with_shutdown(opts, stats, Some(raw_log_tx), shutdown_rx).await
-            {
+            };
+            #[cfg(not(target_os = "macos"))]
+            let result = run_client_with_shutdown(opts, stats, Some(raw_log_tx), shutdown_rx).await;
+            if let Err(e) = result {
                 let _ = ev_tx.send(AsyncEvent::ConnError(session_id, classify(&e)));
             } else {
                 let _ = ev_tx.send(AsyncEvent::ConnEnded(session_id));

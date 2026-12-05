@@ -312,9 +312,20 @@ impl UdpDupPacer {
 /// is lost; single oversized packets (`TooLarge`) are logged and dropped without tearing
 /// down the UDP session.
 pub fn send_datagram_checked(conn: &Connection, pkt: Bytes) -> bool {
+    send_datagram_outcome(conn, pkt) != DatagramSendOutcome::Closed
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DatagramSendOutcome {
+    Accepted,
+    Dropped,
+    Closed,
+}
+
+pub fn send_datagram_outcome(conn: &Connection, pkt: Bytes) -> DatagramSendOutcome {
     match conn.send_datagram(pkt) {
-        Ok(()) => true,
-        Err(SendDatagramError::ConnectionLost(_)) => false,
+        Ok(()) => DatagramSendOutcome::Accepted,
+        Err(SendDatagramError::ConnectionLost(_)) => DatagramSendOutcome::Closed,
         Err(SendDatagramError::TooLarge) => {
             // Rate-limited: a game sending oversized packets would otherwise flood the log.
             static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -335,11 +346,11 @@ pub fn send_datagram_checked(conn: &Connection, pkt: Bytes) -> bool {
                     conn.max_datagram_size()
                 );
             }
-            true
+            DatagramSendOutcome::Dropped
         }
         Err(e) => {
             debug!("datagram send ignored: {e}");
-            true
+            DatagramSendOutcome::Dropped
         }
     }
 }

@@ -233,13 +233,37 @@ jobs:
           path: dist/game-accel-server-*-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  build-macos:
+    name: Build macOS arm64 DMG
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-arm64-release
+      - name: Test client and GUI
+        run: cargo test --locked --release -p client -p game-accel-gui
+      - name: Package and verify disk image
+        if: env.IS_RELEASE == 'true'
+        run: bash scripts/package-macos.sh
+      - name: Upload macOS artifact
+        if: env.IS_RELEASE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: dist/GameAccel-*-macOS-arm64-network.dmg
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     # Lint jobs are part of the gate: a tag must not publish if fmt / clippy fail.
-    needs: [lint, lint-windows, build-windows, build-linux-server]
+    needs: [lint, lint-windows, build-windows, build-linux-server, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -257,5 +281,7 @@ jobs:
         # warning on every release). v3 is the same action on the Node 24 runtime.
         uses: softprops/action-gh-release@v3
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) != '' && format('docs/releases/{0}.md', github.ref_name) || '' }}
           generate_release_notes: true
           files: release-assets/*

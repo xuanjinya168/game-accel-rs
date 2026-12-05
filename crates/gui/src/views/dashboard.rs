@@ -343,28 +343,40 @@ impl GameAccelApp {
             RouteMode::Global => "全部连接均通过加密隧道转发".to_string(),
             RouteMode::Direct => "全部流量直连本地物理网卡（用于延迟对比）".to_string(),
         };
+        let tun_label = if cfg!(target_os = "macos") {
+            "macOS TUN (utun)"
+        } else {
+            "全局虚拟网卡 (Wintun)"
+        };
+        let proxy_label = if cfg!(target_os = "macos") {
+            "macOS 系统代理"
+        } else {
+            "Windows 系统代理"
+        };
         match (self.state, self.cfg.proxy_mode) {
             (ConnState::Connected, ProxyMode::Tun) => {
-                format!("已接管全局虚拟网卡 (Wintun) · {routing}")
+                format!("已启用 {tun_label} · {routing}")
             }
             (ConnState::Connected, ProxyMode::SystemProxy) => {
-                format!("已接管 Windows 系统代理 · {routing}")
+                format!("已启用 {proxy_label} · {routing}")
             }
             (ConnState::Connected, ProxyMode::Manual) => {
                 format!("仅监听本地混合端口（未修改系统设置） · {routing}")
             }
             (ConnState::Connecting, _) => {
-                if self.cfg.active_node().is_some_and(|n| n.protocol.is_tcp()) {
+                if cfg!(target_os = "macos") && self.cfg.proxy_mode != ProxyMode::Manual {
+                    "正在连接节点并准备 macOS 网络接管…".to_string()
+                } else if self.cfg.active_node().is_some_and(|n| n.protocol.is_tcp()) {
                     "正在与目标节点协商 AnyTLS (TCP) 加密连接…".to_string()
                 } else {
                     "正在与目标节点协商 1-RTT QUIC 双通道加密连接…".to_string()
                 }
             }
             (ConnState::Disconnected, ProxyMode::Tun) => {
-                format!("开启后将接管「全局虚拟网卡 (Wintun)」 · {routing}")
+                format!("开启后将启用「{tun_label}」 · {routing}")
             }
             (ConnState::Disconnected, ProxyMode::SystemProxy) => {
-                format!("开启后将启用「Windows 系统代理」 · {routing}")
+                format!("开启后将启用「{proxy_label}」 · {routing}")
             }
             (ConnState::Disconnected, ProxyMode::Manual) => {
                 format!("开启后仅监听本地端口 {} · {routing}", self.cfg.listen_addr)
@@ -722,12 +734,12 @@ impl GameAccelApp {
                             (
                                 ProxyMode::Tun,
                                 "游戏 TUN",
-                                Some("Wintun 虚拟网卡接管全局 TCP/UDP，游戏加速首选"),
+                                Some("通过虚拟网卡接管 TCP/UDP，适合游戏"),
                             ),
                             (
                                 ProxyMode::SystemProxy,
                                 "系统代理",
-                                Some("自动配置 Windows 系统代理，适合网页与桌面应用"),
+                                Some("自动配置系统代理，适合遵循系统代理的应用"),
                             ),
                             (
                                 ProxyMode::Manual,

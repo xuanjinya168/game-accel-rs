@@ -127,7 +127,10 @@ impl Default for AppConfig {
             nodes: Vec::new(),
             subscriptions: Vec::new(),
             // Works without admin rights; TUN asks for elevation when selected.
+            #[cfg(not(target_os = "macos"))]
             proxy_mode: ProxyMode::SystemProxy,
+            #[cfg(target_os = "macos")]
+            proxy_mode: ProxyMode::Manual,
             listen_addr: "127.0.0.1:1080".to_string(),
             theme_mode: ThemeMode::Light,
             show_admin_menu: true,
@@ -201,6 +204,10 @@ struct LegacyConfigV1 {
 }
 
 pub fn config_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(base) = std::env::var_os("HOME") {
+        return PathBuf::from(base).join("Library/Application Support/GameAccel");
+    }
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));

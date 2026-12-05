@@ -3,6 +3,8 @@ pub mod direct;
 pub(crate) mod dns_msg;
 pub mod error;
 pub(crate) mod http_proxy;
+#[cfg(target_os = "macos")]
+pub mod macos_network;
 pub mod netwatch;
 pub(crate) mod quic;
 pub mod relay;
@@ -26,7 +28,7 @@ use crate::relay::{ClientStats, UdpDispatchMap};
 use crate::rules::{
     CustomRulesCell, DomesticEgress, DomesticEgressCell, RouteModeCell, Router, RuleData,
 };
-use crate::socks5::run_mixed_proxy_server;
+use crate::socks5::{bind_mixed_proxy, serve_mixed_proxy};
 use crate::telemetry::JitterEstimator;
 use crate::tunnel::{TunnelSession, Tunnels};
 use anyhow::{Context, Result};
@@ -229,11 +231,58 @@ fn local_session_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+async fn lock_local_session(
+    mut shutdown: watch::Receiver<bool>,
+) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => None,
+        guard = local_session_lock().lock() => Some(guard),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub async fn wait_for_macos_network_cleanup() {
+    let _guard = local_session_lock().lock().await;
+}
+
 pub async fn run_client_with_shutdown(
     opts: ClientOptions,
     stats: Arc<ClientStats>,
     log_tx: Option<mpsc::UnboundedSender<String>>,
+    ext_shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(!opts.enable_tun, "macOS TUN 请从 GameAccel 应用授权启动");
+    run_client(
+        opts,
+        stats,
+        log_tx,
+        ext_shutdown_rx,
+        #[cfg(target_os = "macos")]
+        None,
+    )
+    .await
+}
+
+#[cfg(target_os = "macos")]
+pub async fn run_client_macos(
+    mut opts: ClientOptions,
+    stats: Arc<ClientStats>,
+    log_tx: Option<mpsc::UnboundedSender<String>>,
+    ext_shutdown_rx: watch::Receiver<bool>,
+    mode: macos_network::Mode,
+) -> Result<()> {
+    opts.enable_tun = matches!(mode, macos_network::Mode::Tun);
+    run_client(opts, stats, log_tx, ext_shutdown_rx, Some(mode)).await
+}
+
+async fn run_client(
+    opts: ClientOptions,
+    stats: Arc<ClientStats>,
+    log_tx: Option<mpsc::UnboundedSender<String>>,
     mut ext_shutdown_rx: watch::Receiver<bool>,
+    #[cfg(target_os = "macos")] macos_mode: Option<macos_network::Mode>,
 ) -> Result<()> {
     let emit = |msg: String| {
         info!("{}", msg);
@@ -271,6 +320,11 @@ pub async fn run_client_with_shutdown(
 
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    // New macOS handshakes and DNS must wait until old TUN routes have been withdrawn.
+    #[cfg(target_os = "macos")]
+    let Some(_session_guard) = lock_local_session(shutdown_rx.clone()).await else {
+        return Ok(());
+    };
     // Primary and domestic-node handshakes run concurrently (only when in Dual mode).
     // Primary is mandatory; domestic is best-effort and degrades to DIRECT on failure.
     let want_secondary = opts.route_mode.get() == crate::rules::RouteMode::Dual
@@ -308,24 +362,9 @@ pub async fn run_client_with_shutdown(
     // Wait for any previous session to finish tearing down its local listener, Wintun adapter,
     // and system routes before taking ownership of them. If superseded while waiting, exit
     // immediately without touching OS networking or emitting stale logs.
-    let mut lock_wait_rx = shutdown_rx.clone();
-    let _session_guard = tokio::select! {
-        biased;
-        _ = async {
-            loop {
-                if *lock_wait_rx.borrow() {
-                    break;
-                }
-                if lock_wait_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        } => {
-            drop(primary);
-            drop(secondary_res);
-            return Ok(());
-        }
-        guard = local_session_lock().lock() => guard,
+    #[cfg(not(target_os = "macos"))]
+    let Some(_session_guard) = lock_local_session(shutdown_rx.clone()).await else {
+        return Ok(());
     };
     if *shutdown_rx.borrow() {
         drop(primary);
@@ -354,6 +393,7 @@ pub async fn run_client_with_shutdown(
         }
     };
     let domestic_cell = DomesticEgressCell::new(domestic);
+    let listener = bind_mixed_proxy(opts.listen).await?;
 
     let initial_rtt = primary.initial_rtt_ms;
     stats
@@ -363,7 +403,6 @@ pub async fn run_client_with_shutdown(
     stats.jitter_tenths_ms.store(0, Ordering::Relaxed);
     stats.loss_bps.store(0, Ordering::Relaxed);
     stats.dup_active.store(false, Ordering::Relaxed);
-    stats.connected.store(true, Ordering::Relaxed);
     if let Some(sec) = &secondary {
         let sec_rtt = sec.initial_rtt_ms;
         stats.secondary_rtt_ms.store(sec_rtt, Ordering::Relaxed);
@@ -499,11 +538,43 @@ pub async fn run_client_with_shutdown(
     // Optional TUN virtual NIC mode (runs alongside the local mixed proxy).
     // Both node server IPs are pinned to the physical gateway so node traffic
     // never re-enters the TUN.
-    let tun_handle = if opts.enable_tun {
-        let mut server_ips = vec![primary.server_addr.ip()];
-        if let Some(sec) = &secondary {
-            server_ips.push(sec.server_addr.ip());
+    let mut server_ips = vec![primary.server_addr.ip()];
+    if let Some(sec) = &secondary {
+        server_ips.push(sec.server_addr.ip());
+    }
+    #[cfg(target_os = "macos")]
+    let mut lease = if let Some(mode) = macos_mode {
+        emit("正在等待 macOS 接管授权".to_string());
+        let Some(lease) = macos_network::acquire(
+            mode,
+            listener.local_addr()?,
+            server_ips.clone(),
+            tunnels.preferred_tun_mtu().max(1280),
+            shutdown_rx.clone(),
+        )
+        .await
+        .map_err(|error| ConnectError::NetworkControl {
+            detail: format!("{error:#}"),
+        })?
+        else {
+            return Ok(());
+        };
+        if matches!(mode, macos_network::Mode::SystemProxy) {
+            emit(format!("已开启 macOS 系统代理：{}", listener.local_addr()?));
         }
+        Some(lease)
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let mut tun_ready = None;
+    let tun_handle = if opts.enable_tun {
+        #[cfg(target_os = "macos")]
+        let (device, ready) = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tun_ready = Some(rx);
+            (lease.as_mut().and_then(|lease| lease.tun.take()), tx)
+        };
         let tun_tunnels = tunnels.clone();
         let tun_stats = stats.clone();
         let tun_log_tx = log_tx.clone();
@@ -513,12 +584,17 @@ pub async fn run_client_with_shutdown(
         let tun_err_tx = log_tx.clone();
         Some(tokio::spawn(async move {
             let res = tun_mode::run_tun_mode(
+                #[cfg(not(target_os = "macos"))]
                 server_ips,
                 tun_tunnels,
                 tun_stats,
                 tun_router,
                 tun_log_tx,
                 tun_shutdown,
+                #[cfg(target_os = "macos")]
+                device,
+                #[cfg(target_os = "macos")]
+                ready,
             )
             .await;
             if let Err(e) = &res {
@@ -558,15 +634,37 @@ pub async fn run_client_with_shutdown(
         }))
     };
 
-    let res = run_mixed_proxy_server(
-        opts.listen,
+    #[cfg(target_os = "macos")]
+    let ready = match tun_ready {
+        Some(ready) => ready.await.is_ok(),
+        None => true,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ready = true;
+    if ready && !*shutdown_rx.borrow() {
+        stats.connected.store(true, Ordering::Relaxed);
+    }
+
+    let proxy = serve_mixed_proxy(
+        listener,
         tunnels.clone(),
         stats.clone(),
         router,
         log_tx.clone(),
         shutdown_rx.clone(),
-    )
-    .await;
+    );
+    #[cfg(target_os = "macos")]
+    let res = if let Some(lease) = &lease {
+        tokio::select! {
+            biased;
+            result = proxy => result,
+            error = lease.unexpected_exit() => Err(ConnectError::NetworkChanged { detail: error.to_string() }.into()),
+        }
+    } else {
+        proxy.await
+    };
+    #[cfg(not(target_os = "macos"))]
+    let res = proxy.await;
 
     // Listener bind failure or shutdown: also stop TUN before awaiting its handle,
     // otherwise a failed mixed-proxy bind would block here forever.
@@ -585,6 +683,21 @@ pub async fn run_client_with_shutdown(
             _ => None,
         },
         None => None,
+    };
+    #[cfg(target_os = "macos")]
+    let cleanup_error = if let Some(lease) = lease {
+        match lease.finish().await {
+            Ok(()) => {
+                emit("macOS 网络设置已恢复".to_string());
+                None
+            }
+            Err(error) => {
+                emit(format!("恢复 macOS 网络设置时遇到问题：{error:#}"));
+                Some(error)
+            }
+        }
+    } else {
+        None
     };
     let net_changed = net_change.lock().unwrap_or_else(|e| e.into_inner()).take();
     let primary_lost = tunnel_lost.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -609,6 +722,13 @@ pub async fn run_client_with_shutdown(
     drop(secondary);
     stats.reset();
     emit("连接已断开".to_string());
+    #[cfg(target_os = "macos")]
+    if let Some(error) = cleanup_error {
+        return Err(ConnectError::NetworkControl {
+            detail: format!("{error:#}"),
+        }
+        .into());
+    }
     res
 }
 

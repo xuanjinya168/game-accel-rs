@@ -2,7 +2,9 @@ use crate::relay::{ClientStats, TUN_FLOW_MIN};
 use crate::rules::{DOMESTIC_DNS, DnsRoute, Route, Router};
 use crate::tun_pkt::{TunIngressPacket, TunIngressParser, build_udp_ip_packets_into};
 use crate::tunnel::{TunnelSession, Tunnels};
-use anyhow::{Context, Result, bail};
+#[cfg(not(target_os = "macos"))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
@@ -11,6 +13,7 @@ use protocol::dedup::DedupWindow;
 use protocol::frame::{TargetAddr, UdpFrame};
 use protocol::unix_now_secs as now_secs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(target_os = "windows")]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -29,10 +32,14 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(not(target_os = "macos"))]
 const TUN_NAME: &str = "GameAccel";
+#[cfg(not(target_os = "macos"))]
 const TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 2);
+#[cfg(target_os = "windows")]
 const TUN_GW: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 1);
 const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 255);
+#[cfg(not(target_os = "macos"))]
 const TUN_PREFIX: u8 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,7 +71,11 @@ pub fn is_elevated() -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         true
     }
@@ -111,10 +122,12 @@ fn detect_physical_gateway() -> Result<Ipv4Addr> {
 
 /// RAII guard that pins every node server IP to the physical gateway and installs
 /// two half-default routes (`0.0.0.0/1` and `128.0.0.0/1`) onto the TUN interface.
+#[cfg(not(target_os = "macos"))]
 struct RouteGuard {
     server_v4: Vec<Ipv4Addr>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl RouteGuard {
     #[cfg(target_os = "windows")]
     fn install(server_ips: &[IpAddr], tun_if_index: u32) -> Result<Self> {
@@ -227,6 +240,7 @@ impl RouteGuard {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for RouteGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
@@ -331,7 +345,11 @@ fn get_or_create_direct_udp_session(
         direct_map.remove_if(&direct_key, |_, v| Arc::ptr_eq(v, &existing));
     }
 
-    let sock = match router_udp.dialer.bind_udp_v4() {
+    #[cfg(target_os = "macos")]
+    let socket = router_udp.dialer.bind_udp_for(actual_dst);
+    #[cfg(not(target_os = "macos"))]
+    let socket = router_udp.dialer.bind_udp_v4();
+    let sock = match socket {
         Ok(s) => Arc::new(s),
         Err(e) => {
             warn!("TUN bind direct UDP failed: {e}");
@@ -435,17 +453,21 @@ struct DialerIfGuard(Arc<Router>);
 impl Drop for DialerIfGuard {
     fn drop(&mut self) {
         self.0.dialer.set_interface(None);
+        #[cfg(target_os = "macos")]
+        self.0.dialer.set_ipv6_interface(None);
     }
 }
 
 /// Transient Windows Wintun creation errors that happen while NDIS/PnP is still finishing
 /// asynchronous teardown of the previous adapter with the same name (`GameAccel`).
+#[cfg(any(not(target_os = "macos"), test))]
 fn is_retryable_wintun_create_error(err: &std::io::Error) -> bool {
     // 1247 = ERROR_ALREADY_INITIALIZED ("试图进行初始操作，但是初始化已完成。")
     // 183  = ERROR_ALREADY_EXISTS
     matches!(err.raw_os_error(), Some(1247 | 183))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn build_tun_device_sync(tun_mtu: u16) -> std::io::Result<tun_rs::AsyncDevice> {
     let mut builder = tun_rs::DeviceBuilder::new()
         .name(TUN_NAME)
@@ -484,6 +506,7 @@ async fn drop_tun_device_cleanly(dev: tun_rs::AsyncDevice) {
 /// Creates the Wintun/TUN device off the Tokio async worker pool with cancellable retry
 /// on transient Windows PnP teardown overlap (`os error 1247` / `183`).
 /// Returns `Ok(None)` if shutdown was requested before or during device creation.
+#[cfg(not(target_os = "macos"))]
 async fn create_tun_device_cancellable(
     tun_mtu: u16,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -531,13 +554,15 @@ async fn create_tun_device_cancellable(
     Ok(None)
 }
 
-pub async fn run_tun_mode(
-    server_ips: Vec<IpAddr>,
+pub(crate) async fn run_tun_mode(
+    #[cfg(not(target_os = "macos"))] server_ips: Vec<IpAddr>,
     tunnels: Arc<Tunnels>,
     stats: Arc<ClientStats>,
     router: Arc<Router>,
     log_tx: Option<mpsc::UnboundedSender<String>>,
     mut shutdown_rx: watch::Receiver<bool>,
+    #[cfg(target_os = "macos")] prepared: Option<crate::macos_network::TunDevice>,
+    #[cfg(target_os = "macos")] ready: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
     let emit = |msg: String| {
         info!("{}", msg);
@@ -550,32 +575,54 @@ pub async fn run_tun_mode(
         return Ok(());
     }
 
+    #[cfg(not(target_os = "macos"))]
     if !is_elevated() {
         bail!("TUN 模式需要管理员权限，请点击「以管理员身份重启」后再开启 TUN");
     }
 
+    #[cfg(not(target_os = "macos"))]
     let tun_mtu = tunnels.preferred_tun_mtu();
+    #[cfg(not(target_os = "macos"))]
     let Some(dev) = create_tun_device_cancellable(tun_mtu, &mut shutdown_rx).await? else {
         return Ok(());
     };
 
+    #[cfg(not(target_os = "macos"))]
     let if_index = dev.if_index().context("获取 TUN 网卡索引失败")?;
+    #[cfg(not(target_os = "macos"))]
     let phys_if = crate::direct::detect_physical_interface_v4().filter(|&idx| idx != if_index);
+    #[cfg(target_os = "macos")]
+    let (dev, tun_mtu, phys_if, tun_name) = {
+        use std::os::fd::IntoRawFd;
+        let prepared = prepared.context("macOS 网络助手未提供 TUN 设备")?;
+        let dev = unsafe { tun_rs::AsyncDevice::from_fd(prepared.device.into_raw_fd()) }
+            .context("无法接收 macOS utun 设备")?;
+        let tun_mtu = dev.mtu()?;
+        router.dialer.set_ipv6_interface(prepared.ipv6);
+        (dev, tun_mtu, Some(prepared.ipv4), prepared.name)
+    };
     router.dialer.set_interface(phys_if);
     let _dialer_guard = DialerIfGuard(router.clone());
 
+    #[cfg(not(target_os = "macos"))]
     let route_guard =
         tokio::task::spawn_blocking(move || RouteGuard::install(&server_ips, if_index))
             .await
             .context("安装 TUN 路由任务异常中止")??;
+    #[cfg(not(target_os = "macos"))]
     if *shutdown_rx.borrow() {
         let _ = tokio::task::spawn_blocking(move || drop(route_guard)).await;
         drop_tun_device_cleanly(dev).await;
         return Ok(());
     }
+    #[cfg(not(target_os = "macos"))]
     emit(format!(
         "TUN 虚拟网卡已启动 ({TUN_NAME} {TUN_IP}/{TUN_PREFIX}, MTU {tun_mtu}, 物理出口网卡 {:?}, 智能分流已启用)",
         phys_if
+    ));
+    #[cfg(target_os = "macos")]
+    emit(format!(
+        "macOS TUN 虚拟网卡已启动 ({tun_name}, MTU {tun_mtu})"
     ));
 
     let dev = Arc::new(dev);
@@ -737,7 +784,7 @@ pub async fn run_tun_mode(
             // DNS: domestic names go to AliDNS directly; foreign queries ride the primary
             // tunnel. Everything else asks the router for its egress bucket.
             let (route, direct_target): (Route, Option<(SocketAddr, Option<SocketAddr>)>) =
-                if remote_dst.port() == 53 && remote_dst.is_ipv4() {
+                if remote_dst.port() == 53 && (cfg!(target_os = "macos") || remote_dst.is_ipv4()) {
                     match router_udp.decide_dns_query(&payload) {
                         DnsRoute::Domestic => {
                             (Route::Direct, Some((DOMESTIC_DNS, Some(remote_dst))))
@@ -745,7 +792,7 @@ pub async fn run_tun_mode(
                         DnsRoute::Direct => (Route::Direct, Some((remote_dst, None))),
                         DnsRoute::Proxy => (Route::Primary, None),
                     }
-                } else if remote_dst.is_ipv4() {
+                } else if cfg!(target_os = "macos") || remote_dst.is_ipv4() {
                     let route = router_udp.decide_ip_sync(remote_dst.ip());
                     let direct = (route == Route::Direct
                         || tunnels_udp.for_route_live_udp(route).is_none())
@@ -754,7 +801,6 @@ pub async fn run_tun_mode(
                 } else {
                     (Route::Primary, None)
                 };
-
             if let Some((actual_dst, spoof_reply_src)) = direct_target {
                 let Some(d_session) = get_or_create_direct_udp_session(
                     &direct_map,
@@ -934,6 +980,8 @@ pub async fn run_tun_mode(
     }));
 
     let mut fatal_err: Option<anyhow::Error> = None;
+    #[cfg(target_os = "macos")]
+    let _ = ready.send(());
     tokio::select! {
         _ = async {
             loop {
@@ -1012,6 +1060,7 @@ pub async fn run_tun_mode(
 
     // Restore system routes and close Wintun adapter completely BEFORE releasing the
     // process-wide session lock or emitting the restored log.
+    #[cfg(not(target_os = "macos"))]
     let _ = tokio::task::spawn_blocking(move || drop(route_guard)).await;
     match Arc::try_unwrap(dev) {
         Ok(owned_dev) => drop_tun_device_cleanly(owned_dev).await,
@@ -1021,6 +1070,7 @@ pub async fn run_tun_mode(
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
+    #[cfg(not(target_os = "macos"))]
     emit("TUN 虚拟网卡与系统路由已安全还原".to_string());
     if let Some(err) = fatal_err {
         return Err(err);
@@ -1035,10 +1085,41 @@ async fn handle_tun_tcp(
     router: Arc<Router>,
 ) -> Result<()> {
     let dst = *stream.remote_addr();
+    #[cfg(target_os = "macos")]
+    let mut dst = dst;
     let is_panel_ip = dst.ip() == IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
 
     let mut first_chunk: Vec<u8> = Vec::new();
-    let route = if is_panel_ip {
+    #[cfg(target_os = "macos")]
+    let dns_route = if dst.port() == 53 {
+        // DNS over TCP begins with a two-byte length followed by the query.
+        // Preserve that frame when splicing, including the length prefix.
+        let route = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut length = [0; 2];
+            stream.read_exact(&mut length).await?;
+            first_chunk.extend_from_slice(&length);
+            first_chunk.resize(2 + u16::from_be_bytes(length) as usize, 0);
+            stream.read_exact(&mut first_chunk[2..]).await
+        })
+        .await
+        .context("读取 TCP DNS 查询超时")?;
+        route?;
+        Some(match router.decide_dns_query(&first_chunk[2..]) {
+            DnsRoute::Domestic => {
+                dst = DOMESTIC_DNS;
+                Route::Direct
+            }
+            DnsRoute::Direct => Route::Direct,
+            DnsRoute::Proxy => Route::Primary,
+        })
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let dns_route = None;
+    let route = if let Some(route) = dns_route {
+        route
+    } else if is_panel_ip {
         Route::Primary
     } else if router.mode().is_split()
         && matches!(dst.port(), 80 | 443)
@@ -1059,7 +1140,6 @@ async fn handle_tun_tcp(
     } else {
         router.decide(&TargetAddr::Ip(dst)).await
     };
-
     // No tunnel for this route (Direct, or the domestic lane is gone) => dial out directly.
     let Some(tunnel) = tunnels.for_route(route) else {
         let mut upstream =

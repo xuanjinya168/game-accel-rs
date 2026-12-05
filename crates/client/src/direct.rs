@@ -22,7 +22,10 @@ fn configure_direct_tcp(tcp: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&ka);
 }
 
-async fn connect_tcp_with_interface(addr: SocketAddr, if4: Option<u32>) -> io::Result<TcpStream> {
+async fn connect_tcp_with_interface(
+    addr: SocketAddr,
+    interface: Option<u32>,
+) -> io::Result<TcpStream> {
     let sock = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -30,9 +33,16 @@ async fn connect_tcp_with_interface(addr: SocketAddr, if4: Option<u32>) -> io::R
     };
     if addr.is_ipv4()
         && !addr.ip().is_loopback()
-        && let Some(idx) = if4
+        && let Some(idx) = interface
     {
         pin_v4(&sock, idx)?;
+    }
+    #[cfg(target_os = "macos")]
+    if addr.is_ipv6()
+        && !addr.ip().is_loopback()
+        && let Some(idx) = interface
+    {
+        macos_pin(&sock, true, idx)?;
     }
     let stream = sock.connect(addr).await?;
     configure_direct_tcp(&stream);
@@ -43,11 +53,29 @@ async fn connect_tcp_with_interface(addr: SocketAddr, if4: Option<u32>) -> io::R
 pub struct DirectDialer {
     /// Physical IPv4 interface index to pin direct sockets to; 0 = unpinned (TUN off).
     if4: AtomicU32,
+    #[cfg(target_os = "macos")]
+    if6: AtomicU32,
 }
 
 impl DirectDialer {
     pub fn set_interface(&self, if_index: Option<u32>) {
         self.if4.store(if_index.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_ipv6_interface(&self, if_index: Option<u32>) {
+        self.if6.store(if_index.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    fn interface_for(&self, _address: SocketAddr) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        if _address.is_ipv6() {
+            let index = self.if6.load(Ordering::Relaxed);
+            if index != 0 {
+                return Some(index);
+            }
+        }
+        self.interface()
     }
 
     pub fn interface(&self) -> Option<u32> {
@@ -59,7 +87,7 @@ impl DirectDialer {
 
     /// Connect to one address, pinned to the physical NIC when TUN is active.
     pub async fn connect_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        connect_tcp_with_interface(addr, self.interface()).await
+        connect_tcp_with_interface(addr, self.interface_for(addr)).await
     }
 
     /// Resolve (OS resolver) and connect within `total` using RFC 8305 Happy Eyeballs
@@ -89,9 +117,15 @@ impl DirectDialer {
         if remaining.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
         }
-        let if4 = self.interface();
+        let ipv4 = self.interface();
+        #[cfg(target_os = "macos")]
+        let ipv6 = std::num::NonZeroU32::new(self.if6.load(Ordering::Relaxed))
+            .map(std::num::NonZeroU32::get)
+            .or(ipv4);
+        #[cfg(not(target_os = "macos"))]
+        let ipv6 = None;
         connect_happy_eyeballs_with(addrs, remaining, HAPPY_EYEBALLS_DELAY, move |addr| {
-            connect_tcp_with_interface(addr, if4)
+            connect_tcp_with_interface(addr, if addr.is_ipv4() { ipv4 } else { ipv6 })
         })
         .await
     }
@@ -107,6 +141,22 @@ impl DirectDialer {
         }
         UdpSocket::from_std(std_sock)
     }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn bind_udp_for(&self, destination: SocketAddr) -> io::Result<UdpSocket> {
+        use std::net::Ipv6Addr;
+        if destination.is_ipv4() {
+            return self.bind_udp_v4();
+        }
+        let socket = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?;
+        socket.set_nonblocking(true)?;
+        if !destination.ip().is_loopback()
+            && let Some(index) = self.interface_for(destination)
+        {
+            macos_pin(&socket, true, index)?;
+        }
+        UdpSocket::from_std(socket)
+    }
 }
 
 #[cfg(windows)]
@@ -114,7 +164,35 @@ fn pin_v4<S: std::os::windows::io::AsRawSocket>(sock: &S, if_index: u32) -> io::
     win::set_unicast_if_v4(sock.as_raw_socket(), if_index)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn pin_v4<S: std::os::fd::AsRawFd>(sock: &S, if_index: u32) -> io::Result<()> {
+    macos_pin(sock, false, if_index)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pin(sock: &impl std::os::fd::AsRawFd, ipv6: bool, index: u32) -> io::Result<()> {
+    let (level, option) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    };
+    let result = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            level,
+            option,
+            (&index as *const u32).cast(),
+            size_of::<u32>() as _,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn pin_v4<S>(_sock: &S, _if_index: u32) -> io::Result<()> {
     Ok(())
 }

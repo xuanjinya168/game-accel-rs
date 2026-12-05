@@ -935,6 +935,16 @@ async fn full_cone_nat_sporadic_errors_keep_socket_and_sustained_errors_rebuild_
 /// finish while the dedicated TCP lane (`tcp_conn`) uses Brutal (`ServerLaneCc::TcpBrutal`).
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp() {
+    exercise_udp_lanes(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "unpaced UDP burst pressure test; run explicitly with --ignored --nocapture"]
+async fn udp_lane_unpaced_burst_pressure() {
+    exercise_udp_lanes(false).await;
+}
+
+async fn exercise_udp_lanes(paced: bool) {
     use protocol::brutal::{ServerLaneCc, inspect_server_conn_cc};
 
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1049,15 +1059,23 @@ async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp
     let h3_addr = h3_srv.local_addr().unwrap();
     let h3_task = tokio::spawn(async move {
         let mut req = [0u8; 64];
-        if let Ok((_, peer)) = h3_srv.recv_from(&mut req).await {
-            let chunk = [0x5Au8; 1000];
-            for i in 0..4000u32 {
-                let _ = h3_srv.send_to(&chunk, peer).await;
-                if i % 64 == 0 {
-                    tokio::task::yield_now().await;
-                }
+        let (_, peer) = h3_srv.recv_from(&mut req).await.unwrap();
+        let chunk = [0x5Au8; 1000];
+        let mut sent = 0;
+        let start = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        for i in 0..4000 {
+            if paced && i % 8 == 0 {
+                tick.tick().await;
+            }
+            assert_eq!(h3_srv.send_to(&chunk, peer).await.unwrap(), chunk.len());
+            sent += 1;
+            if !paced && i % 64 == 0 {
+                tokio::task::yield_now().await;
             }
         }
+        (sent, start, Instant::now())
     });
 
     // Backend 2: game UDP server echoing small 64B game ticks concurrently.
@@ -1077,9 +1095,9 @@ async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp
     let srv_tcp_watch = srv_tcp_conn.clone();
     let rx_collector = tokio::spawn(async move {
         let mut h3_bytes = 0usize;
-        let mut game_replies = 0usize;
+        let mut game_replies = HashSet::new();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && (h3_bytes < 1_000_000 || game_replies < 15) {
+        while Instant::now() < deadline && (h3_bytes < 4_000_000 || game_replies.len() < 20) {
             assert_eq!(
                 inspect_server_conn_cc(&srv_udp_watch),
                 ServerLaneCc::PinnedBbr,
@@ -1096,7 +1114,7 @@ async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp
                 if f.flow_id == 1 {
                     h3_bytes += f.payload.len();
                 } else if f.flow_id == 2 {
-                    game_replies += 1;
+                    game_replies.insert(f.payload[0]);
                 }
             }
         }
@@ -1118,6 +1136,7 @@ async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp
         )
         .unwrap();
 
+    let game_start = Instant::now();
     for seq in 0u16..20 {
         udp_conn
             .send_datagram(
@@ -1126,7 +1145,7 @@ async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp
                     seq,
                     flags: FLAG_GAME_MODE,
                     addr: TargetAddr::Ip(game_addr),
-                    payload: Bytes::from(vec![0x11; 64]),
+                    payload: Bytes::from(vec![seq as u8; 64]),
                 }
                 .encode()
                 .unwrap(),
@@ -1140,14 +1159,22 @@ async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let (h3_bytes, game_replies) = rx_collector.await.unwrap();
-    assert!(
-        h3_bytes >= 512 * 1024,
-        "expected heavy HTTP/3 UDP download volume, got {h3_bytes} B"
-    );
-    assert!(
-        game_replies >= 10,
-        "expected concurrent game UDP replies, got {game_replies}"
+    let game_end = Instant::now();
+    let (h3_bytes, replies) = rx_collector.await.unwrap();
+    let (sent, bulk_start, bulk_end) = tokio::time::timeout(Duration::from_secs(2), h3_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let overlap = game_end
+        .min(bulk_end)
+        .saturating_duration_since(game_start.max(bulk_start));
+    let counters = state.live.iter().next().unwrap().value().clone();
+    let received = counters.bulk_udp_received.load(Ordering::Relaxed);
+    let accepted = counters.bulk_quic_accepted.load(Ordering::Relaxed);
+    let game_replies = replies.len();
+    eprintln!(
+        "paced={paced} backend_sent={sent} nat_received={received} quic_accepted={accepted} client_received={} game_replies={game_replies}/20 overlap={overlap:?}",
+        h3_bytes / 1000
     );
     assert_eq!(
         inspect_server_conn_cc(&srv_udp_conn),
@@ -1158,7 +1185,6 @@ async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp
         ServerLaneCc::TcpBrutal
     );
 
-    h3_task.abort();
     game_task.abort();
     accept_task.abort();
     tcp_conn.close(0u32.into(), b"done");
@@ -1167,6 +1193,16 @@ async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp
     udp_ep.close(0u32.into(), b"done");
     server_ep.close(0u32.into(), b"done");
     let _ = std::fs::remove_file(&data_path);
+    assert!(overlap > Duration::ZERO);
+    assert!(sent >= received && received >= accepted && accepted * 1000 >= h3_bytes as u64);
+    assert!(
+        h3_bytes >= 512 * 1024,
+        "expected heavy HTTP/3 UDP download volume, got {h3_bytes} B"
+    );
+    assert!(
+        game_replies >= 10,
+        "expected concurrent game UDP replies, got {game_replies}"
+    );
 }
 
 /// Acceptance test for:

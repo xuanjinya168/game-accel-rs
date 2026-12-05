@@ -27,7 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::{AppConfig, PillLightStyle, load_config};
-use theme::{ThemePalette, apply_theme, build_app_icon, configure_fonts};
+#[cfg(not(target_os = "macos"))]
+use theme::build_app_icon;
+use theme::{ThemePalette, apply_theme, configure_fonts};
 use tokio::sync::{mpsc, watch};
 use tray::{TrayCmd, TrayHandle, init_tray};
 
@@ -216,6 +218,12 @@ pub(crate) struct GameAccelApp {
     pub(crate) update_notified: Option<String>,
     pub(crate) tun_admin_prompt: Option<TunAdminPrompt>,
     pub(crate) really_quit: bool,
+    /// Process start, used to force the first frames to paint.
+    pub(crate) launched_at: Instant,
+    /// Previous frame's focus state, so regaining focus repaints once.
+    pub(crate) was_focused: bool,
+    /// First-frame diagnostics are logged once.
+    pub(crate) logged_startup: bool,
 }
 
 impl GameAccelApp {
@@ -225,7 +233,7 @@ impl GameAccelApp {
         let palette = ThemePalette::from_mode(cfg.theme_mode);
         apply_theme(&cc.egui_ctx, palette);
 
-        let is_admin = client::tun_mode::is_elevated();
+        let is_admin = !cfg!(target_os = "macos") && client::tun_mode::is_elevated();
         logger::log_line(
             "INFO",
             &format!("权限检测: is_admin={is_admin}, mode={:?}", cfg.proxy_mode),
@@ -330,6 +338,9 @@ impl GameAccelApp {
             update_notified: None,
             tun_admin_prompt: None,
             really_quit: false,
+            launched_at: Instant::now(),
+            was_focused: false,
+            logged_startup: false,
         };
         app.push_log(if is_admin {
             "客户端已就绪（管理员权限，TUN 虚拟网卡可用）"
@@ -345,7 +356,10 @@ impl GameAccelApp {
             app.state = ConnState::Connecting;
             app.pending_mode_reconnect = Some(Instant::now() + Duration::from_millis(1200));
             app.push_log("已以管理员身份重启，正在自动开启 TUN 加速...");
-        } else if !is_admin && app.cfg.proxy_mode == storage::ProxyMode::Tun {
+        } else if !cfg!(target_os = "macos")
+            && !is_admin
+            && app.cfg.proxy_mode == storage::ProxyMode::Tun
+        {
             app.tun_admin_prompt = Some(TunAdminPrompt {
                 auto_connect: false,
                 wake: false,
@@ -537,11 +551,37 @@ impl eframe::App for GameAccelApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if ctx.input(|i| i.focused) && !is_minimized {
+        let focused = ctx.input(|i| i.focused);
+        let reported_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        // macOS never parks the main window off-screen (`hide_window_to_tray` is Windows-only),
+        // and winit's minimized report is not trustworthy enough here to suppress drawing: a
+        // false "invisible" reading leaves a blank window with nothing to trigger a repaint.
+        // Keep painting and let the OS decide what is actually visible.
+        #[cfg(target_os = "macos")]
+        let is_minimized = false;
+        #[cfg(not(target_os = "macos"))]
+        let is_minimized = reported_minimized;
+        if focused && !is_minimized {
             self.window_hidden_to_tray = false;
         }
         let is_background = self.window_hidden_to_tray || is_minimized;
+        // Paint the first frames, and repaint once whenever the window regains focus, so a
+        // window that started blank (or came back without a paint) recovers on its own.
+        let startup_paint = self.launched_at.elapsed() < Duration::from_secs(3);
+        if startup_paint || (focused && !self.was_focused) {
+            ctx.request_repaint();
+        }
+        self.was_focused = focused;
+        if !self.logged_startup {
+            self.logged_startup = true;
+            logger::log_line(
+                "INFO",
+                &format!(
+                    "首帧诊断: focused={focused} reported_minimized={reported_minimized} outer_rect={:?}",
+                    ctx.input(|i| i.viewport().outer_rect)
+                ),
+            );
+        }
         let pill_animating = self.cfg.show_floating_pill
             && !self.floating_pill_fs_hidden
             && self.state != ConnState::Disconnected
@@ -551,9 +591,14 @@ impl eframe::App for GameAccelApp {
         }
 
         self.poll_async(ctx);
-        self.tick_updater(ctx);
+        if !cfg!(target_os = "macos") {
+            self.tick_updater(ctx);
+        }
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.really_quit && self.tray.is_some()
+        if !cfg!(target_os = "macos")
+            && ctx.input(|i| i.viewport().close_requested())
+            && !self.really_quit
+            && self.tray.is_some()
         {
             self.window_hidden_to_tray = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -591,6 +636,11 @@ impl eframe::App for GameAccelApp {
         // the floating card's animation keeps driving root frames. Skip the (expensive) main UI.
         // Use the real window position rather than `window_hidden_to_tray`: the tray thread
         // restores the window before that flag is cleared, which would show one empty frame.
+        // The off-screen probe only exists for Windows' parked-to-tray window; on macOS the
+        // window is never parked, so a bogus `outer_rect` must not hide the UI.
+        #[cfg(target_os = "macos")]
+        let main_offscreen = false;
+        #[cfg(not(target_os = "macos"))]
         let main_offscreen = ctx.input(|i| {
             i.viewport()
                 .outer_rect
@@ -846,6 +896,24 @@ pub(crate) struct TunAdminPrompt {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = std::env::args();
+        if args.nth(1).as_deref() == Some("--macos-network-helper") {
+            let result = (|| {
+                use anyhow::Context;
+                let path = args.next().context("缺少网络助手套接字")?;
+                let uid = args.next().context("缺少网络助手用户")?.parse()?;
+                let pid = args.next().context("缺少网络助手进程")?.parse()?;
+                client::macos_network::run_helper(std::path::Path::new(&path), uid, pid)
+            })();
+            if let Err(error) = result {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+    }
     logger::init_logger();
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -854,19 +922,35 @@ fn main() -> eframe::Result<()> {
             .expect("failed to build tokio runtime"),
     );
 
+    // macOS 的 Dock 图标由 bundle 内的 GameAccel.icns 提供（脚本已按 824/1024 留白）。
+    // 注意：viewport.icon 留空时 eframe 会塞进自带的 egui "e" 图标，再调用
+    // NSApp.setApplicationIconImage 覆盖 bundle 图标。传空 IconData 让
+    // AppTitleIconSetter 把它过滤掉，Dock 才会用 GameAccel.icns。
+    // Windows/Linux 仍使用品牌图标作为窗口图标。
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("GameAccel")
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_inner_size([840.0, 548.0])
+        .with_min_inner_size([780.0, 508.0]);
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport.with_icon(Arc::new(egui::IconData::default()));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        viewport = viewport.with_icon(Arc::new(build_app_icon()));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("GameAccel")
-            .with_decorations(false)
-            .with_resizable(true)
-            .with_inner_size([840.0, 548.0])
-            .with_min_inner_size([780.0, 508.0])
-            .with_icon(Arc::new(build_app_icon())),
+        viewport,
         centered: true,
         persist_window: false,
         ..Default::default()
     };
 
+    #[cfg(target_os = "macos")]
+    let shutdown_runtime = rt.clone();
     let res = eframe::run_native(
         "GameAccel",
         options,
@@ -876,7 +960,10 @@ fn main() -> eframe::Result<()> {
         logger::log_line("ERROR", &format!("eframe 异常退出: {e}"));
     }
     // Give async teardown (TUN routes, sockets) a moment to finish, then terminate.
+    #[cfg(not(target_os = "macos"))]
     std::thread::sleep(Duration::from_millis(300));
+    #[cfg(target_os = "macos")]
+    shutdown_runtime.block_on(client::wait_for_macos_network_cleanup());
     logger::log_line("INFO", "========== GameAccel 正常退出 ==========");
     hard_exit(if res.is_ok() { 0 } else { 1 })
 }

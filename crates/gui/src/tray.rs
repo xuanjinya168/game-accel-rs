@@ -1189,9 +1189,14 @@ where
                             egui::ViewportCommand::Close,
                         );
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
-                        std::thread::sleep(Duration::from_millis(350));
-                        log_line("INFO", "========== GameAccel 正常退出 ==========");
-                        crate::hard_exit(0);
+                        #[cfg(target_os = "macos")]
+                        return;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            std::thread::sleep(Duration::from_millis(350));
+                            log_line("INFO", "========== GameAccel 正常退出 ==========");
+                            crate::hard_exit(0);
+                        }
                     }
                     _ => {}
                 }
