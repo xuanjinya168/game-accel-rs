@@ -311,7 +311,11 @@ pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
     #[cfg(target_os = "macos")]
-    let mono_candidates = ["/System/Library/Fonts/Monaco.ttf"];
+    let mono_candidates = [
+        "/System/Library/Fonts/Monaco.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+    ];
     // Real tabular monospace font first for IP:port columns, speeds, RTTs, and log timestamps
     #[cfg(not(target_os = "macos"))]
     let mono_candidates = [
@@ -325,7 +329,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
             // Optically center Consolas ASCII/digits inside its line-box and level them with
             // `cn_font_mono` (Microsoft YaHei, -0.09) so both pure monospace (`127.0.0.1:2080`,
             // `170 ms`) and mixed monospace (`主 164 ms`, `13.83 GB / 不限`) sit on one baseline.
-            mono_data.tweak.y_offset_factor = 0.08;
+            if cfg!(target_os = "windows") {
+                mono_data.tweak.y_offset_factor = 0.08;
+            }
             fonts
                 .font_data
                 .insert("system_mono".to_owned(), Arc::new(mono_data));
@@ -339,7 +345,12 @@ pub fn configure_fonts(ctx: &egui::Context) {
     }
 
     #[cfg(target_os = "macos")]
-    let cn_candidates = ["/System/Library/Fonts/Hiragino Sans GB.ttc"];
+    let cn_candidates = [
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ];
     // CJK font for UI copy and monospace fallback.
     #[cfg(not(target_os = "macos"))]
     let cn_candidates = [
@@ -351,7 +362,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
         if let Ok(bytes) = std::fs::read(path) {
             let mut prop_data = FontData::from_owned(bytes.clone());
             // Compensate msyh.ttc's +0.062em vertical ink offset without over-shifting labels upward.
-            prop_data.tweak.y_offset_factor = -0.06;
+            if cfg!(target_os = "windows") {
+                prop_data.tweak.y_offset_factor = -0.06;
+            }
             fonts
                 .font_data
                 .insert("cn_font".to_owned(), Arc::new(prop_data));
@@ -362,7 +375,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
                 .insert(0, "cn_font".to_owned());
 
             let mut mono_cn = FontData::from_owned(bytes);
-            mono_cn.tweak.y_offset_factor = -0.09;
+            if cfg!(target_os = "windows") {
+                mono_cn.tweak.y_offset_factor = -0.09;
+            }
             fonts
                 .font_data
                 .insert("cn_font_mono".to_owned(), Arc::new(mono_cn));
@@ -375,7 +390,31 @@ pub fn configure_fonts(ctx: &egui::Context) {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    for (key, description) in [("system_mono", "系统等宽字体"), ("cn_font", "系统中文字体")]
+    {
+        if !fonts.font_data.contains_key(key) {
+            crate::logger::log_line(
+                "WARN",
+                &format!("未能加载{description}，请检查系统字体安装"),
+            );
+        }
+    }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_system_fonts_cover_chinese_ui_text() {
+    let ctx = egui::Context::default();
+    configure_fonts(&ctx);
+    let _ = ctx.run(Default::default(), |ctx| {
+        ctx.fonts(|fonts| {
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                assert!(fonts.has_glyphs(&egui::FontId::new(14.0, family), "游戏加速网络设置"));
+            }
+        });
+    });
 }
 
 pub fn apply_theme(ctx: &egui::Context, p: ThemePalette) {

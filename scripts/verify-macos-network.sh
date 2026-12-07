@@ -182,8 +182,11 @@ check_state_dir_clean() {
         info "无法读取 ${state_dir}（root 私有），请用 sudo 重跑以确认无遗留记录"
         return
     fi
-    local leftovers
-    leftovers="$(ls -1 "$state_dir" 2>/dev/null | grep -v '^lock$' | tr '\n' ' ')"
+    local entry leftovers=""
+    for entry in "$state_dir"/* "$state_dir"/.[!.]* "$state_dir"/..?*; do
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        [[ "${entry##*/}" == lock ]] || leftovers+=" ${entry##*/}"
+    done
     if [ -z "$leftovers" ]; then
         ok "恢复记录目录无遗留文件"
     else

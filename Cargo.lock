@@ -1247,6 +1247,8 @@ dependencies = [
  "chrono",
  "client",
  "eframe",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "protocol",
  "reqwest",
  "ring",
@@ -3024,6 +3026,7 @@ version = "0.4.17"
 dependencies = [
  "anyhow",
  "bytes",
+ "libc",
  "quinn",
  "quinn-proto",
  "rand 0.8.8",

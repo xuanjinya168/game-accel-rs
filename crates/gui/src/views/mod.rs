@@ -231,7 +231,12 @@ impl GameAccelApp {
                         p.text_secondary
                     },
                 );
-                if c_resp.on_hover_text("最小化到系统托盘").clicked() {
+                let close_hint = if cfg!(target_os = "macos") {
+                    "退出 GameAccel 并停止加速"
+                } else {
+                    "最小化到系统托盘"
+                };
+                if c_resp.on_hover_text(close_hint).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 

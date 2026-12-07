@@ -114,6 +114,11 @@ fn check_peer(socket: &impl AsRawFd, expected_uid: u32, expected_pid: Option<i32
     Ok(())
 }
 
+const TUN_IPV4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(198, 18, 1, 1);
+const TUN_PREFIX: u8 = 30;
+pub(crate) const TUN_BROADCAST: std::net::Ipv4Addr =
+    std::net::Ipv4Addr::from_bits(TUN_IPV4.to_bits() | (u32::MAX >> TUN_PREFIX));
+
 fn send_frame(socket: &mut UnixStream, body: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(body)?;
     ensure!(bytes.len() <= 16_384, "网络助手消息过大");
@@ -808,7 +813,11 @@ impl Tun {
         }
         let device = tun_rs::DeviceBuilder::new()
             .associate_route(false)
-            .ipv4("198.18.1.1", 30, Some("198.18.1.2"))
+            .ipv4(
+                TUN_IPV4,
+                TUN_PREFIX,
+                Some(std::net::Ipv4Addr::new(198, 18, 1, 2)),
+            )
             .ipv6("fd57:4741:434c::1", 64)
             .mtu(mtu)
             .build_sync()
@@ -1129,6 +1138,11 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy.scoped_half);
+    }
+
+    #[test]
+    fn tun_subnet_uses_its_own_directed_broadcast() {
+        assert_eq!(TUN_BROADCAST, std::net::Ipv4Addr::new(198, 18, 1, 3));
     }
 
     #[test]

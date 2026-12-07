@@ -21,5 +21,9 @@ tokio.workspace = true
 tracing-subscriber.workspace = true
 tray-icon.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSScreen", "NSWindow"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

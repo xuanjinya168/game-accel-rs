@@ -41,7 +41,7 @@ pub fn is_recoverable_recv_error(err: &io::Error) -> bool {
         // Unix: ECONNREFUSED / EHOSTUNREACH / ENETUNREACH / EMSGSIZE from `IP_RECVERR`-style
         // ICMP error reporting are per-datagram too.
         #[cfg(unix)]
-        Some(code) => matches!(code, 111 | 113 | 101 | 90),
+        Some(libc::ECONNREFUSED | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::EMSGSIZE) => true,
         _ => false,
     }
 }
@@ -275,6 +275,19 @@ mod tests {
         assert!(is_recoverable_recv_error(&io::Error::from(
             io::ErrorKind::Interrupted
         )));
+        #[cfg(unix)]
+        for errno in [
+            libc::ECONNREFUSED,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::EMSGSIZE,
+        ] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert_eq!(
+                RecvErrorTracker::new().on_err(&err),
+                RecvErrorAction::Continue
+            );
+        }
         #[cfg(windows)]
         {
             assert!(is_recoverable_recv_error(&io::Error::from_raw_os_error(

@@ -537,6 +537,10 @@ pub(crate) fn hide_popup_window(title: &str) {
 }
 
 pub(crate) fn any_mouse_button_down() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSEvent::pressedMouseButtons() != 0
+    }
     #[cfg(target_os = "windows")]
     {
         #[link(name = "user32")]
@@ -552,7 +556,7 @@ pub(crate) fn any_mouse_button_down() -> bool {
                 || GetAsyncKeyState(VK_MBUTTON) < 0
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         false
     }
@@ -611,7 +615,27 @@ pub(crate) fn is_popup_dismissed(title: &str, ever_focused: &mut bool) -> bool {
         }
         false
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ever_focused;
+        if !any_mouse_button_down() {
+            return false;
+        }
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return false;
+        };
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        let pointer = objc2_app_kit::NSEvent::mouseLocation();
+        app.windows().iter().any(|window| {
+            if window.title().to_string() != title {
+                return false;
+            }
+            let frame = window.frame();
+            !(frame.origin.x..frame.origin.x + frame.size.width).contains(&pointer.x)
+                || !(frame.origin.y..frame.origin.y + frame.size.height).contains(&pointer.y)
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (title, ever_focused);
         false
@@ -1047,6 +1071,48 @@ fn clamp_top_bar_popover(
     Pos2::new(x, y)
 }
 
+/// Work area in egui points. Tray events use physical coordinates scaled by the
+/// menu bar display, which can have a different scale from the main app window.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_work_area(zoom: f32, anchor: Option<(f64, f64)>) -> Option<(egui::Rect, f32)> {
+    use objc2_app_kit::{NSEvent, NSScreen};
+    let screens = NSScreen::screens(objc2::MainThreadMarker::new()?);
+    let primary = screens.firstObject()?.frame();
+    let top = primary.origin.y + primary.size.height;
+    let mouse = NSEvent::mouseLocation();
+    let mut candidate = None;
+    for screen in screens.iter() {
+        let frame = screen.frame();
+        let scale = screen.backingScaleFactor();
+        let contains = |x, y| {
+            (frame.origin.x..frame.origin.x + frame.size.width).contains(&x)
+                && (frame.origin.y..frame.origin.y + frame.size.height).contains(&y)
+        };
+        if let Some((x, y)) = anchor
+            && !contains(x / scale, top - y / scale)
+        {
+            continue;
+        }
+        let area = screen.visibleFrame();
+        let rect = egui::Rect::from_min_size(
+            Pos2::new(
+                area.origin.x as f32 / zoom,
+                (top - area.origin.y - area.size.height) as f32 / zoom,
+            ),
+            egui::vec2(
+                area.size.width as f32 / zoom,
+                area.size.height as f32 / zoom,
+            ),
+        );
+        let geometry = (rect, scale as f32 * zoom);
+        if contains(mouse.x, mouse.y) {
+            return Some(geometry);
+        }
+        candidate.get_or_insert(geometry);
+    }
+    candidate
+}
+
 /// Convert physical cursor coordinates `(px, py)` into logical coordinates clamped inside
 /// the active monitor's work area so the popover never overflows off-screen.
 pub fn clamp_popover_position(
@@ -1245,6 +1311,7 @@ where
                     button,
                     button_state: MouseButtonState::Up,
                     position,
+                    rect,
                     ..
                 } = ev
                 {
@@ -1255,7 +1322,15 @@ where
                             on_cmd(TrayCmd::Show);
                         }
                         MouseButton::Right if panel_flag.load(Ordering::Relaxed) => {
-                            on_cmd(TrayCmd::TogglePopover(position.x, position.y));
+                            let (x, y) = if cfg!(target_os = "macos") {
+                                (
+                                    rect.position.x + f64::from(rect.size.width) * 0.5,
+                                    rect.position.y + f64::from(rect.size.height),
+                                )
+                            } else {
+                                (position.x, position.y)
+                            };
+                            on_cmd(TrayCmd::TogglePopover(x, y));
                             ctx.request_repaint_of(egui::ViewportId::ROOT);
                         }
                         _ => {}

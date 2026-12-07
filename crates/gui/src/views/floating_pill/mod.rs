@@ -88,7 +88,7 @@ impl GameAccelApp {
         }
 
         // Poll fullscreen state every 500ms when enabled
-        if self.cfg.floating_pill_hide_fullscreen {
+        if cfg!(target_os = "windows") && self.cfg.floating_pill_hide_fullscreen {
             if self.floating_pill_last_fs_check.elapsed() >= Duration::from_millis(500) {
                 self.floating_pill_last_fs_check = Instant::now();
                 let fs = is_another_app_fullscreen();
@@ -116,9 +116,16 @@ impl GameAccelApp {
         // Only used when the window is (re)created; must stay constant afterwards.
         let saved_pos = self.cfg.floating_pill_pos;
         let init_pos = *self.floating_pill_spawn_pos.get_or_insert_with(|| {
-            saved_pos
-                .map(|[x, y]| Pos2::new(x, y))
-                .unwrap_or_else(|| default_card_pos(ppp, card_w))
+            saved_pos.map(|[x, y]| Pos2::new(x, y)).unwrap_or_else(|| {
+                #[cfg(target_os = "macos")]
+                if let Some((work, _)) = crate::tray::macos_work_area(ctx.zoom_factor(), None) {
+                    return Pos2::new(
+                        (work.right() - card_w - 24.0).max(work.left()),
+                        work.top() + 12.0,
+                    );
+                }
+                default_card_pos(ppp, card_w)
+            })
         });
 
         let now_secs = ctx.input(|i| i.time);
@@ -167,7 +174,11 @@ impl GameAccelApp {
         let viewport = egui::ViewportBuilder::default()
             .with_title(FLOATING_CARD_TITLE)
             .with_decorations(false)
-            .with_always_on_top()
+            .with_window_level(if cfg!(target_os = "macos") && !always_on_top {
+                egui::WindowLevel::Normal
+            } else {
+                egui::WindowLevel::AlwaysOnTop
+            })
             .with_taskbar(false)
             .with_resizable(false)
             .with_inner_size([card_w, CARD_H])
@@ -352,7 +363,7 @@ impl GameAccelApp {
         // before the move and is stale (e.g. still the tucked position), so don't persist it.
         let mut moved_this_frame = false;
         if !fs_hidden {
-            if self.cfg.floating_pill_edge_hide {
+            if cfg!(target_os = "windows") && self.cfg.floating_pill_edge_hide {
                 let want_tuck = !is_hovered
                     && !is_dragging
                     && !self.floating_menu_open
@@ -552,11 +563,14 @@ impl GameAccelApp {
                             picked = Some(CardMenuAction::ToggleTopmost);
                             close_menu = true;
                         }
-                        if menu_row(ui, "贴边自动隐藏", Some(edge_hide), false, p).clicked() {
+                        if cfg!(target_os = "windows")
+                            && menu_row(ui, "贴边自动隐藏", Some(edge_hide), false, p).clicked()
+                        {
                             picked = Some(CardMenuAction::ToggleEdgeHide);
                             close_menu = true;
                         }
-                        if menu_row(ui, "全屏时自动隐藏", Some(fs_hide), false, p).clicked()
+                        if cfg!(target_os = "windows")
+                            && menu_row(ui, "全屏时自动隐藏", Some(fs_hide), false, p).clicked()
                         {
                             picked = Some(CardMenuAction::ToggleFullscreenHide);
                             close_menu = true;

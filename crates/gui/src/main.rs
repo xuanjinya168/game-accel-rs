@@ -684,6 +684,7 @@ impl eframe::App for GameAccelApp {
                     let paint_radius = if native_dwm_round { 0u8 } else { radius };
 
                     // Enable native 8-direction edge & corner drag resizing on frameless window
+                    #[cfg(not(target_os = "macos"))]
                     if !is_maximized {
                         handle_frameless_resize(ctx, total_rect);
                     }
@@ -793,6 +794,7 @@ impl eframe::App for GameAccelApp {
 /// 8-direction edge & corner drag resizing for the frameless window.
 /// Grab zones sit strictly inside the outer margins (`6px` edges, `12px` corners) so
 /// they never steal clicks from any inner button or control.
+#[cfg(not(target_os = "macos"))]
 fn handle_frameless_resize(ctx: &egui::Context, rect: egui::Rect) {
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
         return;

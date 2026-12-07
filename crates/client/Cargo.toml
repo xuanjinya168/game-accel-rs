@@ -27,7 +27,6 @@ webpki-roots.workspace = true
 core-foundation = "0.10"
 libc = "0.2"
 nix = { version = "0.31", features = ["socket", "uio"] }
-ring.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
