@@ -5,6 +5,10 @@ pub mod error;
 pub(crate) mod http_proxy;
 #[cfg(target_os = "macos")]
 pub mod macos_network;
+#[cfg(all(not(target_os = "macos"), test))]
+mod macos_network {
+    pub(crate) mod resident;
+}
 pub mod netwatch;
 pub(crate) mod quic;
 pub mod relay;

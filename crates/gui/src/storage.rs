@@ -139,6 +139,9 @@ impl Default for AppConfig {
             route_mode: RouteMode::default(),
             domestic_node_id: None,
             custom_rules: Vec::new(),
+            #[cfg(target_os = "macos")]
+            tray_style: TrayStyle::Menu,
+            #[cfg(not(target_os = "macos"))]
             tray_style: TrayStyle::default(),
             show_floating_pill: false,
             floating_pill_light: PillLightStyle::default(),
@@ -229,6 +232,12 @@ pub fn load_config() -> AppConfig {
             cfg.active_node_id = cfg.nodes[0].id.clone();
         }
         cfg.ensure_default_admin_server();
+        // The custom tray panel cannot see clicks outside its viewport on macOS.
+        #[cfg(target_os = "macos")]
+        if cfg.tray_style == TrayStyle::Panel {
+            cfg.tray_style = TrayStyle::Menu;
+            save_config(&cfg);
+        }
         return cfg;
     }
 
@@ -268,6 +277,9 @@ pub fn load_config() -> AppConfig {
             route_mode: RouteMode::default(),
             domestic_node_id: None,
             custom_rules: Vec::new(),
+            #[cfg(target_os = "macos")]
+            tray_style: TrayStyle::Menu,
+            #[cfg(not(target_os = "macos"))]
             tray_style: TrayStyle::default(),
             show_floating_pill: false,
             floating_pill_light: PillLightStyle::default(),

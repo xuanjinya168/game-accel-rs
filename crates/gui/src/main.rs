@@ -87,6 +87,32 @@ enum AsyncEvent {
         result: Result<Vec<NodeProfile>, String>,
     },
     Admin(AdminEvent),
+    /// Result of probing the macOS resident network helper.
+    #[cfg(target_os = "macos")]
+    ResidentStatus {
+        installed: bool,
+        running: bool,
+    },
+    /// Result of installing or removing the macOS resident network helper.
+    #[cfg(target_os = "macos")]
+    ResidentDone {
+        install: bool,
+        result: Result<(), String>,
+    },
+}
+
+/// Install state of the macOS resident privileged helper, shown in Settings.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResidentServiceUi {
+    /// Not probed yet this session.
+    Unknown,
+    /// A probe is in flight.
+    Pending,
+    /// Probe finished. `installed` is the registration plist, `running` the live socket.
+    Ready { installed: bool, running: bool },
+    /// An install or uninstall authorization is in progress.
+    Busy,
 }
 
 pub(crate) struct NodeEditorState {
@@ -148,6 +174,9 @@ pub(crate) struct GameAccelApp {
     pub(crate) log_filter: LogFilter,
     pub(crate) log_search: String,
     pub(crate) is_admin: bool,
+    /// macOS resident privileged-helper state for the settings row.
+    #[cfg(target_os = "macos")]
+    pub(crate) resident_service: ResidentServiceUi,
     pub(crate) last_error: Option<String>,
     pub(crate) toast: Option<(String, Instant)>,
     pub(crate) reconnect: ReconnectPolicy,
@@ -293,6 +322,8 @@ impl GameAccelApp {
             log_filter: LogFilter::All,
             log_search: String::new(),
             is_admin,
+            #[cfg(target_os = "macos")]
+            resident_service: ResidentServiceUi::Unknown,
             last_error: None,
             toast: None,
             reconnect: ReconnectPolicy::default(),
@@ -599,6 +630,15 @@ impl eframe::App for GameAccelApp {
         }
 
         self.poll_async(ctx);
+        // A press delivered to this viewport landed on the main window, not the popup.
+        // AppKit dismisses a native status-item menu on that click; these custom viewports do not.
+        #[cfg(target_os = "macos")]
+        if (self.tray_popover_open || self.floating_menu_open)
+            && ctx.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+        {
+            self.close_tray_popover();
+            self.close_floating_menu();
+        }
         if !cfg!(target_os = "macos") {
             self.tick_updater(ctx);
         }
@@ -683,7 +723,11 @@ impl eframe::App for GameAccelApp {
                     );
                     let paint_radius = if native_dwm_round { 0u8 } else { radius };
 
-                    // Enable native 8-direction edge & corner drag resizing on frameless window
+                    // winit 0.30's `drag_resize_window` is unsupported on macOS (it only logs
+                    // `NotSupported`). Clash Verge keeps the native title bar there so AppKit
+                    // resizes the window; this frameless shell cannot, so the dead resize
+                    // gesture is omitted instead of showing a cursor that does nothing.
+                    #[cfg(not(target_os = "macos"))]
                     if !is_maximized {
                         handle_frameless_resize(ctx, total_rect);
                     }
@@ -791,6 +835,7 @@ impl eframe::App for GameAccelApp {
 }
 
 /// 8-direction edge & corner drag resizing for the frameless window.
+#[cfg(not(target_os = "macos"))]
 /// Grab zones sit strictly inside the outer margins (`6px` edges, `12px` corners) so
 /// they never steal clicks from any inner button or control.
 fn handle_frameless_resize(ctx: &egui::Context, rect: egui::Rect) {
@@ -914,14 +959,29 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let mut args = std::env::args();
-        if args.nth(1).as_deref() == Some("--macos-network-helper") {
-            let result = (|| {
+        let handled = match args.nth(1).as_deref() {
+            Some("--macos-network-helper") => Some((|| {
                 use anyhow::Context;
                 let path = args.next().context("缺少网络助手套接字")?;
                 let uid = args.next().context("缺少网络助手用户")?.parse()?;
                 let pid = args.next().context("缺少网络助手进程")?.parse()?;
                 client::macos_network::run_helper(std::path::Path::new(&path), uid, pid)
-            })();
+            })()),
+            Some("--macos-network-service") => Some((|| {
+                use anyhow::Context;
+                let path = args.next().context("缺少常驻网络服务套接字")?;
+                client::macos_network::run_resident(std::path::Path::new(&path))
+            })()),
+            Some("--macos-network-restore") => Some(client::macos_network::run_restore()),
+            Some("--macos-network-service-install") => {
+                Some(client::macos_network::install_resident_service())
+            }
+            Some("--macos-network-service-uninstall") => {
+                Some(client::macos_network::uninstall_resident_service())
+            }
+            _ => None,
+        };
+        if let Some(result) = handled {
             if let Err(error) = result {
                 eprintln!("{error:#}");
                 std::process::exit(1);

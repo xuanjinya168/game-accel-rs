@@ -755,6 +755,28 @@ impl GameAccelApp {
                         }
                     }
                 }
+                #[cfg(target_os = "macos")]
+                AsyncEvent::ResidentStatus { installed, running } => {
+                    self.resident_service = crate::ResidentServiceUi::Ready { installed, running };
+                }
+                #[cfg(target_os = "macos")]
+                AsyncEvent::ResidentDone { install, result } => {
+                    let verb = if install { "安装" } else { "卸载" };
+                    match result {
+                        Ok(()) => {
+                            let msg = format!("常驻网络助手已{verb}");
+                            self.push_log(msg.clone());
+                            self.show_toast(msg);
+                        }
+                        Err(e) => {
+                            self.push_log(format!("常驻网络助手{verb}失败: {e}"));
+                            self.show_toast(format!("常驻网络助手{verb}失败"));
+                        }
+                    }
+                    // Re-probe either way: a cancelled authorization leaves the previous state.
+                    self.resident_service = crate::ResidentServiceUi::Unknown;
+                    self.request_resident_status();
+                }
                 AsyncEvent::Admin(aev) => match aev {
                     AdminEvent::LoginResult { server_id, result } => {
                         self.admin.busy = false;
@@ -1156,6 +1178,49 @@ enum ConnErrorAction {
 
 fn should_surface_stale_conn_error(err: &client::ConnectError) -> bool {
     err.is_network_cleanup()
+}
+
+#[cfg(target_os = "macos")]
+impl GameAccelApp {
+    /// Probe the resident helper once per session; further calls wait for the result.
+    pub(crate) fn request_resident_status(&mut self) {
+        if !matches!(self.resident_service, crate::ResidentServiceUi::Unknown) {
+            return;
+        }
+        self.resident_service = crate::ResidentServiceUi::Pending;
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let (installed, running) = client::macos_network::resident_service_status().await;
+            let _ = tx.send(AsyncEvent::ResidentStatus { installed, running });
+        });
+    }
+
+    /// Install the resident helper when absent, remove it when present. The authorization dialog
+    /// blocks, so it runs off the UI thread.
+    pub(crate) fn toggle_resident_service(&mut self) {
+        let crate::ResidentServiceUi::Ready { installed, .. } = self.resident_service else {
+            return;
+        };
+        let install = !installed;
+        self.resident_service = crate::ResidentServiceUi::Busy;
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                if install {
+                    client::macos_network::install_resident_service()
+                } else {
+                    client::macos_network::uninstall_resident_service()
+                }
+            })
+            .await;
+            let result = match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("{e:#}")),
+                Err(e) => Err(format!("常驻网络助手任务异常中止: {e}")),
+            };
+            let _ = tx.send(AsyncEvent::ResidentDone { install, result });
+        });
+    }
 }
 
 fn decide_conn_error_action(

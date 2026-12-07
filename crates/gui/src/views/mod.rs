@@ -231,7 +231,12 @@ impl GameAccelApp {
                         p.text_secondary
                     },
                 );
-                if c_resp.on_hover_text("最小化到系统托盘").clicked() {
+                let close_tip = if cfg!(target_os = "macos") {
+                    "退出"
+                } else {
+                    "最小化到系统托盘"
+                };
+                if c_resp.on_hover_text(close_tip).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 

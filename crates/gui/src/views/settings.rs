@@ -1,6 +1,8 @@
 use crate::icons;
 use crate::logger;
-use crate::storage::{PillLightStyle, TrayStyle, config_dir, save_config};
+#[cfg(not(target_os = "macos"))]
+use crate::storage::TrayStyle;
+use crate::storage::{PillLightStyle, config_dir, save_config};
 use crate::theme::{FONT_BODY, FONT_SM, FONT_XS, ThemeMode, ThemePalette, apply_theme};
 use crate::widgets::{
     aligned_row, card_frame, elide_text, hairline_divider, pill, primary_btn, segmented_control,
@@ -64,6 +66,13 @@ impl GameAccelApp {
                     });
                 });
             });
+            if listen_reachable_from_lan(&self.cfg.listen_addr) {
+                ui.label(
+                    RichText::new("当前地址不是本机回环，同一局域网的设备也能连上这个端口")
+                        .size(FONT_SM)
+                        .color(p.warn_text),
+                );
+            }
 
             hairline_divider(ui, p);
 
@@ -126,6 +135,53 @@ impl GameAccelApp {
                     }
                 }
             });
+
+            // The resident helper removes the password prompt on every later connect. Probing and
+            // (un)installing talk to launchd, so both happen off the UI thread.
+            #[cfg(target_os = "macos")]
+            {
+                hairline_divider(ui, p);
+                self.request_resident_status();
+                let (status_txt, action, enabled) = match self.resident_service {
+                    crate::ResidentServiceUi::Ready {
+                        installed: true,
+                        running: true,
+                    } => ("已安装并运行（开启加速免重复授权）", "卸载", true),
+                    crate::ResidentServiceUi::Ready {
+                        installed: true,
+                        running: false,
+                    } => ("已安装，等待服务启动", "卸载", true),
+                    crate::ResidentServiceUi::Ready {
+                        installed: false, ..
+                    } => ("未安装（每次开启加速需系统授权）", "安装", true),
+                    crate::ResidentServiceUi::Busy => ("正在等待系统授权…", "请稍候", false),
+                    crate::ResidentServiceUi::Unknown | crate::ResidentServiceUi::Pending => {
+                        ("正在检测常驻网络助手…", "请稍候", false)
+                    }
+                };
+                aligned_row(ui, 34.0, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new("常驻网络助手")
+                            .size(FONT_BODY)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(RichText::new(status_txt).size(FONT_SM).color(p.text_muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            let btn = if action == "安装" {
+                                primary_btn(ui, action, p)
+                            } else {
+                                soft_btn(ui, action, p)
+                            };
+                            if btn.clicked() {
+                                self.toggle_resident_service();
+                            }
+                        });
+                    });
+                });
+            }
         });
 
         ui.add_space(12.0);
@@ -180,6 +236,13 @@ impl GameAccelApp {
                         .color(p.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    #[cfg(target_os = "macos")]
+                    ui.label(
+                        RichText::new("系统原生菜单")
+                            .size(FONT_SM)
+                            .color(p.text_muted),
+                    );
+                    #[cfg(not(target_os = "macos"))]
                     if let Some(style) = segmented_control(
                         ui,
                         "set_tray_seg",
@@ -503,4 +566,10 @@ impl GameAccelApp {
                 });
             });
     }
+}
+
+fn listen_reachable_from_lan(addr: &str) -> bool {
+    addr.trim()
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|sock| !sock.ip().is_loopback())
 }

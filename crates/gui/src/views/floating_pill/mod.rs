@@ -25,6 +25,10 @@ const CARD_H: f32 = 44.0;
 const CARD_RADIUS: f32 = 8.0;
 
 const MENU_W: f32 = 166.0;
+// Two Win32-only rows (edge tuck, fullscreen hide) are absent on macOS.
+#[cfg(target_os = "macos")]
+const MENU_H: f32 = 176.0;
+#[cfg(not(target_os = "macos"))]
 const MENU_H: f32 = 236.0;
 const MENU_RADIUS: f32 = 8.0;
 
@@ -55,7 +59,9 @@ impl GameAccelApp {
 
 enum CardMenuAction {
     ToggleTopmost,
+    #[cfg(not(target_os = "macos"))]
     ToggleFullscreenHide,
+    #[cfg(not(target_os = "macos"))]
     ToggleEdgeHide,
     ToggleLock,
     ToggleConnect,
@@ -439,7 +445,9 @@ impl GameAccelApp {
         let mut picked: Option<CardMenuAction> = None;
 
         let topmost = self.cfg.floating_pill_always_on_top;
+        #[cfg(not(target_os = "macos"))]
         let fs_hide = self.cfg.floating_pill_hide_fullscreen;
+        #[cfg(not(target_os = "macos"))]
         let edge_hide = self.cfg.floating_pill_edge_hide;
         let locked = self.cfg.floating_pill_locked;
         let conn_label = match self.state {
@@ -552,10 +560,12 @@ impl GameAccelApp {
                             picked = Some(CardMenuAction::ToggleTopmost);
                             close_menu = true;
                         }
+                        #[cfg(not(target_os = "macos"))]
                         if menu_row(ui, "贴边自动隐藏", Some(edge_hide), false, p).clicked() {
                             picked = Some(CardMenuAction::ToggleEdgeHide);
                             close_menu = true;
                         }
+                        #[cfg(not(target_os = "macos"))]
                         if menu_row(ui, "全屏时自动隐藏", Some(fs_hide), false, p).clicked()
                         {
                             picked = Some(CardMenuAction::ToggleFullscreenHide);
@@ -610,6 +620,7 @@ impl GameAccelApp {
                     save_config(&self.cfg);
                     self.floating_pill_raise_frames = 4;
                 }
+                #[cfg(not(target_os = "macos"))]
                 CardMenuAction::ToggleFullscreenHide => {
                     self.cfg.floating_pill_hide_fullscreen =
                         !self.cfg.floating_pill_hide_fullscreen;
@@ -618,6 +629,7 @@ impl GameAccelApp {
                     }
                     save_config(&self.cfg);
                 }
+                #[cfg(not(target_os = "macos"))]
                 CardMenuAction::ToggleEdgeHide => {
                     self.cfg.floating_pill_edge_hide = !self.cfg.floating_pill_edge_hide;
                     save_config(&self.cfg);

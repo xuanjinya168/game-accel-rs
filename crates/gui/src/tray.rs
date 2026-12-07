@@ -1035,10 +1035,16 @@ fn clamp_top_bar_popover(
     monitor_size: Option<egui::Vec2>,
 ) -> Pos2 {
     let margin = 12.0_f32;
-    let top_min = 32.0_f32;
+    // Clears a notch menu bar (~37pt). A normal menu bar is 24pt.
+    let top_min = 40.0_f32;
     let mut x = (cursor_x - pop_w * 0.5).max(margin);
     let mut y = (cursor_y + 12.0).max(top_min);
-    if let Some(mon) = monitor_size {
+    // `monitor_size` is the main window's monitor, while the status item lives on the
+    // menu-bar display. Clamping to the wrong screen pulls the panel off the icon.
+    if let Some(mon) = monitor_size
+        && (0.0..=mon.x).contains(&cursor_x)
+        && (0.0..=mon.y).contains(&cursor_y)
+    {
         let max_x = (mon.x - pop_w - margin).max(margin);
         let max_y = (mon.y - pop_h - margin).max(top_min);
         x = x.clamp(margin, max_x);
@@ -1290,5 +1296,17 @@ mod tests {
             "must stay inside right monitor edge, got {}",
             pos.x
         );
+    }
+
+    #[test]
+    fn macos_popover_is_not_pulled_onto_a_different_monitor() {
+        // Cursor is on a display to the right of the main window's 1440-wide monitor.
+        let pos = clamp_top_bar_popover(2200.0, 14.0, 328.0, 420.0, Some(Vec2::new(1440.0, 900.0)));
+        assert!(
+            pos.x > 1440.0,
+            "must stay by the status item, got {}",
+            pos.x
+        );
+        assert!(pos.y >= 40.0);
     }
 }

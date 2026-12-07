@@ -311,7 +311,11 @@ pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
     #[cfg(target_os = "macos")]
-    let mono_candidates = ["/System/Library/Fonts/Monaco.ttf"];
+    let mono_candidates = [
+        "/System/Library/Fonts/Monaco.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+    ];
     // Real tabular monospace font first for IP:port columns, speeds, RTTs, and log timestamps
     #[cfg(not(target_os = "macos"))]
     let mono_candidates = [
@@ -319,6 +323,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\CascadiaMono.ttf",
         r"C:\Windows\Fonts\lucon.ttf",
     ];
+    let mut mono_loaded = false;
     for path in mono_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut mono_data = FontData::from_owned(bytes);
@@ -334,12 +339,18 @@ pub fn configure_fonts(ctx: &egui::Context) {
                 .entry(FontFamily::Monospace)
                 .or_default()
                 .insert(0, "system_mono".to_owned());
+            mono_loaded = true;
             break;
         }
     }
 
     #[cfg(target_os = "macos")]
-    let cn_candidates = ["/System/Library/Fonts/Hiragino Sans GB.ttc"];
+    let cn_candidates = [
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+    ];
     // CJK font for UI copy and monospace fallback.
     #[cfg(not(target_os = "macos"))]
     let cn_candidates = [
@@ -347,6 +358,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
     ];
+    let mut cn_loaded = false;
     for path in cn_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut prop_data = FontData::from_owned(bytes.clone());
@@ -371,8 +383,18 @@ pub fn configure_fonts(ctx: &egui::Context) {
                 .entry(FontFamily::Monospace)
                 .or_default()
                 .push("cn_font_mono".to_owned());
+            cn_loaded = true;
             break;
         }
+    }
+
+    // egui's bundled `default_fonts` contain no CJK, so a missing system font renders every
+    // Chinese label as a tofu box. Say so instead of failing silently.
+    if !cn_loaded {
+        crate::logger::log_line("WARN", "未找到可用的中文字体，界面中文可能显示为方框");
+    }
+    if !mono_loaded {
+        crate::logger::log_line("WARN", "未找到系统等宽字体，数字与地址回退到内置字体");
     }
 
     ctx.set_fonts(fonts);

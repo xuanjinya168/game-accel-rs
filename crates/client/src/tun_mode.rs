@@ -38,6 +38,12 @@ const TUN_NAME: &str = "GameAccel";
 const TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 2);
 #[cfg(target_os = "windows")]
 const TUN_GW: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 1);
+// Broadcast address of the TUN subnet, dropped as non-unicast. The macOS utun is
+// `198.18.1.1/30` (broadcast `.3`); reusing the Windows `10.0.88.255` there would drop a
+// legitimate LAN host while letting the real utun broadcast through.
+#[cfg(target_os = "macos")]
+const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(198, 18, 1, 3);
+#[cfg(not(target_os = "macos"))]
 const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 255);
 #[cfg(not(target_os = "macos"))]
 const TUN_PREFIX: u8 = 24;
