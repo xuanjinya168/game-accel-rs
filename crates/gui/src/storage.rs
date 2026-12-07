@@ -116,6 +116,16 @@ pub struct AppConfig {
     /// Automatically check GitHub Releases for a newer version.
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
+    /// Launch GameAccel automatically at user login.
+    #[serde(default)]
+    pub auto_launch: bool,
+    /// Automatically start acceleration when launched via `--autostart`.
+    #[serde(default)]
+    pub auto_connect_on_start: bool,
+    /// Periodically verify OS system proxy settings while connected in SystemProxy mode and
+    /// re-apply them if overwritten by another application.
+    #[serde(default)]
+    pub proxy_guard: bool,
 }
 
 impl Default for AppConfig {
@@ -151,6 +161,9 @@ impl Default for AppConfig {
             floating_pill_edge_hide: false,
             floating_pill_locked: false,
             auto_check_update: true,
+            auto_launch: false,
+            auto_connect_on_start: false,
+            proxy_guard: false,
         }
     }
 }
@@ -289,6 +302,9 @@ pub fn load_config() -> AppConfig {
             floating_pill_edge_hide: false,
             floating_pill_locked: false,
             auto_check_update: true,
+            auto_launch: false,
+            auto_connect_on_start: false,
+            proxy_guard: false,
         };
         save_config(&migrated);
         return migrated;

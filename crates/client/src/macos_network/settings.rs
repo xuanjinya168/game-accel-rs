@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 type Ref = *const c_void;
-type Dictionary = CFDictionary<CFString, CFType>;
+pub(super) type Dictionary = CFDictionary<CFString, CFType>;
 
 #[link(name = "SystemConfiguration", kind = "framework")]
 unsafe extern "C" {
@@ -146,10 +146,12 @@ impl Preferences {
         }
         let service = owned(service, "无法读取 macOS 网络服务")?;
         let proxy = CFString::new("Proxies");
-        Ok(Some(owned(
-            unsafe { SCNetworkServiceCopyProtocol(service.as_CFTypeRef(), proxy.as_CFTypeRef()) },
-            "当前 macOS 网络服务不支持系统代理",
-        )?))
+        let protocol =
+            unsafe { SCNetworkServiceCopyProtocol(service.as_CFTypeRef(), proxy.as_CFTypeRef()) };
+        if protocol.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(owned(protocol, "当前 macOS 网络服务不支持系统代理")?))
     }
 
     fn set_proxy(&self, proxy: &CFType, config: &Dictionary) -> Result<()> {
@@ -268,7 +270,7 @@ fn proxy_settings(listen: SocketAddr, before: &Dictionary) -> Dictionary {
     applied.to_immutable()
 }
 
-fn proxy_is_effective(applied: &Dictionary) -> bool {
+pub(super) fn proxy_is_effective(applied: &Dictionary) -> bool {
     let current = unsafe { SCDynamicStoreCopyProxies(ptr::null()) };
     if current.is_null() {
         return false;
@@ -343,11 +345,11 @@ impl State {
         self.root.join("routes.json")
     }
 
-    pub(super) fn enable_proxy(&self, service: &str, listen: SocketAddr) -> Result<()> {
+    pub(super) fn enable_proxy(&self, service: &str, listen: SocketAddr) -> Result<Dictionary> {
         let preferences = Preferences::lock()?;
         let proxy = preferences
             .proxy_for_service(service)?
-            .context("活跃的 macOS 网络服务已变更")?;
+            .context("活跃的 macOS 网络服务已变更或不支持系统代理")?;
         let before = configuration(&proxy);
         let applied = proxy_settings(listen, &before);
         let new = merge_proxy(&before, &before, &applied, false);
@@ -374,7 +376,23 @@ impl State {
         if result.is_err() {
             self.restore_proxy()?;
         }
-        result
+        result.map(|()| applied)
+    }
+
+    /// Re-apply our proxy fields when an external tool overwrote them while the session is active.
+    pub(super) fn ensure_proxy_applied(&self, service: &str, applied: &Dictionary) -> Result<()> {
+        if proxy_is_effective(applied) {
+            return Ok(());
+        }
+        let preferences = Preferences::lock()?;
+        if let Some(proxy) = preferences.proxy_for_service(service)? {
+            let current = configuration(&proxy);
+            let merged = merge_proxy(&current, &current, applied, false);
+            if merged != current {
+                preferences.set_proxy(&proxy, &merged)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn restore_proxy(&self) -> Result<()> {

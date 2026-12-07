@@ -24,13 +24,20 @@ use tokio::sync::watch;
 #[derive(Debug, Clone, Copy)]
 pub enum Mode {
     Tun,
-    SystemProxy,
+    SystemProxy { guard: bool },
 }
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Tun { servers: Vec<IpAddr>, mtu: u16 },
-    SystemProxy { listen: SocketAddr },
+    Tun {
+        servers: Vec<IpAddr>,
+        mtu: u16,
+    },
+    SystemProxy {
+        listen: SocketAddr,
+        #[serde(default)]
+        guard: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -365,8 +372,9 @@ pub(crate) async fn acquire(
         return Ok(None);
     }
     let request = match mode {
-        Mode::SystemProxy => Request::SystemProxy {
+        Mode::SystemProxy { guard } => Request::SystemProxy {
             listen: normalize_system_proxy_listen(listen)?,
+            guard,
         },
         Mode::Tun => {
             tokio::task::spawn_blocking(physical_interfaces).await??;
@@ -796,17 +804,18 @@ fn run_privileged(socket: &mut UnixStream, request: Request) -> Result<()> {
                 }),
             )?;
             send_device(socket, &tun.device)?;
-            wait_for_stop(socket, &service, Some(&name));
+            wait_for_stop(socket, &service, Some(&name), None);
             tun.finish()?;
         }
-        Request::SystemProxy { listen } => {
+        Request::SystemProxy { listen, guard } => {
             ensure!(
                 listen.ip().is_loopback() && listen.port() != 0,
                 "无效的系统代理地址"
             );
-            state.enable_proxy(&service, listen)?;
-            let run =
-                send_frame(socket, &Reply::Proxy).map(|()| wait_for_stop(socket, &service, None));
+            let applied = state.enable_proxy(&service, listen)?;
+            let proxy_guard = guard.then_some((&state, &applied));
+            let run = send_frame(socket, &Reply::Proxy)
+                .map(|()| wait_for_stop(socket, &service, None, proxy_guard));
             let restored = state.restore_proxy();
             run.and(restored)?;
         }
@@ -814,9 +823,15 @@ fn run_privileged(socket: &mut UnixStream, request: Request) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_stop(socket: &mut UnixStream, service: &str, tun: Option<&str>) {
+fn wait_for_stop(
+    socket: &mut UnixStream,
+    service: &str,
+    tun: Option<&str>,
+    proxy_guard: Option<(&settings::State, &settings::Dictionary)>,
+) {
     let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
     let mut byte = [0];
+    let mut guard_ticks: u8 = 0;
     loop {
         match socket.read(&mut byte) {
             Err(e)
@@ -835,11 +850,21 @@ fn wait_for_stop(socket: &mut UnixStream, service: &str, tun: Option<&str>) {
                 {
                     break;
                 }
+                if let Some((state, applied)) = proxy_guard {
+                    guard_ticks = guard_ticks.wrapping_add(1);
+                    // Check every ~10s (5 x 2s timeout ticks) and re-apply synchronously on the
+                    // same thread that later runs `restore_proxy`, eliminating any restore race.
+                    if guard_ticks.is_multiple_of(5) {
+                        let _ = state.ensure_proxy_applied(service, applied);
+                    }
+                }
             }
             _ => break,
         }
     }
 }
+
+const ROUTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn route(args: &[&str]) -> Result<String> {
     #[cfg(test)]
@@ -852,13 +877,66 @@ fn route(args: &[&str]) -> Result<String> {
             "unit tests require a mock for route mutations"
         );
     }
-    let result = Command::new("/sbin/route")
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new("/sbin/route")
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
         .context("无法运行 macOS route")?;
-    parse_route_output(args, result)
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + ROUTE_COMMAND_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+            } else {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            let _ = stdout_task.join();
+            let _ = stderr_task.join();
+            bail!(
+                "macOS route {} 执行超时（超过 {} 秒）",
+                args.join(" "),
+                ROUTE_COMMAND_TIMEOUT.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = stdout_task.join().unwrap_or_default();
+    let stderr = stderr_task.join().unwrap_or_default();
+    parse_route_output(
+        args,
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        },
+    )
 }
 
 fn parse_route_output(args: &[&str], result: std::process::Output) -> Result<String> {
@@ -1632,6 +1710,7 @@ mod tests {
                 &mut client,
                 &Request::SystemProxy {
                     listen: "127.0.0.1:1080".parse().unwrap(),
+                    guard: false,
                 },
             )
             .unwrap();

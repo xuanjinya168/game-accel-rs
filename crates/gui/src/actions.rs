@@ -205,7 +205,7 @@ impl GameAccelApp {
             match mode {
                 ProxyMode::SystemProxy => {
                     let listen = self.cfg.listen_addr.trim().to_string();
-                    match sys_proxy::enable_system_proxy(&listen) {
+                    match sys_proxy::enable_system_proxy(&listen, self.cfg.proxy_guard) {
                         Ok(()) => {
                             self.sys_proxy_flag.store(true, Ordering::SeqCst);
                             self.push_log(format!("已热切换为系统代理模式: {listen}"));
@@ -319,7 +319,7 @@ impl GameAccelApp {
         self.state = ConnState::Connecting;
 
         if !cfg!(target_os = "macos") && self.cfg.proxy_mode == ProxyMode::SystemProxy {
-            match sys_proxy::enable_system_proxy(&listen.to_string()) {
+            match sys_proxy::enable_system_proxy(&listen.to_string(), self.cfg.proxy_guard) {
                 Ok(()) => {
                     if !self.sys_proxy_flag.swap(true, Ordering::SeqCst) {
                         self.push_log(format!("已开启 Windows 系统代理: {listen}"));
@@ -384,7 +384,9 @@ impl GameAccelApp {
         #[cfg(target_os = "macos")]
         let macos_mode = match self.cfg.proxy_mode {
             ProxyMode::Tun => Some(client::macos_network::Mode::Tun),
-            ProxyMode::SystemProxy => Some(client::macos_network::Mode::SystemProxy),
+            ProxyMode::SystemProxy => Some(client::macos_network::Mode::SystemProxy {
+                guard: self.cfg.proxy_guard,
+            }),
             ProxyMode::Manual => None,
         };
 
@@ -430,6 +432,22 @@ impl GameAccelApp {
                 }
             }
         }
+    }
+
+    pub(crate) fn toggle_auto_launch(&mut self, enabled: bool, ctx: &egui::Context) {
+        if self.auto_launch_busy {
+            return;
+        }
+        self.auto_launch_busy = true;
+        let is_admin = self.is_admin;
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let result =
+                crate::autostart::set_auto_launch(enabled, is_admin).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AsyncEvent::AutoLaunchDone { enabled, result });
+            ctx.request_repaint();
+        });
     }
 
     pub(crate) fn probe_single_node(&mut self, node: NodeProfile) {
@@ -717,6 +735,39 @@ impl GameAccelApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 },
+                AsyncEvent::SingleInstanceWake { auto_connect } => {
+                    self.window_hidden_to_tray = false;
+                    self.close_tray_popover();
+                    crate::tray::wake_window(ctx);
+                    if self.cfg.show_floating_pill {
+                        self.floating_pill_raise_frames = 8;
+                    }
+                    if auto_connect && self.state == ConnState::Disconnected {
+                        self.start_connect();
+                    }
+                }
+                AsyncEvent::AutoLaunchSynced(registered) => {
+                    if self.cfg.auto_launch != registered {
+                        self.cfg.auto_launch = registered;
+                        save_config(&self.cfg);
+                    }
+                }
+                AsyncEvent::AutoLaunchDone { enabled, result } => {
+                    self.auto_launch_busy = false;
+                    match result {
+                        Ok(note) => {
+                            self.cfg.auto_launch = enabled;
+                            save_config(&self.cfg);
+                            self.push_log(note);
+                            self.show_toast(note);
+                        }
+                        Err(err) => {
+                            self.cfg.auto_launch = !enabled;
+                            self.push_log(format!("开机自启设置失败: {err}"));
+                            self.show_toast(format!("开机自启设置失败: {err}"));
+                        }
+                    }
+                }
                 AsyncEvent::ProbeResult { node_id, result } => match result {
                     Ok(ms) => {
                         self.probes.insert(node_id, ProbeState::Ok(ms));
@@ -1028,6 +1079,7 @@ impl GameAccelApp {
         match crate::updater::launch_installer(installer, self.is_admin) {
             Ok(()) => {
                 logger::log_line("INFO", "已启动新版本安装程序，退出当前版本以完成升级");
+                self.single_instance.take();
                 self.really_quit = true;
                 std::thread::spawn(|| {
                     // Leave a moment for async teardown (routes / proxy) before exiting.
@@ -1048,9 +1100,15 @@ impl GameAccelApp {
     /// elevated instance has actually been started, so cancelling UAC changes nothing.
     pub(crate) fn restart_as_admin(&mut self, auto_connect: bool) {
         save_config(&self.cfg);
-        match relaunch_as_admin(if auto_connect { "--connect" } else { "" }) {
+        let args = if auto_connect {
+            "--replace-instance --connect"
+        } else {
+            "--replace-instance"
+        };
+        match relaunch_as_admin(args) {
             Ok(()) => {
                 logger::log_line("INFO", "已以管理员身份启动新实例，当前实例退出");
+                self.single_instance.take();
                 if self.state != ConnState::Disconnected {
                     self.stop_connect();
                 }

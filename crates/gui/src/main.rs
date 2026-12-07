@@ -4,9 +4,13 @@ mod actions;
 mod admin;
 mod admin_actions;
 mod admin_view;
+mod autostart;
 mod icons;
 mod logger;
+#[cfg(any(target_os = "macos", test))]
+mod macos_launch_guard;
 mod reconnect;
+mod single_instance;
 mod storage;
 mod sys_proxy;
 mod theme;
@@ -78,6 +82,14 @@ enum AsyncEvent {
     /// The client session ended without an error (tunnel dropped or user stop).
     ConnEnded(u64),
     Tray(TrayCmd),
+    SingleInstanceWake {
+        auto_connect: bool,
+    },
+    AutoLaunchSynced(bool),
+    AutoLaunchDone {
+        enabled: bool,
+        result: Result<&'static str, String>,
+    },
     ProbeResult {
         node_id: String,
         result: Result<u64, String>,
@@ -171,6 +183,7 @@ pub(crate) struct GameAccelApp {
     pub(crate) log_filter: LogFilter,
     pub(crate) log_search: String,
     pub(crate) is_admin: bool,
+    pub(crate) auto_launch_busy: bool,
     /// macOS resident privileged-helper state for the settings row.
     #[cfg(target_os = "macos")]
     pub(crate) resident_service: ResidentServiceUi,
@@ -208,6 +221,7 @@ pub(crate) struct GameAccelApp {
 
     // System tray & floating popover
     pub(crate) tray: Option<TrayHandle>,
+    pub(crate) single_instance: Option<single_instance::InstanceGuard>,
     pub(crate) window_hidden_to_tray: bool,
     pub(crate) tray_popover_open: bool,
     pub(crate) tray_popover_pos: Pos2,
@@ -254,7 +268,11 @@ pub(crate) struct GameAccelApp {
 }
 
 impl GameAccelApp {
-    fn new(cc: &eframe::CreationContext<'_>, rt: Arc<tokio::runtime::Runtime>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        rt: Arc<tokio::runtime::Runtime>,
+        instance_guard: single_instance::InstanceGuard,
+    ) -> Self {
         configure_fonts(&cc.egui_ctx);
         let cfg = load_config();
         let palette = ThemePalette::from_mode(cfg.theme_mode);
@@ -291,6 +309,23 @@ impl GameAccelApp {
             },
         );
 
+        let wake_ctx = cc.egui_ctx.clone();
+        let wake_tx = event_tx.clone();
+        instance_guard.attach(move |cmd| {
+            tray::wake_window(&wake_ctx);
+            let _ = wake_tx.send(AsyncEvent::SingleInstanceWake {
+                auto_connect: matches!(cmd, single_instance::WakeCommand::ShowAndConnect),
+            });
+        });
+
+        let sync_tx = event_tx.clone();
+        let sync_ctx = cc.egui_ctx.clone();
+        rt.spawn_blocking(move || {
+            let registered = autostart::is_auto_launch_registered();
+            let _ = sync_tx.send(AsyncEvent::AutoLaunchSynced(registered));
+            sync_ctx.request_repaint();
+        });
+
         let default_admin_user = cfg
             .active_admin_server()
             .map(|s| s.username.clone())
@@ -319,6 +354,7 @@ impl GameAccelApp {
             log_filter: LogFilter::All,
             log_search: String::new(),
             is_admin,
+            auto_launch_busy: false,
             #[cfg(target_os = "macos")]
             resident_service: ResidentServiceUi::Unknown,
             last_error: None,
@@ -338,6 +374,7 @@ impl GameAccelApp {
             sub_loading: false,
             admin: admin_state,
             tray,
+            single_instance: Some(instance_guard),
             window_hidden_to_tray: false,
             tray_popover_open: false,
             tray_popover_pos: Pos2::new(800.0, 300.0),
@@ -378,6 +415,7 @@ impl GameAccelApp {
         });
         // Started by `restart_as_admin(auto_connect = true)`: bring TUN up once the previous
         // instance has finished releasing the listener / system proxy.
+        let launched_via_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
         if is_admin
             && app.cfg.proxy_mode == storage::ProxyMode::Tun
             && std::env::args().any(|a| a == "--connect")
@@ -385,6 +423,16 @@ impl GameAccelApp {
             app.state = ConnState::Connecting;
             app.pending_mode_reconnect = Some(Instant::now() + Duration::from_millis(1200));
             app.push_log("已以管理员身份重启，正在自动开启 TUN 加速...");
+        } else if launched_via_autostart
+            && app.cfg.auto_connect_on_start
+            && app.cfg.active_node().is_some()
+            && (cfg!(target_os = "macos")
+                || app.cfg.proxy_mode != storage::ProxyMode::Tun
+                || is_admin)
+        {
+            app.state = ConnState::Connecting;
+            app.pending_mode_reconnect = Some(Instant::now() + Duration::from_millis(800));
+            app.push_log("开机自启：正在自动开启加速...");
         } else if !cfg!(target_os = "macos")
             && !is_admin
             && app.cfg.proxy_mode == storage::ProxyMode::Tun
@@ -671,6 +719,7 @@ impl eframe::App for GameAccelApp {
         } else if self.state != ConnState::Disconnected
             || any_probing
             || resident_busy
+            || self.auto_launch_busy
             || self.sub_loading
             || self.admin.busy
             || (self.active_tab == NavTab::Admin && self.admin.session_cookie.is_some())
@@ -995,6 +1044,26 @@ fn main() -> eframe::Result<()> {
         }
     }
     logger::init_logger();
+    #[cfg(target_os = "macos")]
+    if macos_launch_guard::enforce_before_initialization()
+        == macos_launch_guard::LaunchDisposition::Exit
+    {
+        return Ok(());
+    }
+    let cli_connect = std::env::args().any(|a| a == "--connect");
+    let replace_instance = std::env::args().any(|a| a == "--replace-instance");
+    let wake_cmd = if cli_connect {
+        single_instance::WakeCommand::ShowAndConnect
+    } else {
+        single_instance::WakeCommand::Show
+    };
+    let instance_guard = match single_instance::acquire(wake_cmd, replace_instance) {
+        single_instance::AcquireOutcome::Primary(guard) => guard,
+        single_instance::AcquireOutcome::NotifiedExisting => {
+            logger::log_line("INFO", "已有 GameAccel 实例正在运行，已唤醒主窗口");
+            return Ok(());
+        }
+    };
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1035,10 +1104,16 @@ fn main() -> eframe::Result<()> {
 
     #[cfg(target_os = "macos")]
     let shutdown_runtime = rt.clone();
+    let mut instance_guard = Some(instance_guard);
     let res = eframe::run_native(
         "GameAccel",
         options,
-        Box::new(move |cc| Ok(Box::new(GameAccelApp::new(cc, rt.clone())))),
+        Box::new(move |cc| {
+            let guard = instance_guard
+                .take()
+                .expect("eframe app creator runs at most once");
+            Ok(Box::new(GameAccelApp::new(cc, rt.clone(), guard)))
+        }),
     );
     if let Err(e) = &res {
         logger::log_line("ERROR", &format!("eframe 异常退出: {e}"));

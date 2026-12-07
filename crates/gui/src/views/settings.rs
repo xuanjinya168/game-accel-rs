@@ -107,6 +107,46 @@ impl GameAccelApp {
             aligned_row(ui, 34.0, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
+                    RichText::new("系统代理防覆写守护")
+                        .size(FONT_BODY)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                let hint = "系统代理模式下定期核对设置，防止被其他程序改走或清空";
+                let max_hint_w = (ui.available_width() - 60.0).max(80.0);
+                let shown_hint = elide_text(ui, hint, FontId::proportional(FONT_SM), max_hint_w);
+                ui.label(RichText::new(shown_hint).size(FONT_SM).color(p.text_muted))
+                    .on_hover_text(hint);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icons::pill_toggle(ui, &mut self.cfg.proxy_guard, p).changed() {
+                        save_config(&self.cfg);
+                        if !cfg!(target_os = "macos")
+                            && self.state != ConnState::Disconnected
+                            && self.cfg.proxy_mode == crate::storage::ProxyMode::SystemProxy
+                        {
+                            crate::sys_proxy::set_proxy_guard(
+                                &self.cfg.listen_addr,
+                                self.cfg.proxy_guard,
+                            );
+                        }
+                        self.show_toast(if self.cfg.proxy_guard {
+                            if cfg!(target_os = "macos") && self.state != ConnState::Disconnected {
+                                "已开启系统代理守护（重新连接后生效）"
+                            } else {
+                                "已开启系统代理防覆写守护"
+                            }
+                        } else {
+                            "已关闭系统代理防覆写守护"
+                        });
+                    }
+                });
+            });
+
+            hairline_divider(ui, p);
+
+            aligned_row(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
                     RichText::new("运行权限")
                         .size(FONT_BODY)
                         .strong()
@@ -380,7 +420,75 @@ impl GameAccelApp {
 
             hairline_divider(ui, p);
 
-            // 2.4 Server Admin Sidebar Toggle
+            // 2.4 Login Auto-Launch + Progressive Auto-Connect sub-option
+            aligned_row(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("开机自动启动")
+                        .size(FONT_BODY)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                let hint = if cfg!(target_os = "macos") {
+                    "登录桌面后自动运行（LaunchAgent，免密码）"
+                } else if self.is_admin {
+                    "管理员计划任务（开机免 UAC 直接支持 TUN）"
+                } else {
+                    "普通用户登录自启（管理员重启后可升级为免 UAC）"
+                };
+                let max_hint_w = (ui.available_width() - 60.0).max(80.0);
+                let shown_hint = elide_text(ui, hint, FontId::proportional(FONT_SM), max_hint_w);
+                ui.label(RichText::new(shown_hint).size(FONT_SM).color(p.text_muted))
+                    .on_hover_text(hint);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!self.auto_launch_busy, |ui| {
+                        let mut desired = self.cfg.auto_launch;
+                        if icons::pill_toggle(ui, &mut desired, p).changed() {
+                            self.toggle_auto_launch(desired, ctx);
+                        }
+                    });
+                });
+            });
+
+            if self.cfg.auto_launch {
+                aligned_row(ui, 32.0, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(6.0);
+                    let (br, _) =
+                        ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
+                    let s = egui::Stroke::new(1.25_f32, p.border_strong);
+                    let x0 = br.left() + 2.0;
+                    let cy = br.center().y;
+                    ui.painter().line_segment(
+                        [egui::Pos2::new(x0, br.top() + 1.0), egui::Pos2::new(x0, cy)],
+                        s,
+                    );
+                    ui.painter().line_segment(
+                        [egui::Pos2::new(x0, cy), egui::Pos2::new(br.right(), cy)],
+                        s,
+                    );
+                    ui.label(
+                        RichText::new("自启时自动开启加速")
+                            .size(FONT_SM)
+                            .color(p.text_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::pill_toggle(ui, &mut self.cfg.auto_connect_on_start, p).changed()
+                        {
+                            save_config(&self.cfg);
+                            self.show_toast(if self.cfg.auto_connect_on_start {
+                                "开机自启后将自动开启加速"
+                            } else {
+                                "已关闭自启后自动加速"
+                            });
+                        }
+                    });
+                });
+            }
+
+            hairline_divider(ui, p);
+
+            // 2.5 Server Admin Sidebar Toggle
             aligned_row(ui, 34.0, |ui| {
                 ui.label(
                     RichText::new("显示服务端管理")

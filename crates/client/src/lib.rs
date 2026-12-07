@@ -326,7 +326,7 @@ async fn run_client(
 
     // New macOS handshakes and DNS must wait until old TUN routes have been withdrawn.
     #[cfg(target_os = "macos")]
-    if matches!(macos_mode, Some(macos_network::Mode::SystemProxy)) {
+    if matches!(macos_mode, Some(macos_network::Mode::SystemProxy { .. })) {
         macos_network::validate_system_proxy_bind_ip(opts.listen.ip()).map_err(|error| {
             ConnectError::NetworkControl {
                 detail: format!("{error:#}"),
@@ -572,7 +572,7 @@ async fn run_client(
         else {
             return Ok(());
         };
-        if matches!(mode, macos_network::Mode::SystemProxy) {
+        if matches!(mode, macos_network::Mode::SystemProxy { .. }) {
             let proxy_addr =
                 macos_network::normalize_system_proxy_listen(local_listen).unwrap_or(local_listen);
             emit(format!("已开启 macOS 系统代理：{proxy_addr}"));
