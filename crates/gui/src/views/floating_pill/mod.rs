@@ -11,7 +11,7 @@ use crate::tray::{
     PopupRect, PopupStage, any_mouse_button_down, hide_popup_window, is_popup_dismissed,
     prepare_popup_window, reveal_popup_window, wake_window,
 };
-use crate::widgets::{galley_center_y, hairline_divider};
+use crate::widgets::{galley_center_y, galley_center_y_at, hairline_divider};
 use crate::{ConnState, GameAccelApp, NavTab};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, PointerButton, Pos2, Sense, Stroke,
@@ -336,19 +336,11 @@ impl GameAccelApp {
                         };
 
                         draw_arrow(painter, Pos2::new(arrow_x, up_y), true, up_tint);
-                        let up_ty = if up_galley.mesh_bounds.is_positive() {
-                            up_y - up_galley.mesh_bounds.center().y
-                        } else {
-                            up_y - up_galley.size().y * 0.5
-                        };
+                        let up_ty = galley_center_y_at(up_y, &up_galley);
                         painter.galley(Pos2::new(text_x, up_ty), up_galley, up_tint);
 
                         draw_arrow(painter, Pos2::new(arrow_x, down_y), false, down_tint);
-                        let down_ty = if down_galley.mesh_bounds.is_positive() {
-                            down_y - down_galley.mesh_bounds.center().y
-                        } else {
-                            down_y - down_galley.size().y * 0.5
-                        };
+                        let down_ty = galley_center_y_at(down_y, &down_galley);
                         painter.galley(Pos2::new(text_x, down_ty), down_galley, down_tint);
                     });
             },

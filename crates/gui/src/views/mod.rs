@@ -9,7 +9,7 @@ pub(crate) mod tray_popover;
 use crate::icons;
 use crate::storage::save_config;
 use crate::theme::{FONT_XS, ThemeMode, ThemePalette, apply_theme, font_bold};
-use crate::widgets::{aligned_row, draw_status_pill, galley_center_y};
+use crate::widgets::{aligned_row, draw_status_pill, galley_center_y, galley_center_y_at};
 use crate::{APP_VERSION, ConnState, GameAccelApp, NavTab};
 use eframe::egui::{
     self, Align, CornerRadius, FontId, Layout, PointerButton, Pos2, RichText, Sense, Stroke, Vec2,
@@ -136,11 +136,7 @@ impl GameAccelApp {
         };
         let galley = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font, fg));
         let label_cy = rect.bottom() - 10.5;
-        let label_y = if galley.mesh_bounds.is_positive() {
-            label_cy - galley.mesh_bounds.center().y
-        } else {
-            label_cy - galley.size().y * 0.5
-        };
+        let label_y = galley_center_y_at(label_cy, &galley);
         painter.galley(
             Pos2::new(rect.center().x - galley.size().x * 0.5, label_y),
             galley,

@@ -207,15 +207,60 @@ pub fn segmented_control<T: Copy + PartialEq>(
     picked
 }
 
+/// 用真实字形墨水边界（`mesh_bounds`）而不是字体行框高度，把单行文字的光学中线对齐到 `cy`，
+/// 避免中文或混排文字在按钮、胶囊和指标条里偏上或偏下。
+#[inline]
+pub(crate) fn galley_center_y_at(cy: f32, galley: &egui::Galley) -> f32 {
+    if galley.mesh_bounds.is_positive() {
+        cy - galley.mesh_bounds.center().y
+    } else {
+        cy - galley.size().y * 0.5
+    }
+}
+
 /// 用真实字形墨水边界（`mesh_bounds`）而不是字体行框高度，给单行文字做光学垂直居中，
 /// 避免中文在按钮或胶囊里高出 1.5 到 2 像素。
 #[inline]
 pub(crate) fn galley_center_y(rect: egui::Rect, galley: &egui::Galley) -> f32 {
-    if galley.mesh_bounds.is_positive() {
-        rect.center().y - galley.mesh_bounds.center().y
-    } else {
-        rect.center().y - galley.size().y * 0.5
-    }
+    galley_center_y_at(rect.center().y, galley)
+}
+
+/// 绘制单行文字，使其实际渲染墨水在垂直方向严格以 `pos.y` 为中心，
+/// 水平方向按 `halign`（左对齐 / 居中 / 右对齐）锚定到 `pos.x`。
+pub(crate) fn paint_text_optical_y(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    pos: Pos2,
+    halign: Align,
+    text: impl Into<String>,
+    font: FontId,
+    color: Color32,
+) {
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.into(), font, color));
+    let x = match halign {
+        Align::Min => pos.x,
+        Align::Center => pos.x - galley.size().x * 0.5,
+        Align::Max => pos.x - galley.size().x,
+    };
+    let y = galley_center_y_at(pos.y, &galley);
+    painter.galley(Pos2::new(x, y), galley, color);
+}
+
+pub(crate) fn primary_btn_width(ui: &egui::Ui, text: &str) -> f32 {
+    let galley =
+        ui.fonts(|f| f.layout_no_wrap(text.to_string(), font_bold(FONT_SM), Color32::WHITE));
+    (galley.size().x + 26.0).max(76.0)
+}
+
+pub(crate) fn soft_btn_width(ui: &egui::Ui, text: &str) -> f32 {
+    let galley = ui.fonts(|f| {
+        f.layout_no_wrap(
+            text.to_string(),
+            FontId::proportional(FONT_SM),
+            Color32::WHITE,
+        )
+    });
+    (galley.size().x + 24.0).max(56.0)
 }
 
 /// 统一的主色陶土按钮（各处的悬停和按下反馈一致）。
@@ -773,17 +818,21 @@ fn draw_idle_chart_grid(
             [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],
             Stroke::new(1.0_f32, grid_col),
         );
-        painter.text(
+        paint_text_optical_y(
+            ui,
+            painter,
             Pos2::new(inner.left() - 6.0, y),
-            egui::Align2::RIGHT_CENTER,
+            Align::Max,
             *lbl,
             FontId::monospace(FONT_XS),
             p.text_muted.gamma_multiply(0.75),
         );
     }
-    painter.text(
+    paint_text_optical_y(
+        ui,
+        painter,
         inner.center(),
-        egui::Align2::CENTER_CENTER,
+        Align::Center,
         hint,
         FontId::proportional(FONT_SM),
         p.text_muted,
@@ -847,9 +896,11 @@ pub fn draw_rtt_sparkline(
             [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],
             Stroke::new(1.0_f32, grid_col),
         );
-        painter.text(
+        paint_text_optical_y(
+            ui,
+            &painter,
             Pos2::new(inner.left() - 6.0, y),
-            egui::Align2::RIGHT_CENTER,
+            Align::Max,
             lbl,
             FontId::monospace(FONT_XS),
             p.text_muted,
@@ -982,9 +1033,11 @@ pub fn draw_traffic_sparkline(
             [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],
             Stroke::new(1.0_f32, grid_col),
         );
-        painter.text(
+        paint_text_optical_y(
+            ui,
+            &painter,
             Pos2::new(inner.left() - 6.0, y),
-            egui::Align2::RIGHT_CENTER,
+            Align::Max,
             lbl,
             FontId::monospace(FONT_XS),
             p.text_muted,

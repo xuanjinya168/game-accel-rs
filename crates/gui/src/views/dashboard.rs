@@ -6,8 +6,8 @@ use crate::storage::{ProxyMode, RouteMode, format_bytes, format_speed};
 use crate::theme::{FONT_SM, FONT_TITLE, FONT_XS, ThemePalette, font_bold, font_mono_bold};
 use crate::widgets::{
     aligned_row, bento_card_exact, chip_btn, draw_hero_action_button, draw_rtt_sparkline,
-    draw_traffic_sparkline, elide_text, galley_center_y, hairline_divider, lerp_color, rtt_color,
-    segmented_control,
+    draw_traffic_sparkline, elide_text, galley_center_y, galley_center_y_at, hairline_divider,
+    lerp_color, paint_text_optical_y, rtt_color, segmented_control,
 };
 use crate::{ChartMode, ConnState, GameAccelApp, NavTab, ProbeState};
 use eframe::egui::{
@@ -493,15 +493,17 @@ impl GameAccelApp {
                     }
                     let pad_x = if i == 0 { 0.0 } else { 10.0 };
                     let max_cell_w = (col_w - pad_x - 4.0).max(32.0);
-                    painter.text(
+                    paint_text_optical_y(
+                        ui,
+                        painter,
                         Pos2::new(cell_rect.left() + pad_x, cell_rect.top() + 7.5),
-                        egui::Align2::LEFT_CENTER,
+                        Align::Min,
                         *title,
                         FontId::proportional(11.5),
                         p.text_muted,
                     );
                     // Proportional 14.5px for CJK/mixed labels (`TCP 复用`, `0.5% 双发`) so they
-                    // 和 17px Consolas 数字指标的光学高度、字重对齐干净。
+                    // 和 17px 等宽数字指标的光学高度、字重对齐干净；按真实墨水中线对齐到同一水平线。
                     let has_cjk = val.chars().any(|c| c as u32 > 0x2E7F);
                     let val_font = if has_cjk {
                         font_bold(14.5)
@@ -509,9 +511,11 @@ impl GameAccelApp {
                         font_mono_bold(17.0)
                     };
                     let shown_val = elide_text(ui, val, val_font.clone(), max_cell_w);
-                    painter.text(
+                    paint_text_optical_y(
+                        ui,
+                        painter,
                         Pos2::new(cell_rect.left() + pad_x, cell_rect.bottom() - 10.0),
-                        egui::Align2::LEFT_CENTER,
+                        Align::Min,
                         shown_val,
                         val_font,
                         *val_col,
@@ -626,11 +630,7 @@ impl GameAccelApp {
                                                 3.0,
                                                 dot_col,
                                             );
-                                            let ty = if galley.mesh_bounds.is_positive() {
-                                                cy - galley.mesh_bounds.center().y
-                                            } else {
-                                                cy - galley.size().y * 0.5
-                                            };
+                                            let ty = galley_center_y_at(cy, &galley);
                                             ui.painter().galley(
                                                 Pos2::new(r.left() + 11.0, ty),
                                                 galley,
@@ -1094,7 +1094,9 @@ impl GameAccelApp {
                         Vec2::new(ui.available_width(), list_avail_h),
                         Layout::top_down(Align::Center),
                         |ui| {
-                            ui.add_space((list_avail_h * 0.5 - 24.0).max(4.0));
+                            let row_h = ui.fonts(|f| f.row_height(&FontId::proportional(FONT_XS)));
+                            let block_h = row_h + ui.spacing().item_spacing.y + 6.0 + 26.0;
+                            ui.add_space(((list_avail_h - block_h) * 0.5).max(4.0));
                             ui.label(
                                 RichText::new("尚未添加加速线路")
                                     .size(FONT_XS)

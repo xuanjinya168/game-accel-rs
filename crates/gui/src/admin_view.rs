@@ -4,8 +4,8 @@ use crate::storage::{AdminServerProfile, format_bytes, save_config};
 use crate::theme::{FONT_BODY, FONT_SM, FONT_SUB, FONT_TITLE, FONT_XS, ThemePalette};
 use crate::widgets::{
     accent_chip_btn, aligned_row, card_frame, chip_btn, dropdown_chip_btn, elide_text,
-    galley_center_y, hairline_divider, modal_dialog, pill, primary_btn, segmented_control,
-    soft_btn, styled_input, styled_search_input,
+    galley_center_y, hairline_divider, modal_dialog, paint_text_optical_y, pill, primary_btn,
+    segmented_control, soft_btn, styled_input, styled_search_input,
 };
 use crate::{ConnState, GameAccelApp};
 use chrono::Local;
@@ -874,9 +874,11 @@ impl GameAccelApp {
 
                                 // 第 1 列：时间（月-日 时:分:秒）
                                 let short_time = r.time.get(5..).unwrap_or(&r.time);
-                                painter.text(
+                                paint_text_optical_y(
+                                    ui,
+                                    painter,
                                     Pos2::new(x + 2.0, cy),
-                                    egui::Align2::LEFT_CENTER,
+                                    Align::Min,
                                     short_time,
                                     FontId::monospace(FONT_XS),
                                     p.text_muted,
@@ -890,9 +892,11 @@ impl GameAccelApp {
                                     FontId::proportional(FONT_SM),
                                     w_user - 2.0,
                                 );
-                                painter.text(
+                                paint_text_optical_y(
+                                    ui,
+                                    painter,
                                     Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
+                                    Align::Min,
                                     user_txt,
                                     FontId::proportional(FONT_SM),
                                     p.text_primary,
@@ -922,16 +926,20 @@ impl GameAccelApp {
                                     FontId::monospace(10.5),
                                     w_domain - 4.0,
                                 );
-                                painter.text(
+                                paint_text_optical_y(
+                                    ui,
+                                    painter,
                                     Pos2::new(x, row_rect.top() + 10.0),
-                                    egui::Align2::LEFT_CENTER,
+                                    Align::Min,
                                     dom_txt,
                                     FontId::proportional(FONT_SM),
                                     p.text_primary,
                                 );
-                                painter.text(
+                                paint_text_optical_y(
+                                    ui,
+                                    painter,
                                     Pos2::new(x, row_rect.bottom() - 8.5),
-                                    egui::Align2::LEFT_CENTER,
+                                    Align::Min,
                                     tgt_txt,
                                     FontId::monospace(10.5),
                                     p.text_muted,
@@ -945,9 +953,11 @@ impl GameAccelApp {
                                     FontId::monospace(FONT_XS),
                                     w_ip - 2.0,
                                 );
-                                painter.text(
+                                paint_text_optical_y(
+                                    ui,
+                                    painter,
                                     Pos2::new(x, cy),
-                                    egui::Align2::LEFT_CENTER,
+                                    Align::Min,
                                     ip_txt,
                                     FontId::monospace(FONT_XS),
                                     p.text_secondary,
@@ -970,16 +980,20 @@ impl GameAccelApp {
                                 } else {
                                     format!("{}ms", r.duration_ms)
                                 };
-                                painter.text(
+                                paint_text_optical_y(
+                                    ui,
+                                    painter,
                                     Pos2::new(x, row_rect.top() + 10.0),
-                                    egui::Align2::LEFT_CENTER,
+                                    Align::Min,
                                     io_top,
                                     FontId::monospace(10.5),
                                     p.text_secondary,
                                 );
-                                painter.text(
+                                paint_text_optical_y(
+                                    ui,
+                                    painter,
                                     Pos2::new(x, row_rect.bottom() - 8.5),
-                                    egui::Align2::LEFT_CENTER,
+                                    Align::Min,
                                     dur_str,
                                     FontId::monospace(10.5),
                                     p.text_muted,
@@ -1497,9 +1511,11 @@ impl GameAccelApp {
 
 fn table_header_cell(ui: &mut egui::Ui, text: &str, width: f32, p: ThemePalette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
-    ui.painter().text(
+    paint_text_optical_y(
+        ui,
+        ui.painter(),
         Pos2::new(rect.left(), rect.center().y),
-        egui::Align2::LEFT_CENTER,
+        Align::Min,
         text,
         FontId::proportional(FONT_XS),
         p.text_muted,

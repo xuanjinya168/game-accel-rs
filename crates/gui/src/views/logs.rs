@@ -1,5 +1,7 @@
 use crate::theme::{FONT_SM, ThemePalette};
-use crate::widgets::{accent_chip_btn, aligned_row, card_frame, chip_btn, styled_search_input};
+use crate::widgets::{
+    accent_chip_btn, aligned_row, card_frame, chip_btn, paint_text_optical_y, styled_search_input,
+};
 use crate::{GameAccelApp, LogFilter};
 use eframe::egui::{self, Align, FontId, Layout, ScrollArea};
 
@@ -69,18 +71,23 @@ impl GameAccelApp {
                 .collect();
 
             if filtered.is_empty() {
-                ui.allocate_ui_with_layout(
+                let (empty_rect, _) = ui.allocate_exact_size(
                     egui::Vec2::new(ui.available_width(), avail_h),
-                    Layout::top_down(Align::Center),
-                    |ui| {
-                        ui.add_space((avail_h * 0.5 - 12.0).max(16.0));
-                        let hint = if self.logs.is_empty() {
-                            "暂无运行日志"
-                        } else {
-                            "未找到匹配的日志条目"
-                        };
-                        ui.label(egui::RichText::new(hint).size(FONT_SM).color(p.text_muted));
-                    },
+                    egui::Sense::hover(),
+                );
+                let hint = if self.logs.is_empty() {
+                    "暂无运行日志"
+                } else {
+                    "未找到匹配的日志条目"
+                };
+                paint_text_optical_y(
+                    ui,
+                    ui.painter(),
+                    empty_rect.center(),
+                    Align::Center,
+                    hint,
+                    FontId::proportional(FONT_SM),
+                    p.text_muted,
                 );
             } else {
                 ScrollArea::vertical()

@@ -3,7 +3,7 @@ use crate::storage::save_config;
 use crate::theme::{FONT_BODY, FONT_SM, FONT_SUB, FONT_XS, ThemePalette};
 use crate::widgets::{
     accent_chip_btn, aligned_row, card_frame, chip_btn, elide_text, galley_center_y, modal_dialog,
-    pill, primary_btn, soft_btn, styled_input, styled_multiline,
+    pill, primary_btn, primary_btn_width, soft_btn, soft_btn_width, styled_input, styled_multiline,
 };
 use crate::{ConnState, GameAccelApp, NodeEditorState, ProbeState};
 use chrono::Local;
@@ -408,7 +408,9 @@ impl GameAccelApp {
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        let total_btn_w = 192.0;
+                        let total_btn_w = soft_btn_width(ui, "导入链接")
+                            + ui.spacing().item_spacing.x
+                            + primary_btn_width(ui, "+ 新建节点");
                         let pad = ((ui.available_width() - total_btn_w) * 0.5).max(0.0);
                         ui.add_space(pad);
                         if soft_btn(ui, "导入链接", p).clicked() {

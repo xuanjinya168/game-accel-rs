@@ -7,8 +7,8 @@ use crate::tray::{
     prepare_popup_window, reveal_popup_window, wake_window,
 };
 use crate::widgets::{
-    accent_chip_btn, aligned_row, chip_btn, elide_text, galley_center_y, hairline_divider, pill,
-    rtt_color, segmented_control, styled_input_exact,
+    accent_chip_btn, aligned_row, chip_btn, elide_text, galley_center_y, hairline_divider,
+    paint_text_optical_y, pill, rtt_color, segmented_control, styled_input_exact,
 };
 use crate::{ConnState, GameAccelApp, NavTab, ProbeState};
 use eframe::egui::{
@@ -591,17 +591,19 @@ impl GameAccelApp {
                                         ui.spacing_mut().item_spacing.y = 5.0;
 
                                         if self.cfg.nodes.is_empty() {
-                                            aligned_row(ui, 42.0, |ui| {
-                                                ui.vertical_centered(|ui| {
-                                                    ui.label(
-                                                        RichText::new(
-                                                            "暂无节点，打开主界面导入或新建",
-                                                        )
-                                                        .size(FONT_SM)
-                                                        .color(p.text_muted),
-                                                    );
-                                                });
-                                            });
+                                            let (empty_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 42.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_text_optical_y(
+                                                ui,
+                                                ui.painter(),
+                                                empty_rect.center(),
+                                                Align::Center,
+                                                "暂无节点，打开主界面导入或新建",
+                                                FontId::proportional(FONT_SM),
+                                                p.text_muted,
+                                            );
                                         } else {
                                             for node in &self.cfg.nodes {
                                                 if !filter_q.is_empty()

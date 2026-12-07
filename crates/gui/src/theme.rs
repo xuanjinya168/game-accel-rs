@@ -306,93 +306,311 @@ pub fn build_app_icon() -> egui::IconData {
     build_brand_icon(1.0)
 }
 
-pub fn configure_fonts(ctx: &egui::Context) {
+const MONO_PROBE_SAMPLE: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.:/-+%";
+const MONO_CALIB_SAMPLE: &str = "0123456789ABCDEF";
+const CN_PROBE_SAMPLE: &str = "连接总览加速节点分流日志设置";
+const CN_MONO_CALIB_SAMPLE: &str = "主国内不限测速超时";
+const CALIB_FONT_SIZE: f32 = 32.0;
+const CALIB_PPP: f32 = 2.0;
+const CALIB_STEP: f32 = 0.25;
+const CALIB_MAX_ABS: f32 = 0.25;
+
+/// 用 `epaint` 真实解析并光栅化样例字形，验证候选字体文件：
+/// 1. 不会在 `ab_glyph` 解析或 `units_per_em` 校验时触发 panic；
+/// 2. 独立包含 `sample` 的全部字形（不依赖内置回退字体）；
+/// 3. 确实能光栅化出可见墨水轮廓（排除空字形/纯位图字体）。
+fn validate_font_candidate(bytes: Vec<u8>, sample: &str) -> Result<Vec<u8>, String> {
+    let font_data = Arc::new(FontData::from_owned(bytes));
+    let probe_data = Arc::clone(&font_data);
+    let sample_owned = sample.to_owned();
+
+    let probe_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mut defs = FontDefinitions::empty();
+        defs.font_data.insert("probe".to_owned(), probe_data);
+        defs.families
+            .insert(FontFamily::Proportional, vec!["probe".to_owned()]);
+
+        let mut fonts = egui::epaint::text::FontsImpl::new(CALIB_PPP, 1024, defs);
+        let font_id = FontId::new(CALIB_FONT_SIZE, FontFamily::Proportional);
+        if !fonts.has_glyphs(&font_id, &sample_owned) {
+            return Err("缺少必需字形".to_owned());
+        }
+        let job =
+            egui::text::LayoutJob::simple(sample_owned, font_id, Color32::WHITE, f32::INFINITY);
+        let galley = egui::epaint::text::layout(&mut fonts, Arc::new(job));
+        if !galley.mesh_bounds.is_positive() || galley.mesh_bounds.height() < 8.0 {
+            return Err("字形未能光栅化出有效轮廓".to_owned());
+        }
+        Ok(())
+    }));
+
+    match probe_res {
+        Ok(Ok(())) => {
+            let owned = Arc::into_inner(font_data)
+                .expect("probe FontsImpl has already been dropped")
+                .font
+                .into_owned();
+            Ok(owned)
+        }
+        Ok(Err(reason)) => Err(reason),
+        Err(_) => Err("ab_glyph 解析失败".to_owned()),
+    }
+}
+
+/// 测量单行样例文本在 `epaint` 中的行框中心 (`galley.rect.center().y`) 与
+/// 实际渲染墨水中心 (`galley.mesh_bounds.center().y`)。
+fn measure_row_and_ink_center(
+    defs: FontDefinitions,
+    family: FontFamily,
+    sample: &str,
+) -> Option<(f32, f32)> {
+    let mut fonts = egui::epaint::text::FontsImpl::new(CALIB_PPP, 1024, defs);
+    let job = egui::text::LayoutJob::simple(
+        sample.to_owned(),
+        FontId::new(CALIB_FONT_SIZE, family),
+        Color32::WHITE,
+        f32::INFINITY,
+    );
+    let galley = egui::epaint::text::layout(&mut fonts, Arc::new(job));
+    if galley.mesh_bounds.is_positive() {
+        Some((galley.rect.center().y, galley.mesh_bounds.center().y))
+    } else {
+        None
+    }
+}
+
+/// 通过 `epaint` 实测字形墨水中心与行框中心的偏差，自动计算 `y_offset_factor`：
+/// 让不同操作系统、不同字体族的字形都落在行框正中，不再把 Windows 的
+/// `consola.ttf` / `msyh.ttc` 经验偏移量硬套到 macOS 字体上。
+fn calibrate_y_offset_factor(
+    mut build_defs: impl FnMut(f32) -> FontDefinitions,
+    family: FontFamily,
+    sample: &str,
+) -> f32 {
+    let Some((row_cy, ink_cy_0)) =
+        measure_row_and_ink_center(build_defs(0.0), family.clone(), sample)
+    else {
+        return 0.0;
+    };
+    let Some((_, ink_cy_step)) = measure_row_and_ink_center(build_defs(CALIB_STEP), family, sample)
+    else {
+        return 0.0;
+    };
+    let slope = (ink_cy_step - ink_cy_0) / CALIB_STEP;
+    if slope.abs() < 1.0 {
+        return 0.0;
+    }
+    ((row_cy - ink_cy_0) / slope).clamp(-CALIB_MAX_ABS, CALIB_MAX_ABS)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FontSetupReport {
+    pub mono_path: Option<&'static str>,
+    pub cn_path: Option<&'static str>,
+    pub mono_y_offset_factor: f32,
+    pub prop_cn_y_offset_factor: f32,
+    pub mono_cn_y_offset_factor: f32,
+}
+
+pub(crate) fn build_font_definitions() -> (FontDefinitions, FontSetupReport) {
     let mut fonts = FontDefinitions::default();
 
     #[cfg(target_os = "macos")]
-    let mono_candidates = [
-        "/System/Library/Fonts/Monaco.ttf",
+    let mono_candidates: &[&'static str] = &[
         "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Monaco.ttf",
         "/System/Library/Fonts/Supplemental/Courier New.ttf",
     ];
     // 先用真正的等宽数字字体，给 IP:port 列、速度、RTT 和日志时间戳用
     #[cfg(not(target_os = "macos"))]
-    let mono_candidates = [
+    let mono_candidates: &[&'static str] = &[
         r"C:\Windows\Fonts\consola.ttf",
         r"C:\Windows\Fonts\CascadiaMono.ttf",
         r"C:\Windows\Fonts\lucon.ttf",
     ];
-    let mut mono_loaded = false;
-    for path in mono_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut mono_data = FontData::from_owned(bytes);
-            // 把 Consolas 的 ASCII 和数字在行框里光学居中，并和
-            // `cn_font_mono`（微软雅黑，-0.09）对齐，这样纯等宽（`127.0.0.1:2080`、
-            // `170 ms`）和混排等宽（`主 164 ms`、`13.83 GB / 不限`）落在同一条基线上。
-            mono_data.tweak.y_offset_factor = 0.08;
-            fonts
-                .font_data
-                .insert("system_mono".to_owned(), Arc::new(mono_data));
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "system_mono".to_owned());
-            mono_loaded = true;
-            break;
+
+    let mut mono_bytes: Option<Vec<u8>> = None;
+    let mut mono_path: Option<&'static str> = None;
+    for &path in mono_candidates {
+        let Ok(raw) = std::fs::read(path) else {
+            continue;
+        };
+        match validate_font_candidate(raw, MONO_PROBE_SAMPLE) {
+            Ok(valid) => {
+                mono_bytes = Some(valid);
+                mono_path = Some(path);
+                break;
+            }
+            Err(reason) => {
+                crate::logger::log_line(
+                    "WARN",
+                    &format!("跳过不可用的等宽字体候选 {path}: {reason}"),
+                );
+            }
         }
     }
 
+    let mut mono_y_offset_factor = 0.0_f32;
+    if let Some(ref bytes) = mono_bytes {
+        mono_y_offset_factor = calibrate_y_offset_factor(
+            |factor| {
+                let mut defs = FontDefinitions::empty();
+                let mut data = FontData::from_owned(bytes.clone());
+                data.tweak.y_offset_factor = factor;
+                defs.font_data.insert("m".to_owned(), Arc::new(data));
+                defs.families
+                    .insert(FontFamily::Monospace, vec!["m".to_owned()]);
+                defs
+            },
+            FontFamily::Monospace,
+            MONO_CALIB_SAMPLE,
+        );
+
+        let mut mono_data = FontData::from_owned(bytes.clone());
+        mono_data.tweak.y_offset_factor = mono_y_offset_factor;
+        fonts
+            .font_data
+            .insert("system_mono".to_owned(), Arc::new(mono_data));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "system_mono".to_owned());
+    }
+
     #[cfg(target_os = "macos")]
-    let cn_candidates = [
+    let cn_candidates: &[&'static str] = &[
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/Supplemental/Songti.ttc",
     ];
     // 界面文案和等宽回退用的中文字体。
     #[cfg(not(target_os = "macos"))]
-    let cn_candidates = [
+    let cn_candidates: &[&'static str] = &[
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
     ];
-    let mut cn_loaded = false;
-    for path in cn_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut prop_data = FontData::from_owned(bytes.clone());
-            // 补偿 msyh.ttc 向上 0.062em 的墨水偏移，又不要把标签抬过头。
-            prop_data.tweak.y_offset_factor = -0.06;
-            fonts
-                .font_data
-                .insert("cn_font".to_owned(), Arc::new(prop_data));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "cn_font".to_owned());
 
-            let mut mono_cn = FontData::from_owned(bytes);
-            mono_cn.tweak.y_offset_factor = -0.09;
-            fonts
-                .font_data
-                .insert("cn_font_mono".to_owned(), Arc::new(mono_cn));
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("cn_font_mono".to_owned());
-            cn_loaded = true;
-            break;
-        }
+    let mut cn_path: Option<&'static str> = None;
+    let mut prop_cn_y_offset_factor = 0.0_f32;
+    let mut mono_cn_y_offset_factor = 0.0_f32;
+    for &path in cn_candidates {
+        let Ok(raw) = std::fs::read(path) else {
+            continue;
+        };
+        let bytes = match validate_font_candidate(raw, CN_PROBE_SAMPLE) {
+            Ok(valid) => valid,
+            Err(reason) => {
+                crate::logger::log_line(
+                    "WARN",
+                    &format!("跳过不可用的中文字体候选 {path}: {reason}"),
+                );
+                continue;
+            }
+        };
+
+        prop_cn_y_offset_factor = calibrate_y_offset_factor(
+            |factor| {
+                let mut defs = FontDefinitions::empty();
+                let mut data = FontData::from_owned(bytes.clone());
+                data.tweak.y_offset_factor = factor;
+                defs.font_data.insert("cn".to_owned(), Arc::new(data));
+                defs.families
+                    .insert(FontFamily::Proportional, vec!["cn".to_owned()]);
+                defs
+            },
+            FontFamily::Proportional,
+            CN_PROBE_SAMPLE,
+        );
+
+        // 在等宽字体行框 (`system_mono` 为主，中文为回退) 里单独校准中文回退偏移，
+        // 把 `epaint` 混排时的 `0.5 * (font_height - font_impl_height)` 一并纳入计算，
+        // 确保 `主 164 ms`、`国内 20 ms`、`13.83 GB / 不限` 中英文落在同一条光学中线上。
+        mono_cn_y_offset_factor = if let Some(ref m_bytes) = mono_bytes {
+            calibrate_y_offset_factor(
+                |factor| {
+                    let mut defs = FontDefinitions::empty();
+                    let mut m_data = FontData::from_owned(m_bytes.clone());
+                    m_data.tweak.y_offset_factor = mono_y_offset_factor;
+                    let mut cn_data = FontData::from_owned(bytes.clone());
+                    cn_data.tweak.y_offset_factor = factor;
+                    defs.font_data.insert("m".to_owned(), Arc::new(m_data));
+                    defs.font_data.insert("cn".to_owned(), Arc::new(cn_data));
+                    defs.families
+                        .insert(FontFamily::Monospace, vec!["m".to_owned(), "cn".to_owned()]);
+                    defs
+                },
+                FontFamily::Monospace,
+                CN_MONO_CALIB_SAMPLE,
+            )
+        } else {
+            prop_cn_y_offset_factor
+        };
+
+        let mut prop_data = FontData::from_owned(bytes.clone());
+        prop_data.tweak.y_offset_factor = prop_cn_y_offset_factor;
+        fonts
+            .font_data
+            .insert("cn_font".to_owned(), Arc::new(prop_data));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "cn_font".to_owned());
+
+        let mut mono_cn = FontData::from_owned(bytes);
+        mono_cn.tweak.y_offset_factor = mono_cn_y_offset_factor;
+        fonts
+            .font_data
+            .insert("cn_font_mono".to_owned(), Arc::new(mono_cn));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("cn_font_mono".to_owned());
+
+        cn_path = Some(path);
+        break;
     }
+
+    let report = FontSetupReport {
+        mono_path,
+        cn_path,
+        mono_y_offset_factor,
+        prop_cn_y_offset_factor,
+        mono_cn_y_offset_factor,
+    };
+    (fonts, report)
+}
+
+pub fn configure_fonts(ctx: &egui::Context) {
+    let (fonts, report) = build_font_definitions();
 
     // egui 自带的 `default_fonts` 没有中文，缺了系统字体就会把每个中文标签画成方框。
     // 说出来，不要静默失败。
-    if !cn_loaded {
+    if let Some(path) = report.cn_path {
+        crate::logger::log_line(
+            "INFO",
+            &format!(
+                "已加载中文字体: {path} (prop_y={:+.3}, mono_cn_y={:+.3})",
+                report.prop_cn_y_offset_factor, report.mono_cn_y_offset_factor
+            ),
+        );
+    } else {
         crate::logger::log_line("WARN", "未找到可用的中文字体，界面中文可能显示为方框");
     }
-    if !mono_loaded {
+    if let Some(path) = report.mono_path {
+        crate::logger::log_line(
+            "INFO",
+            &format!(
+                "已加载等宽字体: {path} (mono_y={:+.3})",
+                report.mono_y_offset_factor
+            ),
+        );
+    } else {
         crate::logger::log_line("WARN", "未找到系统等宽字体，数字与地址回退到内置字体");
     }
 
@@ -455,4 +673,141 @@ pub fn apply_theme(ctx: &egui::Context, p: ThemePalette) {
 
     style.visuals = visuals;
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_font_candidate_rejects_corrupt_bytes_without_panicking() {
+        let err = validate_font_candidate(b"not a valid ttf or ttc file".to_vec(), CN_PROBE_SAMPLE)
+            .expect_err("corrupt bytes must be rejected instead of panicking");
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn system_fonts_load_cover_ui_glyphs_and_align_optically() {
+        let (defs, report) = build_font_definitions();
+        eprintln!("font report: {report:?}");
+
+        assert!(
+            report.cn_path.is_some(),
+            "expected a valid system CJK font on this OS"
+        );
+        assert!(
+            report.mono_path.is_some(),
+            "expected a valid system monospace font on this OS"
+        );
+
+        let mut fonts = egui::epaint::text::FontsImpl::new(2.0, 2048, defs);
+
+        let ui_chars = "连接总览隧道保护中游戏分流节点设置日志自定义规则国内出口主节点\
+                        0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz\
+                        ·…›±「」→↑↓●○:/.-+%()";
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let font_id = FontId::new(FONT_BODY, family.clone());
+            let missing: Vec<char> = ui_chars
+                .chars()
+                .filter(|&c| !fonts.has_glyph(&font_id, c))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "family {family:?} missing UI glyphs: {missing:?}"
+            );
+        }
+
+        let measure = |fonts: &mut egui::epaint::text::FontsImpl,
+                       family: FontFamily,
+                       size: f32,
+                       text: &str| {
+            let job = egui::text::LayoutJob::simple(
+                text.to_owned(),
+                FontId::new(size, family),
+                Color32::WHITE,
+                f32::INFINITY,
+            );
+            let galley = egui::epaint::text::layout(fonts, Arc::new(job));
+            assert!(
+                galley.mesh_bounds.is_positive(),
+                "empty mesh_bounds for {text:?}"
+            );
+            (galley.rect, galley.mesh_bounds)
+        };
+
+        for size in [FONT_XS, FONT_SM, FONT_BODY, FONT_SUB, FONT_TITLE] {
+            let (prop_rect, prop_cn_mesh) = measure(
+                &mut fonts,
+                FontFamily::Proportional,
+                size,
+                "连接总览加速节点",
+            );
+            let prop_row_cy = prop_rect.center().y;
+            let prop_cn_cy = prop_cn_mesh.center().y;
+            let prop_err = (prop_cn_cy - prop_row_cy).abs();
+            assert!(
+                prop_err <= 1.0,
+                "Proportional CJK vertical offset too large at {size}pt: \
+                 row_cy={prop_row_cy:.2}, ink_cy={prop_cn_cy:.2}, err={prop_err:.2}"
+            );
+
+            let (mono_rect, mono_ascii_mesh) =
+                measure(&mut fonts, FontFamily::Monospace, size, "127.0.0.1:1080");
+            let mono_row_cy = mono_rect.center().y;
+            let mono_ascii_cy = mono_ascii_mesh.center().y;
+            let mono_ascii_err = (mono_ascii_cy - mono_row_cy).abs();
+            assert!(
+                mono_ascii_err <= 1.0,
+                "Monospace ASCII vertical offset too large at {size}pt: \
+                 row_cy={mono_row_cy:.2}, ink_cy={mono_ascii_cy:.2}, err={mono_ascii_err:.2}"
+            );
+
+            let (_, mono_desc_mesh) =
+                measure(&mut fonts, FontFamily::Monospace, size, "Agjpqy0123");
+            assert!(
+                mono_desc_mesh.min.y >= -1.0 && mono_desc_mesh.max.y <= mono_rect.max.y + 1.0,
+                "Monospace ascender/descender clips row box at {size}pt: \
+                 row={mono_rect:?}, mesh={mono_desc_mesh:?}"
+            );
+
+            let (_, mono_cn_mesh) = measure(
+                &mut fonts,
+                FontFamily::Monospace,
+                size,
+                "主国内不限测速超时",
+            );
+            let mono_cn_cy = mono_cn_mesh.center().y;
+            let mono_cn_err = (mono_cn_cy - mono_row_cy).abs();
+            assert!(
+                mono_cn_err <= 1.0,
+                "Monospace CJK fallback vertical offset too large at {size}pt: \
+                 row_cy={mono_row_cy:.2}, ink_cy={mono_cn_cy:.2}, err={mono_cn_err:.2}"
+            );
+
+            let mixed_step = (mono_ascii_cy - mono_cn_cy).abs();
+            assert!(
+                mixed_step <= 1.0,
+                "Monospace ASCII vs CJK vertical stair-step too large at {size}pt: \
+                 ascii_cy={mono_ascii_cy:.2}, cn_cy={mono_cn_cy:.2}, step={mixed_step:.2}"
+            );
+
+            if (size - FONT_BODY).abs() < 0.01 {
+                eprintln!(
+                    "metrics@{size}pt: prop_row=[0..{:.2}] prop_cn=[{:.2}..{:.2}] \
+                     mono_row=[0..{:.2}] mono_ascii=[{:.2}..{:.2}] mono_desc=[{:.2}..{:.2}] \
+                     mono_cn=[{:.2}..{:.2}]",
+                    prop_rect.max.y,
+                    prop_cn_mesh.min.y,
+                    prop_cn_mesh.max.y,
+                    mono_rect.max.y,
+                    mono_ascii_mesh.min.y,
+                    mono_ascii_mesh.max.y,
+                    mono_desc_mesh.min.y,
+                    mono_desc_mesh.max.y,
+                    mono_cn_mesh.min.y,
+                    mono_cn_mesh.max.y,
+                );
+            }
+        }
+    }
 }
