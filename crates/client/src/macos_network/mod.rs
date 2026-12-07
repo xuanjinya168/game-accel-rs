@@ -1,6 +1,8 @@
 mod resident;
 mod settings;
 
+pub use self::resident::ResidentServiceStatus;
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use serde::{Deserialize, Serialize};
@@ -372,24 +374,7 @@ pub(crate) async fn acquire(
         }
     };
     let (exe_str, current_digest, installed_digest) =
-        tokio::task::spawn_blocking(|| -> Result<_> {
-            let executable = std::env::current_exe()?;
-            let exe_str = executable
-                .to_str()
-                .context("应用路径不是 UTF-8")?
-                .to_owned();
-            let current_digest = file_sha256_hex(&executable)?;
-            let installed_path = Path::new(resident::HELPER_BIN_PATH);
-            let installed_digest = if fs::symlink_metadata(installed_path)
-                .is_ok_and(|meta| meta.file_type().is_file())
-            {
-                file_sha256_hex(installed_path).ok()
-            } else {
-                None
-            };
-            Ok((exe_str, current_digest, installed_digest))
-        })
-        .await??;
+        tokio::task::spawn_blocking(read_executable_digests).await??;
     let (marker_exists, socket_alive) = resident::probe_resident().await;
     if *shutdown.borrow() {
         return Ok(None);
@@ -423,7 +408,7 @@ pub(crate) async fn acquire(
             if !run_elevated_script_cancellable(script, &mut shutdown).await? {
                 return Ok(None);
             }
-            match wait_for_resident_socket(&mut shutdown, Duration::from_secs(2)).await {
+            match wait_for_resident_socket(&mut shutdown, Duration::from_secs(5)).await {
                 ResidentWait::Ready => match connect_resident_helper(&mut shutdown).await {
                     ResidentConnect::Connected(stream) => stream,
                     ResidentConnect::Cancelled => return Ok(None),
@@ -546,11 +531,15 @@ pub fn run_helper(path: &Path, uid: u32, pid: i32) -> Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request: Request = read_frame(&mut socket)?;
-    let result = run_privileged(&mut socket, request);
-    if let Err(error) = &result {
-        let _ = send_frame(&mut socket, &Reply::Error(format!("{error:#}")));
+    // `run_privileged` drops its recovery lock before returning so a queued session can
+    // acquire it immediately once the client observes `Reply::Restored`.
+    match run_privileged(&mut socket, request) {
+        Ok(()) => send_frame(&mut socket, &Reply::Restored),
+        Err(error) => {
+            let _ = send_frame(&mut socket, &Reply::Error(format!("{error:#}")));
+            Err(error)
+        }
     }
-    result
 }
 
 fn console_owner_uid() -> Result<u32> {
@@ -672,10 +661,19 @@ fn serve_resident<F, H>(
                 );
                 return;
             }
-            let _busy = BusyGuard(busy_slot);
+            let busy_guard = BusyGuard(busy_slot);
             drop(_pending);
-            if let Err(error) = handler(&mut socket, request) {
-                let _ = send_frame(&mut socket, &Reply::Error(format!("{error:#}")));
+            let result = handler(&mut socket, request);
+            // Release the exclusive busy slot before acknowledging completion so an immediate
+            // follow-up session (mode/node switch, reconnect) never races with our teardown.
+            drop(busy_guard);
+            match result {
+                Ok(()) => {
+                    let _ = send_frame(&mut socket, &Reply::Restored);
+                }
+                Err(error) => {
+                    let _ = send_frame(&mut socket, &Reply::Error(format!("{error:#}")));
+                }
             }
         });
     }
@@ -719,10 +717,41 @@ fn run_elevated_script(script: &str) -> Result<()> {
     Ok(())
 }
 
-/// `(installed, running)` for the resident LaunchDaemon: the registration plist exists and its
-/// control socket is accepting connections.
-pub async fn resident_service_status() -> (bool, bool) {
-    resident::probe_resident().await
+fn read_executable_digests() -> Result<(String, String, Option<String>)> {
+    let executable = std::env::current_exe()?;
+    let exe_str = executable
+        .to_str()
+        .context("应用路径不是 UTF-8")?
+        .to_owned();
+    let current_digest = file_sha256_hex(&executable)?;
+    let installed_path = Path::new(resident::HELPER_BIN_PATH);
+    let installed_digest =
+        if fs::symlink_metadata(installed_path).is_ok_and(|meta| meta.file_type().is_file()) {
+            file_sha256_hex(installed_path).ok()
+        } else {
+            None
+        };
+    Ok((exe_str, current_digest, installed_digest))
+}
+
+/// Probe the resident LaunchDaemon status, including whether the installed helper binary matches
+/// the currently running executable's SHA-256 digest.
+pub async fn resident_service_status() -> ResidentServiceStatus {
+    let (marker_exists, socket_alive) = resident::probe_resident().await;
+    if !marker_exists {
+        return ResidentServiceStatus::NotInstalled;
+    }
+    let digests = tokio::task::spawn_blocking(read_executable_digests).await;
+    let (current_digest, installed_digest) = match digests {
+        Ok(Ok((_, current, installed))) => (current, installed),
+        _ => (String::new(), None),
+    };
+    resident::classify_resident_status(
+        marker_exists,
+        socket_alive,
+        installed_digest.as_deref(),
+        &current_digest,
+    )
 }
 
 /// Install or upgrade the resident macOS LaunchDaemon via one `osascript` elevation.
@@ -782,7 +811,7 @@ fn run_privileged(socket: &mut UnixStream, request: Request) -> Result<()> {
             run.and(restored)?;
         }
     }
-    send_frame(socket, &Reply::Restored)
+    Ok(())
 }
 
 fn wait_for_stop(socket: &mut UnixStream, service: &str, tun: Option<&str>) {
@@ -1586,33 +1615,32 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_loop = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            serve_resident(
-                listener,
-                stop_loop,
-                |_| true,
-                |socket, _req| send_frame(socket, &Reply::Restored),
-            );
+            serve_resident(listener, stop_loop, |_| true, |_socket, _req| Ok(()));
         });
 
         let probe = UnixStream::connect(&sock_path).unwrap();
         drop(probe);
 
-        let mut client = UnixStream::connect(&sock_path).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
+        // Two back-to-back sessions verify both probe resilience and that `busy` is released
+        // before `Reply::Restored` reaches the client.
+        for _ in 0..2 {
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            send_frame(
+                &mut client,
+                &Request::SystemProxy {
+                    listen: "127.0.0.1:1080".parse().unwrap(),
+                },
+            )
             .unwrap();
-        send_frame(
-            &mut client,
-            &Request::SystemProxy {
-                listen: "127.0.0.1:1080".parse().unwrap(),
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            read_frame::<Reply>(&mut client).unwrap(),
-            Reply::Restored
-        ));
-        drop(client);
+            assert!(matches!(
+                read_frame::<Reply>(&mut client).unwrap(),
+                Reply::Restored
+            ));
+            drop(client);
+        }
 
         stop.store(true, Ordering::Release);
         let _ = UnixStream::connect(&sock_path);

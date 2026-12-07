@@ -68,6 +68,20 @@ pub(crate) enum ResidentAction {
     InstallAndConnect,
 }
 
+/// Observed state of the macOS resident LaunchDaemon for Settings UI display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResidentServiceStatus {
+    /// Registration plist is absent.
+    NotInstalled,
+    /// Plist exists, but the installed helper binary is unreadable or its SHA-256 differs from
+    /// the running app binary.
+    NeedsUpgrade,
+    /// Plist and helper digest match, and the control socket is accepting connections.
+    Running,
+    /// Plist and helper digest match, but the control socket is not accepting connections.
+    InstalledNotRunning,
+}
+
 /// Decide whether to connect to the resident helper socket or fall back to one-shot elevation.
 pub(crate) const fn decide_helper_launch(marker_exists: bool, socket_alive: bool) -> HelperLaunch {
     if marker_exists && socket_alive {
@@ -75,6 +89,11 @@ pub(crate) const fn decide_helper_launch(marker_exists: bool, socket_alive: bool
     } else {
         HelperLaunch::SpawnOneshot
     }
+}
+
+fn digest_matches(installed_digest: Option<&str>, current_digest: &str) -> bool {
+    !current_digest.is_empty()
+        && installed_digest.is_some_and(|installed| installed.eq_ignore_ascii_case(current_digest))
 }
 
 /// Decide the full resident-service action from marker presence, socket liveness, installed
@@ -85,14 +104,32 @@ pub(crate) fn decide_resident_action(
     installed_digest: Option<&str>,
     current_digest: &str,
 ) -> ResidentAction {
-    let digest_matches = !current_digest.is_empty()
-        && installed_digest.is_some_and(|installed| installed.eq_ignore_ascii_case(current_digest));
-    if !marker_exists || !digest_matches {
+    if !marker_exists || !digest_matches(installed_digest, current_digest) {
         return ResidentAction::InstallAndConnect;
     }
     match decide_helper_launch(marker_exists, socket_alive) {
         HelperLaunch::ConnectResident => ResidentAction::ConnectResident,
         HelperLaunch::SpawnOneshot => ResidentAction::SpawnOneshot,
+    }
+}
+
+/// Classify the resident service state for UI display, taking SHA-256 version drift into account.
+pub(crate) fn classify_resident_status(
+    marker_exists: bool,
+    socket_alive: bool,
+    installed_digest: Option<&str>,
+    current_digest: &str,
+) -> ResidentServiceStatus {
+    if !marker_exists {
+        return ResidentServiceStatus::NotInstalled;
+    }
+    if !digest_matches(installed_digest, current_digest) {
+        return ResidentServiceStatus::NeedsUpgrade;
+    }
+    if socket_alive {
+        ResidentServiceStatus::Running
+    } else {
+        ResidentServiceStatus::InstalledNotRunning
     }
 }
 
@@ -159,7 +196,11 @@ pub(crate) fn build_install_script(source_exe: &str, sha256_hex: &str) -> Result
     let plist = render_launchd_plist(HELPER_BIN_PATH);
     Ok(format!(
         "set -eu; umask 022; \
+         tmp_bin=''; tmp_plist=''; \
+         trap 'if [ -n \"$tmp_bin\" ]; then /bin/rm -f \"$tmp_bin\"; fi; \
+               if [ -n \"$tmp_plist\" ]; then /bin/rm -f \"$tmp_plist\"; fi' EXIT; \
          /bin/launchctl bootout {target} >/dev/null 2>&1 || true; \
+         i=0; while /bin/launchctl print {target} >/dev/null 2>&1 && [ \"$i\" -lt 30 ]; do /bin/sleep 0.1; i=$((i + 1)); done; \
          if [ -L {helper_dir} ]; then exit 1; fi; \
          /bin/mkdir -p {helper_dir}; \
          /usr/sbin/chown root:wheel {helper_dir}; \
@@ -167,23 +208,29 @@ pub(crate) fn build_install_script(source_exe: &str, sha256_hex: &str) -> Result
          /bin/mkdir -p '/Library/LaunchDaemons'; \
          tmp_bin=$(/usr/bin/mktemp {helper_tmp}); \
          tmp_plist=$(/usr/bin/mktemp {plist_tmp}); \
-         trap '/bin/rm -f \"$tmp_bin\" \"$tmp_plist\"' EXIT; \
          /bin/cp {src} \"$tmp_bin\"; \
          actual=$(/usr/bin/shasum -a 256 \"$tmp_bin\"); \
          test \"${{actual%% *}}\" = {digest}; \
          /usr/sbin/chown root:wheel \"$tmp_bin\"; \
          /bin/chmod 0755 \"$tmp_bin\"; \
          /bin/mv -f \"$tmp_bin\" {helper_bin}; \
+         tmp_bin=''; \
          /usr/bin/printf '%s' {plist} > \"$tmp_plist\"; \
          /usr/sbin/chown root:wheel \"$tmp_plist\"; \
          /bin/chmod 0644 \"$tmp_plist\"; \
          /bin/mv -f \"$tmp_plist\" {plist_path}; \
+         tmp_plist=''; \
          if [ -L {socket_dir} ]; then exit 1; fi; \
          /bin/mkdir -p {socket_dir}; \
          /usr/sbin/chown root:wheel {socket_dir}; \
          /bin/chmod 0755 {socket_dir}; \
          /bin/launchctl enable {target}; \
-         /bin/launchctl bootstrap system {plist_path}",
+         boot_ok=0; \
+         for i in 1 2 3 4 5; do \
+             if /bin/launchctl bootstrap system {plist_path}; then boot_ok=1; break; fi; \
+             /bin/sleep 0.3; \
+         done; \
+         test \"$boot_ok\" -eq 1",
         target = shell_quote(SERVICE_TARGET),
         helper_dir = shell_quote(HELPER_BIN_DIR),
         helper_tmp = shell_quote(&format!("{HELPER_BIN_PATH}.tmp.XXXXXX")),
@@ -206,8 +253,10 @@ pub(crate) fn build_uninstall_script() -> String {
     format!(
         "set -eu; \
          /bin/launchctl bootout {target} >/dev/null 2>&1 || true; \
+         i=0; while /bin/launchctl print {target} >/dev/null 2>&1 && [ \"$i\" -lt 30 ]; do /bin/sleep 0.1; i=$((i + 1)); done; \
          if [ -L {helper_bin} ]; then exit 1; fi; \
          if [ -f {helper_bin} ]; then \
+             test \"$(/usr/bin/stat -f '%u' {helper_bin})\" = '0'; \
              /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin {helper_bin} {restore_arg}; \
          fi; \
          /bin/rm -f {plist_path} {helper_bin} {socket_path}",
@@ -239,8 +288,11 @@ pub(crate) async fn probe_resident() -> (bool, bool) {
     #[cfg(target_os = "macos")]
     {
         let marker_exists = is_regular_marker(Path::new(PLIST_PATH));
+        if !marker_exists {
+            return (false, false);
+        }
         let socket_alive = is_socket_alive(Path::new(SOCKET_PATH), CONNECT_TIMEOUT).await;
-        (marker_exists, socket_alive)
+        (true, socket_alive)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -251,8 +303,9 @@ pub(crate) async fn probe_resident() -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        HELPER_BIN_PATH, HelperLaunch, PLIST_PATH, RESTORE_ARG, ResidentAction, SERVICE_ARG,
-        SERVICE_LABEL, SOCKET_DIR, SOCKET_PATH, build_install_script, build_uninstall_script,
+        HELPER_BIN_PATH, HelperLaunch, PLIST_PATH, RESTORE_ARG, ResidentAction,
+        ResidentServiceStatus, SERVICE_ARG, SERVICE_LABEL, SOCKET_DIR, SOCKET_PATH,
+        build_install_script, build_uninstall_script, classify_resident_status,
         decide_helper_launch, decide_resident_action, render_launchd_plist,
     };
 
@@ -341,6 +394,41 @@ mod tests {
     }
 
     #[test]
+    fn resident_status_distinguishes_not_installed_upgrade_running_and_stopped() {
+        let current = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let old = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        assert_eq!(
+            classify_resident_status(false, false, None, current),
+            ResidentServiceStatus::NotInstalled
+        );
+        assert_eq!(
+            classify_resident_status(false, true, Some(current), current),
+            ResidentServiceStatus::NotInstalled
+        );
+        assert_eq!(
+            classify_resident_status(true, true, None, current),
+            ResidentServiceStatus::NeedsUpgrade
+        );
+        assert_eq!(
+            classify_resident_status(true, true, Some(old), current),
+            ResidentServiceStatus::NeedsUpgrade
+        );
+        assert_eq!(
+            classify_resident_status(true, false, Some(old), current),
+            ResidentServiceStatus::NeedsUpgrade
+        );
+        assert_eq!(
+            classify_resident_status(true, true, Some(current), current),
+            ResidentServiceStatus::Running
+        );
+        assert_eq!(
+            classify_resident_status(true, false, Some(current), current),
+            ResidentServiceStatus::InstalledNotRunning
+        );
+    }
+
+    #[test]
     fn plist_contains_expected_keys_arguments_and_excludes_oneshot_flag() {
         let exe = "/Applications/GameAccel.app/Contents/MacOS/game-accel";
         let plist = render_launchd_plist(exe);
@@ -383,6 +471,10 @@ mod tests {
         assert!(script.contains("chmod 0644"));
         assert!(script.contains("launchctl enable"));
         assert!(script.contains("launchctl bootstrap system"));
+        assert!(script.contains("launchctl print"));
+        let trap_pos = script.find("trap '").unwrap();
+        let mktemp_pos = script.find("/usr/bin/mktemp").unwrap();
+        assert!(trap_pos < mktemp_pos);
         assert!(script.contains("'/Applications/Game'\\''s Accel.app/Contents/MacOS/game-accel'"));
         assert!(script.contains(&format!("<string>{HELPER_BIN_PATH}</string>")));
         assert!(script.contains(&format!("<string>{SERVICE_ARG}</string>")));
@@ -421,9 +513,13 @@ mod tests {
         let script = build_uninstall_script();
 
         let bootout_pos = script.find("launchctl bootout").unwrap();
+        let wait_pos = script.find("launchctl print").unwrap();
+        let owner_pos = script.find("/usr/bin/stat -f '%u'").unwrap();
         let restore_pos = script.find(RESTORE_ARG).unwrap();
         let rm_pos = script.find("/bin/rm -f").unwrap();
-        assert!(bootout_pos < restore_pos);
+        assert!(bootout_pos < wait_pos);
+        assert!(wait_pos < owner_pos);
+        assert!(owner_pos < restore_pos);
         assert!(restore_pos < rm_pos);
         assert!(script.contains(HELPER_BIN_PATH));
         assert!(script.contains(PLIST_PATH));

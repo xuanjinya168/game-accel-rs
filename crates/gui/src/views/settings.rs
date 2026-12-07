@@ -142,24 +142,46 @@ impl GameAccelApp {
             // (un)installing talk to launchd, so both happen off the UI thread.
             #[cfg(target_os = "macos")]
             {
+                use client::macos_network::ResidentServiceStatus;
                 hairline_divider(ui, p);
-                self.request_resident_status();
-                let (status_txt, action, enabled) = match self.resident_service {
-                    crate::ResidentServiceUi::Ready {
-                        installed: true,
-                        running: true,
-                    } => ("已安装并运行（开启加速免重复授权）", "卸载", true),
-                    crate::ResidentServiceUi::Ready {
-                        installed: true,
-                        running: false,
-                    } => ("已安装，等待服务启动", "卸载", true),
-                    crate::ResidentServiceUi::Ready {
-                        installed: false, ..
-                    } => ("未安装（每次开启加速需系统授权）", "安装", true),
-                    crate::ResidentServiceUi::Busy => ("正在等待系统授权…", "请稍候", false),
-                    crate::ResidentServiceUi::Unknown | crate::ResidentServiceUi::Pending => {
-                        ("正在检测常驻网络助手…", "请稍候", false)
+                self.request_resident_status(ctx);
+                let disconnected = self.state == ConnState::Disconnected;
+                let (status_txt, status_col, action, primary, enabled) = match self.resident_service
+                {
+                    crate::ResidentServiceUi::Ready(ResidentServiceStatus::Running) => (
+                        "已安装并运行（开启加速免重复授权）",
+                        p.text_muted,
+                        "卸载",
+                        false,
+                        disconnected,
+                    ),
+                    crate::ResidentServiceUi::Ready(ResidentServiceStatus::InstalledNotRunning) => {
+                        ("已安装，等待服务启动", p.text_muted, "卸载", false, disconnected)
                     }
+                    crate::ResidentServiceUi::Ready(ResidentServiceStatus::NeedsUpgrade) => (
+                        "已安装，需升级以匹配当前版本",
+                        p.warn_text,
+                        "升级",
+                        true,
+                        disconnected,
+                    ),
+                    crate::ResidentServiceUi::Ready(ResidentServiceStatus::NotInstalled) => (
+                        "未安装（每次开启加速需系统授权）",
+                        p.text_muted,
+                        "安装",
+                        true,
+                        disconnected,
+                    ),
+                    crate::ResidentServiceUi::Busy => {
+                        ("正在等待系统授权…", p.text_muted, "请稍候", false, false)
+                    }
+                    crate::ResidentServiceUi::Unknown | crate::ResidentServiceUi::Pending => (
+                        "正在检测常驻网络助手…",
+                        p.text_muted,
+                        "请稍候",
+                        false,
+                        false,
+                    ),
                 };
                 aligned_row(ui, 34.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -169,16 +191,27 @@ impl GameAccelApp {
                             .strong()
                             .color(p.text_primary),
                     );
-                    ui.label(RichText::new(status_txt).size(FONT_SM).color(p.text_muted));
+                    ui.label(RichText::new(status_txt).size(FONT_SM).color(status_col));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(enabled, |ui| {
-                            let btn = if action == "安装" {
+                            let btn = if primary {
                                 primary_btn(ui, action, p)
                             } else {
                                 soft_btn(ui, action, p)
                             };
+                            let btn = if !disconnected
+                                && matches!(
+                                    self.resident_service,
+                                    crate::ResidentServiceUi::Ready(_)
+                                ) {
+                                btn.on_disabled_hover_text(
+                                    "请先断开加速后再安装、升级或卸载常驻网络助手",
+                                )
+                            } else {
+                                btn
+                            };
                             if btn.clicked() {
-                                self.toggle_resident_service();
+                                self.toggle_resident_service(ctx);
                             }
                         });
                     });

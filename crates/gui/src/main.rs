@@ -89,14 +89,11 @@ enum AsyncEvent {
     Admin(AdminEvent),
     /// Result of probing the macOS resident network helper.
     #[cfg(target_os = "macos")]
-    ResidentStatus {
-        installed: bool,
-        running: bool,
-    },
-    /// Result of installing or removing the macOS resident network helper.
+    ResidentStatus(client::macos_network::ResidentServiceStatus),
+    /// Result of installing, upgrading, or removing the macOS resident network helper.
     #[cfg(target_os = "macos")]
     ResidentDone {
-        install: bool,
+        verb: &'static str,
         result: Result<(), String>,
     },
 }
@@ -109,9 +106,9 @@ pub(crate) enum ResidentServiceUi {
     Unknown,
     /// A probe is in flight.
     Pending,
-    /// Probe finished. `installed` is the registration plist, `running` the live socket.
-    Ready { installed: bool, running: bool },
-    /// An install or uninstall authorization is in progress.
+    /// Probe finished.
+    Ready(client::macos_network::ResidentServiceStatus),
+    /// An install, upgrade, or uninstall authorization is in progress.
     Busy,
 }
 
@@ -662,10 +659,18 @@ impl eframe::App for GameAccelApp {
             .probes
             .values()
             .any(|v| matches!(v, ProbeState::Probing));
+        #[cfg(target_os = "macos")]
+        let resident_busy = matches!(
+            self.resident_service,
+            ResidentServiceUi::Pending | ResidentServiceUi::Busy
+        );
+        #[cfg(not(target_os = "macos"))]
+        let resident_busy = false;
         if pill_animating {
             ctx.request_repaint_after(self.pill_anim_interval());
         } else if self.state != ConnState::Disconnected
             || any_probing
+            || resident_busy
             || self.sub_loading
             || self.admin.busy
             || (self.active_tab == NavTab::Admin && self.admin.session_cookie.is_some())

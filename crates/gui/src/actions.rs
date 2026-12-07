@@ -756,12 +756,11 @@ impl GameAccelApp {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                AsyncEvent::ResidentStatus { installed, running } => {
-                    self.resident_service = crate::ResidentServiceUi::Ready { installed, running };
+                AsyncEvent::ResidentStatus(status) => {
+                    self.resident_service = crate::ResidentServiceUi::Ready(status);
                 }
                 #[cfg(target_os = "macos")]
-                AsyncEvent::ResidentDone { install, result } => {
-                    let verb = if install { "安装" } else { "卸载" };
+                AsyncEvent::ResidentDone { verb, result } => {
                     match result {
                         Ok(()) => {
                             let msg = format!("常驻网络助手已{verb}");
@@ -775,7 +774,7 @@ impl GameAccelApp {
                     }
                     // Re-probe either way: a cancelled authorization leaves the previous state.
                     self.resident_service = crate::ResidentServiceUi::Unknown;
-                    self.request_resident_status();
+                    self.request_resident_status(ctx);
                 }
                 AsyncEvent::Admin(aev) => match aev {
                     AdminEvent::LoginResult { server_id, result } => {
@@ -943,10 +942,7 @@ impl GameAccelApp {
             // invalidate a cached `Ready` probe so Settings re-checks once when viewed, without
             // disturbing an in-flight probe (`Pending`) or authorization (`Busy`).
             #[cfg(target_os = "macos")]
-            if matches!(
-                self.resident_service,
-                crate::ResidentServiceUi::Ready { .. }
-            ) {
+            if matches!(self.resident_service, crate::ResidentServiceUi::Ready(_)) {
                 self.resident_service = crate::ResidentServiceUi::Unknown;
             }
             if self.reconnect.in_progress() {
@@ -1193,27 +1189,39 @@ fn should_surface_stale_conn_error(err: &client::ConnectError) -> bool {
 #[cfg(target_os = "macos")]
 impl GameAccelApp {
     /// Probe the resident helper once per session; further calls wait for the result.
-    pub(crate) fn request_resident_status(&mut self) {
+    pub(crate) fn request_resident_status(&mut self, ctx: &egui::Context) {
         if !matches!(self.resident_service, crate::ResidentServiceUi::Unknown) {
             return;
         }
         self.resident_service = crate::ResidentServiceUi::Pending;
         let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
         self.rt.spawn(async move {
-            let (installed, running) = client::macos_network::resident_service_status().await;
-            let _ = tx.send(AsyncEvent::ResidentStatus { installed, running });
+            let status = client::macos_network::resident_service_status().await;
+            let _ = tx.send(AsyncEvent::ResidentStatus(status));
+            ctx.request_repaint();
         });
     }
 
-    /// Install the resident helper when absent, remove it when present. The authorization dialog
-    /// blocks, so it runs off the UI thread.
-    pub(crate) fn toggle_resident_service(&mut self) {
-        let crate::ResidentServiceUi::Ready { installed, .. } = self.resident_service else {
+    /// Install, upgrade, or remove the resident helper. Disallowed while a tunnel session is
+    /// active so uninstalling never kills a live lease and triggers an auto-reconnect reinstall.
+    pub(crate) fn toggle_resident_service(&mut self, ctx: &egui::Context) {
+        if self.state != ConnState::Disconnected {
+            self.show_toast("请先断开加速后再安装、升级或卸载常驻网络助手");
+            return;
+        }
+        let crate::ResidentServiceUi::Ready(status) = self.resident_service else {
             return;
         };
-        let install = !installed;
+        let (install, verb) = match status {
+            client::macos_network::ResidentServiceStatus::NotInstalled => (true, "安装"),
+            client::macos_network::ResidentServiceStatus::NeedsUpgrade => (true, "升级"),
+            client::macos_network::ResidentServiceStatus::Running
+            | client::macos_network::ResidentServiceStatus::InstalledNotRunning => (false, "卸载"),
+        };
         self.resident_service = crate::ResidentServiceUi::Busy;
         let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
         self.rt.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if install {
@@ -1228,7 +1236,8 @@ impl GameAccelApp {
                 Ok(Err(e)) => Err(format!("{e:#}")),
                 Err(e) => Err(format!("常驻网络助手任务异常中止: {e}")),
             };
-            let _ = tx.send(AsyncEvent::ResidentDone { install, result });
+            let _ = tx.send(AsyncEvent::ResidentDone { verb, result });
+            ctx.request_repaint();
         });
     }
 }
