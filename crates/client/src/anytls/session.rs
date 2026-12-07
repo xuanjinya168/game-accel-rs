@@ -585,8 +585,18 @@ impl AnyTlsSession {
         self.peer_version.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn closed_rx(&self) -> watch::Receiver<bool> {
-        self.closed_rx.clone()
+    pub(super) fn auth_rejection(&self) -> Option<String> {
+        self.auth_rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn disconnect_reason(&self) -> Option<String> {
+        self.disconnect_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 把这个会话标成共享的多路复用会话：慢流会被踢掉

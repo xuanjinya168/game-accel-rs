@@ -23,13 +23,13 @@ use protocol::frame::{TargetAddr, UdpFrame};
 use rustls::pki_types::ServerName;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,6 +37,11 @@ const MIN_IDLE_SESSION: usize = 2;
 const PREWARM_IDLE_SESSIONS: usize = 2;
 const MAX_IDLE_SESSIONS: usize = 16;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 控制连接在单次心跳超时后允许容忍的连续超时次数；达到上限后再尝试静默重建控制连接，
+/// 避免跨国链路偶发几秒丢包就立刻拆掉整个隧道和 TUN 路由。
+const HEARTBEAT_MAX_CONSECUTIVE_TIMEOUTS: u32 = 2;
+/// 控制连接失联后静默重建的总超时预算。
+const CONTROL_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const UOT_FLOW_SAFETY_IDLE_TIMEOUT: Duration = Duration::from_secs(200);
 
 /// 单个节点的池化 AnyTLS v2 客户端传输（TCP 流加 UoT v2 的 UDP 流）。
@@ -49,13 +54,18 @@ pub(crate) struct AnyTlsClient {
     session_counter: AtomicU64,
     idle_pool: IdlePool,
     all_sessions: AllSessions,
-    control_session: Arc<AnyTlsSession>,
+    control_session: Mutex<Arc<AnyTlsSession>>,
     /// 共享的复用 TLS 会话，承载全部 UoT v2 的 UDP/DNS 逻辑流
     /// （每条流一个 `stream_id`），避免每次 DNS 都做 TCP 加 TLS 握手，也避免连接突发。
     uot_session: Mutex<Option<Arc<AnyTlsSession>>>,
     uot_dial_lock: tokio::sync::Mutex<()>,
     rtt_ms: AtomicU64,
+    heartbeat_timeout_ms: AtomicU64,
+    consecutive_heartbeat_timeouts: AtomicU32,
     closed: AtomicBool,
+    closed_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
+    close_reason: Mutex<Option<String>>,
     udp_flow_gen: AtomicU64,
     udp_flows: DashMap<u16, (u64, mpsc::Sender<(TargetAddr, Bytes)>)>,
     _cleanup_task: AbortOnDrop,
@@ -137,6 +147,7 @@ impl AnyTlsClient {
             }
         }));
 
+        let (closed_tx, closed_rx) = watch::channel(false);
         let client = Arc::new(Self {
             server_addr,
             server_name,
@@ -146,11 +157,16 @@ impl AnyTlsClient {
             session_counter: AtomicU64::new(1),
             idle_pool,
             all_sessions,
-            control_session: control,
+            control_session: Mutex::new(control),
             uot_session: Mutex::new(None),
             uot_dial_lock: tokio::sync::Mutex::new(()),
             rtt_ms: AtomicU64::new(initial_rtt),
+            heartbeat_timeout_ms: AtomicU64::new(HEARTBEAT_TIMEOUT.as_millis() as u64),
+            consecutive_heartbeat_timeouts: AtomicU32::new(0),
             closed: AtomicBool::new(false),
+            closed_tx,
+            closed_rx,
+            close_reason: Mutex::new(None),
             udp_flow_gen: AtomicU64::new(1),
             udp_flows: DashMap::new(),
             _cleanup_task: cleanup_task,
@@ -215,29 +231,217 @@ impl AnyTlsClient {
         }
     }
 
+    fn current_control_session(&self) -> Arc<AnyTlsSession> {
+        self.control_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.control_session.is_closed()
+        self.closed.load(Ordering::Acquire)
     }
 
     pub(crate) fn closed_rx(&self) -> watch::Receiver<bool> {
-        self.control_session.closed_rx()
+        self.closed_rx.clone()
+    }
+
+    pub(crate) fn close_reason(&self) -> Option<String> {
+        self.close_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 底层控制连接已经关闭但客户端仍活着时返回 `true`，让遥测循环尽快在 1 秒内触发静默重建或上报断线。
+    pub(crate) fn needs_control_recovery(&self) -> bool {
+        !self.is_closed() && self.current_control_session().is_closed()
     }
 
     pub(crate) fn rtt_ms(&self) -> u64 {
         self.rtt_ms.load(Ordering::Relaxed)
     }
 
-    /// 探测持久的控制会话，刷新实时 RTT，并发现已经死掉的路径。
+    fn heartbeat_timeout(&self) -> Duration {
+        Duration::from_millis(self.heartbeat_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_heartbeat_timeout(&self, timeout: Duration) {
+        self.heartbeat_timeout_ms
+            .store(timeout.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    fn fail_with_reason(&self, reason: String) {
+        self.close_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(reason);
+        self.close_all();
+    }
+
+    async fn recover_control_session(&self, trigger_reason: &str) -> Option<u64> {
+        if self.is_closed() {
+            return None;
+        }
+        let timeout = self.heartbeat_timeout();
+        let recovery_budget = CONTROL_RECOVERY_TIMEOUT.max(timeout);
+        let seq = self.session_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut closed_rx = self.closed_rx.clone();
+
+        let dial_and_verify = async {
+            let fresh = AnyTlsSession::dial(
+                seq,
+                self.server_addr,
+                self.server_name.clone(),
+                &self.token,
+                self.tls_config.clone(),
+                self.padding.clone(),
+                false,
+                None,
+                Some(self.all_sessions.clone()),
+            )
+            .await?;
+            let guard = SessionCloseGuard::new(fresh);
+            self.all_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(seq, Arc::downgrade(guard.session()));
+            let rtt = guard.session().verify_v2_and_measure_rtt(timeout).await?;
+            Ok::<(Arc<AnyTlsSession>, u64), anyhow::Error>((guard.disarm(), rtt))
+        };
+
+        let outcome = tokio::select! {
+            biased;
+            _ = closed_rx.wait_for(|closed| *closed) => return None,
+            res = tokio::time::timeout(recovery_budget, dial_and_verify) => res,
+        };
+
+        if self.is_closed() {
+            if let Ok(Ok((fresh, _))) = outcome {
+                fresh.close();
+            }
+            return None;
+        }
+
+        match outcome {
+            Ok(Ok((fresh, rtt))) => {
+                let old = {
+                    let mut slot = self
+                        .control_session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if self.is_closed() {
+                        drop(slot);
+                        fresh.close();
+                        return None;
+                    }
+                    std::mem::replace(&mut *slot, fresh)
+                };
+                old.close();
+                self.consecutive_heartbeat_timeouts
+                    .store(0, Ordering::Release);
+                self.rtt_ms.store(rtt, Ordering::Relaxed);
+                info!(
+                    trigger = trigger_reason,
+                    rtt_ms = rtt,
+                    "AnyTLS 控制连接已静默重建，保持当前隧道与 TUN 不断开"
+                );
+                Some(rtt)
+            }
+            Ok(Err(err)) => {
+                let detail = if !crate::classify(&err).is_retryable() {
+                    format!("{err:#}")
+                } else {
+                    format!("{trigger_reason}，重建控制连接失败: {err:#}")
+                };
+                warn!("AnyTLS 控制连接恢复失败，断开主隧道: {detail}");
+                self.fail_with_reason(detail);
+                None
+            }
+            Err(_) => {
+                let detail = format!("{trigger_reason}，重建控制连接超时");
+                warn!("AnyTLS 控制连接恢复超时，断开主隧道: {detail}");
+                self.fail_with_reason(detail);
+                None
+            }
+        }
+    }
+
+    /// 探测持久的控制会话，刷新实时 RTT，并区分偶发抖动与真正的死路径：
+    /// - 底层连接仍活着时，单次心跳超时只记日志并容忍到上限，避免跨国链路短时抖动就拆掉整个 TUN；
+    /// - 连续超时达到上限或控制连接本身断开时，先静默重建控制连接（服务端明确拒绝除外），
+    ///   只有重建也失败才关闭整个客户端并上报具体原因。
     pub(crate) async fn refresh_rtt(&self) -> Option<u64> {
-        match self.control_session.ping_rtt(HEARTBEAT_TIMEOUT).await {
+        if self.is_closed() {
+            return None;
+        }
+        let control = self.current_control_session();
+        if control.is_closed() {
+            if let Some(rejected) = control.auth_rejection() {
+                warn!("AnyTLS 控制连接被服务端拒绝: {rejected}");
+                self.fail_with_reason(rejected);
+                return None;
+            }
+            let reason = control
+                .disconnect_reason()
+                .unwrap_or_else(|| "AnyTLS 控制连接已关闭".to_string());
+            warn!("AnyTLS 控制连接已断开，尝试静默重建: {reason}");
+            return self.recover_control_session(&reason).await;
+        }
+
+        let timeout = self.heartbeat_timeout();
+        match control.ping_rtt(timeout).await {
             Ok(rtt) => {
+                let prev_failures = self
+                    .consecutive_heartbeat_timeouts
+                    .swap(0, Ordering::AcqRel);
+                if prev_failures > 0 {
+                    info!(prev_failures, rtt_ms = rtt, "AnyTLS 控制连接心跳已恢复");
+                }
                 self.rtt_ms.store(rtt, Ordering::Relaxed);
                 Some(rtt)
             }
             Err(e) => {
-                debug!("anytls heartbeat failed: {e:#}");
-                self.control_session.close();
-                None
+                if self.is_closed() {
+                    return None;
+                }
+                if !control.is_closed() {
+                    let failures = self
+                        .consecutive_heartbeat_timeouts
+                        .fetch_add(1, Ordering::AcqRel)
+                        + 1;
+                    if failures < HEARTBEAT_MAX_CONSECUTIVE_TIMEOUTS {
+                        warn!(
+                            failures,
+                            limit = HEARTBEAT_MAX_CONSECUTIVE_TIMEOUTS,
+                            timeout_ms = timeout.as_millis() as u64,
+                            error = %format!("{e:#}"),
+                            "AnyTLS 控制连接心跳超时，暂不断开隧道，等待下次探测"
+                        );
+                        return None;
+                    }
+                    warn!(
+                        failures,
+                        timeout_ms = timeout.as_millis() as u64,
+                        error = %format!("{e:#}"),
+                        "AnyTLS 控制连接连续心跳超时，关闭旧控制连接并尝试静默重建"
+                    );
+                    control.close();
+                    let reason = format!("心跳连续 {failures} 次超时");
+                    return self.recover_control_session(&reason).await;
+                }
+
+                if let Some(rejected) = control.auth_rejection() {
+                    warn!("AnyTLS 控制连接在心跳期间被服务端拒绝: {rejected}");
+                    self.fail_with_reason(rejected);
+                    return None;
+                }
+                let reason = control
+                    .disconnect_reason()
+                    .unwrap_or_else(|| format!("{e:#}"));
+                warn!("AnyTLS 控制连接在心跳期间断开，尝试静默重建: {reason}");
+                self.recover_control_session(&reason).await
             }
         }
     }
@@ -246,18 +450,27 @@ impl AnyTlsClient {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        let _ = self.closed_tx.send(true);
         self.udp_flows.clear();
-        if let Some(uot) = self.uot_session.lock().unwrap().take() {
+        if let Some(uot) = self
+            .uot_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             uot.close();
         }
-        self.control_session.close();
+        self.current_control_session().close();
         let sessions: Vec<Arc<AnyTlsSession>> = {
-            let mut all = self.all_sessions.lock().unwrap();
+            let mut all = self.all_sessions.lock().unwrap_or_else(|e| e.into_inner());
             let list = all.values().filter_map(Weak::upgrade).collect();
             all.clear();
             list
         };
-        self.idle_pool.lock().unwrap().clear();
+        self.idle_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         for s in sessions {
             s.close();
         }
@@ -807,5 +1020,399 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(fin_sid, slow_sid);
+    }
+
+    async fn read_anytls_auth_header(
+        rd: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> std::io::Result<()> {
+        let mut hdr = [0u8; 34];
+        rd.read_exact(&mut hdr).await?;
+        let pad = u16::from_be_bytes([hdr[32], hdr[33]]) as usize;
+        let mut skip = vec![0u8; pad];
+        rd.read_exact(&mut skip).await?;
+        Ok(())
+    }
+
+    /// 偶发的单次心跳超时不得立刻关闭 `AnyTlsClient`，下一次心跳恢复后应重置失败计数并继续保活。
+    #[tokio::test]
+    async fn single_heartbeat_timeout_recovers_without_closing_client() {
+        use protocol::anytls::{
+            CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_SERVER_SETTINGS, CMD_SETTINGS, encode_frame,
+            encode_string_map, read_frame,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let acceptor = test_tls_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let heart_count = Arc::new(AtomicUsize::new(0));
+        let heart_count_srv = heart_count.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let heart_count = heart_count_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    if read_anytls_auth_header(&mut tls).await.is_err() {
+                        return;
+                    }
+                    while let Ok((hdr, _)) = read_frame(&mut tls).await {
+                        match hdr.cmd {
+                            CMD_SETTINGS => {
+                                let settings = encode_string_map(&[("v", "2")]);
+                                let _ = tls
+                                    .write_all(
+                                        &encode_frame(CMD_SERVER_SETTINGS, 0, &settings).unwrap(),
+                                    )
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                            CMD_HEART_REQUEST => {
+                                let n = heart_count.fetch_add(1, Ordering::AcqRel) + 1;
+                                // 第 1 次是握手探测；第 2 次故意不回模拟单次 5s 抖动；第 3 次恢复正常。
+                                if n == 2 {
+                                    continue;
+                                }
+                                let _ = tls
+                                    .write_all(
+                                        &encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[])
+                                            .unwrap(),
+                                    )
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let (client, _) = AnyTlsClient::connect(addr, "localhost", "pw", true)
+            .await
+            .unwrap();
+        client.set_heartbeat_timeout(Duration::from_millis(120));
+        let initial_seq = client.current_control_session().seq;
+
+        assert!(
+            client.refresh_rtt().await.is_none(),
+            "first timeout must return None"
+        );
+        assert!(
+            !client.is_closed(),
+            "single heartbeat timeout must not close AnyTlsClient"
+        );
+        assert_eq!(
+            client.current_control_session().seq,
+            initial_seq,
+            "single timeout should keep the existing control session"
+        );
+        assert!(client.close_reason().is_none());
+
+        assert!(
+            client.refresh_rtt().await.is_some(),
+            "subsequent heartbeat must recover on the same control session"
+        );
+        assert!(!client.is_closed());
+        assert_eq!(client.current_control_session().seq, initial_seq);
+
+        client.close_all();
+        srv.abort();
+    }
+
+    /// 同一条控制连接连续超时达到上限时，应静默重建控制连接而不拆掉 `AnyTlsClient`。
+    #[tokio::test]
+    async fn consecutive_heartbeat_timeouts_silently_rebuild_control_session() {
+        use protocol::anytls::{
+            CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_SERVER_SETTINGS, CMD_SETTINGS, encode_frame,
+            encode_string_map, read_frame,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let acceptor = test_tls_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let control_conns = Arc::new(AtomicUsize::new(0));
+        let control_conns_srv = control_conns.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let control_conns = control_conns_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    if read_anytls_auth_header(&mut tls).await.is_err() {
+                        return;
+                    }
+                    let mut conn_role = 0usize;
+                    let mut seen_hearts = 0usize;
+                    while let Ok((hdr, _)) = read_frame(&mut tls).await {
+                        match hdr.cmd {
+                            CMD_SETTINGS => {
+                                let settings = encode_string_map(&[("v", "2")]);
+                                let _ = tls
+                                    .write_all(
+                                        &encode_frame(CMD_SERVER_SETTINGS, 0, &settings).unwrap(),
+                                    )
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                            CMD_HEART_REQUEST => {
+                                if conn_role == 0 {
+                                    conn_role = control_conns.fetch_add(1, Ordering::AcqRel) + 1;
+                                }
+                                seen_hearts += 1;
+                                // 第 1 条控制连接在握手后彻底黑洞；重建后的第 2 条正常应答。
+                                if conn_role == 1 && seen_hearts > 1 {
+                                    continue;
+                                }
+                                let _ = tls
+                                    .write_all(
+                                        &encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[])
+                                            .unwrap(),
+                                    )
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let (client, _) = AnyTlsClient::connect(addr, "localhost", "pw", true)
+            .await
+            .unwrap();
+        client.set_heartbeat_timeout(Duration::from_millis(120));
+        let initial_seq = client.current_control_session().seq;
+
+        // 第 1 次超时容忍；第 2 次超时触发静默重建，客户端保持活着并切到新控制连接。
+        assert!(client.refresh_rtt().await.is_none());
+        assert!(!client.is_closed());
+        assert!(
+            client.refresh_rtt().await.is_some(),
+            "recovery redial should succeed and return fresh RTT"
+        );
+        assert!(
+            !client.is_closed(),
+            "successful control recovery must keep AnyTlsClient alive"
+        );
+        assert_ne!(
+            client.current_control_session().seq,
+            initial_seq,
+            "control session should be replaced after recovery"
+        );
+        assert!(client.close_reason().is_none());
+
+        client.close_all();
+        srv.abort();
+    }
+
+    /// 连续心跳超时且静默重建也失败时，必须关闭 `AnyTlsClient`、触发 `closed_rx` 并保留具体断线原因。
+    #[tokio::test]
+    async fn consecutive_timeouts_and_failed_recovery_close_client_with_reason() {
+        use protocol::anytls::{
+            CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_SERVER_SETTINGS, CMD_SETTINGS, encode_frame,
+            encode_string_map, read_frame,
+        };
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let acceptor = test_tls_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_accept_tx, mut stop_accept_rx) = oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut stop_accept_rx => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((tcp, _)) = accepted else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    if read_anytls_auth_header(&mut tls).await.is_err() {
+                        return;
+                    }
+                    let mut seen_hearts = 0usize;
+                    while let Ok((hdr, _)) = read_frame(&mut tls).await {
+                        match hdr.cmd {
+                            CMD_SETTINGS => {
+                                let settings = encode_string_map(&[("v", "2")]);
+                                let _ = tls
+                                    .write_all(
+                                        &encode_frame(CMD_SERVER_SETTINGS, 0, &settings).unwrap(),
+                                    )
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                            CMD_HEART_REQUEST => {
+                                seen_hearts += 1;
+                                if seen_hearts == 1 {
+                                    let _ = tls
+                                        .write_all(
+                                            &encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[])
+                                                .unwrap(),
+                                        )
+                                        .await;
+                                    let _ = tls.flush().await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            drop(listener);
+        });
+
+        let (client, _) = AnyTlsClient::connect(addr, "localhost", "pw", true)
+            .await
+            .unwrap();
+        client.set_heartbeat_timeout(Duration::from_millis(120));
+        let mut closed_rx = client.closed_rx();
+
+        // 关掉服务端监听端口，模拟服务端彻底不可达。
+        let _ = stop_accept_tx.send(());
+        let _ = srv.await;
+
+        assert!(client.refresh_rtt().await.is_none());
+        assert!(!client.is_closed());
+        assert!(client.refresh_rtt().await.is_none());
+        assert!(
+            client.is_closed(),
+            "failed recovery must close AnyTlsClient"
+        );
+        assert!(
+            *closed_rx.borrow_and_update(),
+            "closed_rx must notify watchdog"
+        );
+        let reason = client
+            .close_reason()
+            .expect("close_reason must record the failure detail");
+        assert!(
+            reason.contains("心跳连续") && reason.contains("重建控制连接"),
+            "unexpected close_reason: {reason}"
+        );
+    }
+
+    /// 服务端在会话中途发送 `CMD_ALERT` 时，必须立刻关闭客户端并保留拒绝原因，不得再静默重拨。
+    #[tokio::test]
+    async fn server_alert_on_control_session_closes_immediately_without_redial() {
+        use protocol::anytls::{
+            CMD_ALERT, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_SERVER_SETTINGS, CMD_SETTINGS,
+            encode_frame, encode_string_map, read_frame,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let acceptor = test_tls_acceptor();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (send_alert_tx, send_alert_rx) = oneshot::channel::<()>();
+        let send_alert_rx = Arc::new(tokio::sync::Mutex::new(Some(send_alert_rx)));
+        let control_hearts = Arc::new(AtomicUsize::new(0));
+        let control_hearts_srv = control_hearts.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let send_alert_rx = send_alert_rx.clone();
+                let control_hearts = control_hearts_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    if read_anytls_auth_header(&mut tls).await.is_err() {
+                        return;
+                    }
+                    while let Ok((hdr, _)) = read_frame(&mut tls).await {
+                        match hdr.cmd {
+                            CMD_SETTINGS => {
+                                let settings = encode_string_map(&[("v", "2")]);
+                                let _ = tls
+                                    .write_all(
+                                        &encode_frame(CMD_SERVER_SETTINGS, 0, &settings).unwrap(),
+                                    )
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                            CMD_HEART_REQUEST => {
+                                let n = control_hearts.fetch_add(1, Ordering::AcqRel) + 1;
+                                let _ = tls
+                                    .write_all(
+                                        &encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[])
+                                            .unwrap(),
+                                    )
+                                    .await;
+                                let _ = tls.flush().await;
+                                if n == 1
+                                    && let Some(rx) = send_alert_rx.lock().await.take()
+                                {
+                                    let _ = rx.await;
+                                    let _ = tls
+                                        .write_all(
+                                            &encode_frame(CMD_ALERT, 0, b"quota exceeded").unwrap(),
+                                        )
+                                        .await;
+                                    let _ = tls.flush().await;
+                                    let _ = tls.shutdown().await;
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let (client, _) = AnyTlsClient::connect(addr, "localhost", "pw", true)
+            .await
+            .unwrap();
+        let _ = send_alert_tx.send(());
+
+        for _ in 0..100 {
+            if client.needs_control_recovery() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(client.needs_control_recovery());
+        assert!(client.refresh_rtt().await.is_none());
+        assert!(client.is_closed());
+        let reason = client
+            .close_reason()
+            .expect("CMD_ALERT must populate close_reason");
+        assert!(reason.contains("quota exceeded"), "got: {reason}");
+        assert_eq!(
+            control_hearts.load(Ordering::Acquire),
+            1,
+            "CMD_ALERT must not trigger a recovery redial"
+        );
+
+        srv.abort();
     }
 }

@@ -140,8 +140,8 @@ impl RttHandle {
                     return None;
                 }
                 // 每 3 秒一次心跳，保持 TCP 控制链路温热并测量实时 RTT，
-                // 不必在每个 1 秒遥测节拍上都多说话。
-                if tick_index.is_multiple_of(3) {
+                // 不必在每个 1 秒遥测节拍上都多说话；若控制连接已意外断开则立刻触发静默恢复。
+                if tick_index.is_multiple_of(3) || c.needs_control_recovery() {
                     c.refresh_rtt().await
                 } else {
                     Some(c.rtt_ms())
@@ -177,6 +177,7 @@ impl Upstream {
             }
             UpstreamTransport::AnyTls { client } => {
                 let mut closed_rx = client.closed_rx();
+                let client_reason = client.clone();
                 AbortOnDrop(tokio::spawn(async move {
                     loop {
                         if *closed_rx.borrow() {
@@ -186,7 +187,11 @@ impl Upstream {
                             break;
                         }
                     }
-                    on_dead("主隧道 AnyTLS 连接已断开".to_string());
+                    let msg = match client_reason.close_reason() {
+                        Some(reason) => format!("主隧道 AnyTLS 连接已断开 ({reason})"),
+                        None => "主隧道 AnyTLS 连接已断开".to_string(),
+                    };
+                    on_dead(msg);
                 }))
             }
         }
@@ -490,6 +495,7 @@ async fn run_client(
         let mut jitter_est = JitterEstimator::default();
         let _ = jitter_est.observe_rtt_ms(initial_rtt);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick_index: u64 = 0;
         loop {
             tick.tick().await;
