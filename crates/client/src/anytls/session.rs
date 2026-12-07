@@ -565,7 +565,11 @@ impl AnyTlsSession {
                 set_buffering: Some(start_buffering),
             })
             .await
-            .map_err(|_| anyhow::anyhow!("发送 AnyTLS cmdSettings 失败"))?;
+            .map_err(|_| {
+                guard
+                    .session()
+                    .closed_session_error("发送 AnyTLS cmdSettings 失败")
+            })?;
 
         Ok(guard.disarm())
     }
