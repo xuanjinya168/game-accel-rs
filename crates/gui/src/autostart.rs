@@ -19,9 +19,9 @@ pub(crate) const AUTOSTART_ARG: &str = "--autostart";
 #[cfg(any(target_os = "macos", test))]
 const MACOS_AGENT_LABEL: &str = "local.game-accel.gui";
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 const WIN_TASK_USER: &str = "GameAccel";
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 const WIN_TASK_ADMIN: &str = "GameAccel (Admin)";
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
