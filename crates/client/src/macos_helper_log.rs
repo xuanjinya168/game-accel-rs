@@ -28,7 +28,7 @@ pub(crate) fn redact_logged_setting(key: &str, value: impl AsRef<str>) -> String
     }
 }
 
-pub(crate) fn is_sensitive_setting_key(key: &str) -> bool {
+fn is_sensitive_setting_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     ["password", "secret", "token", "passphrase"]
         .iter()

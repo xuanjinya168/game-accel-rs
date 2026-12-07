@@ -225,9 +225,7 @@ fn describe(dictionary: &Dictionary) -> String {
     for (key, value) in keys.into_iter().zip(values) {
         let key = unsafe { CFString::wrap_under_get_rule(key.cast()) }.to_string();
         let value = unsafe { CFType::wrap_under_get_rule(value) };
-        let rendered = if crate::macos_helper_log::is_sensitive_setting_key(&key) {
-            "<redacted>".to_string()
-        } else if let Some(text) = value.downcast::<CFString>() {
+        let raw = if let Some(text) = value.downcast::<CFString>() {
             text.to_string()
         } else if let Some(number) = value.downcast::<CFNumber>() {
             number
@@ -246,6 +244,7 @@ fn describe(dictionary: &Dictionary) -> String {
         } else {
             "<?>".to_string()
         };
+        let rendered = crate::macos_helper_log::redact_logged_setting(&key, raw);
         parts.push(format!("{key}={rendered}"));
     }
     parts.join(", ")
