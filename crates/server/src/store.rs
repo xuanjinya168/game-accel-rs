@@ -26,7 +26,7 @@ pub struct LinkRecord {
     #[serde(default)]
     pub traffic_limit_gb: Option<f64>,
     #[serde(default)]
-    pub expire_at: Option<String>, // YYYY-MM-DD
+    pub expire_at: Option<String>, // 日期，形如 YYYY-MM-DD
     #[serde(default)]
     pub tx_bytes: u64,
     #[serde(default)]
@@ -53,8 +53,8 @@ pub struct PanelConfig {
     pub links: Vec<LinkRecord>,
 }
 
-/// Transport-agnostic active connection handle so admin disable / token-reset / quota kicks
-/// terminate both QUIC (`GACL`/`Hysteria2`) and TCP (`AnyTLS`) client sessions immediately.
+/// 与传输无关的活动连接句柄，这样管理端禁用、重置令牌或配额踢人
+/// 会立刻结束 QUIC（`GACL` / `Hysteria2`）和 TCP（`AnyTLS`）客户端会话。
 #[derive(Debug)]
 pub enum ActiveConn {
     Quic(quinn::Connection),
@@ -110,8 +110,8 @@ impl LiveCounters {
     }
 }
 
-/// Distinguishes unknown SHA-256 hashes (non-AnyTLS traffic -> HTTP fallback) from valid tokens
-/// belonging to disabled/expired/over-limit links (denied auth -> close without fallback).
+/// 区分未知的 SHA-256 哈希（非 AnyTLS 流量，走 HTTP 回退）和属于已禁用、已过期或超限链接的合法令牌
+/// （拒绝认证，关掉，不回退）。
 pub enum AnyTlsAuthResult {
     Ok(AuthTicket),
     Denied(anyhow::Error),
@@ -125,7 +125,7 @@ pub struct AuthTicket {
     pub counters: Arc<LiveCounters>,
 }
 
-/// RAII guard for a registered QUIC connection; guarantees unregistration on any exit path.
+/// 已登记的 QUIC 连接的 RAII 守卫；任何退出路径都会保证注销。
 pub struct ConnGuard {
     counters: Arc<LiveCounters>,
     cid: u64,
@@ -261,8 +261,8 @@ impl AppState {
             cfg.udp_port = params.udp_port;
             cfg.tcp_port = params.tcp_port.filter(|&p| p > 0);
             cfg.insecure = params.insecure;
-            // The initial password only seeds a brand-new data file. Re-applying it on every
-            // start would silently revert passwords changed in the panel (reset via `gacl` menu).
+            // 初始密码只给全新的数据文件播种。每次启动都重新套上的话，
+            // 会悄悄把面板里改过的密码改回去（用 `gacl` 菜单重置）。
             if params
                 .initial_panel_pass
                 .as_deref()
@@ -279,7 +279,7 @@ impl AppState {
             }
             (cfg, None)
         } else {
-            // Only surface the password when we generated it; never echo a user-supplied one.
+            // 只在我们生成密码时把它露出来；绝不回显用户提供的密码。
             let (admin_pass, generated) = match params.initial_panel_pass.filter(|s| !s.is_empty())
             {
                 Some(p) => (p, false),
@@ -356,8 +356,7 @@ impl AppState {
         }
         let tmp = self.data_path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(snapshot)?;
-        // Link tokens are stored in plaintext: create the file as 0600 from the start instead of
-        // writing it world-readable and tightening permissions afterwards.
+        // 链接令牌明文存放：一开始就按 0600 创建文件，而不是先写成所有人可读再收紧权限。
         #[cfg(unix)]
         {
             use std::io::Write;
@@ -368,7 +367,7 @@ impl AppState {
                 .truncate(true)
                 .mode(0o600)
                 .open(&tmp)?;
-            // `mode` only applies on create; fix a leftover tmp from an older version.
+            // `mode` 只在创建时生效；修一下旧版本留下的临时文件。
             let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
             f.write_all(text.as_bytes())?;
         }
@@ -432,7 +431,7 @@ impl AppState {
         &self.data_path
     }
 
-    // ---------- Access Audit Delegation ----------
+    // 访问审计委托
 
     pub fn is_access_log_enabled(&self) -> bool {
         self.audit.is_enabled()
@@ -476,7 +475,7 @@ impl AppState {
         self.audit.clear()
     }
 
-    // ---------- Panel Auth & Sessions Delegation ----------
+    // 面板认证和会话委托
 
     pub fn verify_login(&self, user: &str, pass: &str) -> Option<String> {
         let cfg = self.config_read();
@@ -524,7 +523,7 @@ impl AppState {
         Ok(())
     }
 
-    // ---------- Data-Plane Token Auth & Live Connection Registry ----------
+    // 数据面令牌认证和活动连接登记
 
     pub fn authenticate_token(&self, token: &str) -> Result<AuthTicket> {
         let cfg = self.config_read();
@@ -553,9 +552,9 @@ impl AppState {
         }
     }
 
-    /// Authenticate an AnyTLS client using the 32-byte `SHA-256(token)` prefix.
-    /// Evaluates every link with constant-time slice comparison so unknown traffic
-    /// falls back cleanly while disabled/expired/over-limit links are explicitly denied.
+    /// 用 32 字节的 `SHA-256(token)` 前缀认证 AnyTLS 客户端。
+    /// 每条链接都做常数时间的切片比较，这样未知流量干净回退，
+    /// 已禁用、已过期或超限的链接则被明确拒绝。
     pub fn authenticate_token_sha256(&self, hash: &[u8; 32]) -> AnyTlsAuthResult {
         let cfg = self.config_read();
         let mut matched: Option<&LinkRecord> = None;
@@ -616,7 +615,7 @@ impl AppState {
         })
     }
 
-    // ---------- Panel Queries & CRUD ----------
+    // 面板查询和增删改
 
     pub fn overview(&self) -> OverviewView {
         let cfg = self.config_read();
@@ -1179,7 +1178,7 @@ mod tests {
             initial_panel_pass: pass.map(str::to_string),
         };
 
-        // First init with a supplied password: used, but not returned for logging.
+        // 第一次用提供的密码初始化：用了，但不返回出来记日志。
         let (state, gen_pass) = AppState::load_or_init(params(Some("firstPass1"))).unwrap();
         assert!(
             gen_pass.is_none(),
@@ -1191,7 +1190,7 @@ mod tests {
             .unwrap();
         drop(state);
 
-        // Restart with the same (stale) flag: must NOT revert the panel-changed password.
+        // 带着同一个（过期的）标志重启：不得把面板里改过的密码改回去。
         let (state, gen_pass) = AppState::load_or_init(params(Some("firstPass1"))).unwrap();
         assert!(gen_pass.is_none());
         assert!(state.verify_login("admin", "firstPass1").is_none());
@@ -1206,7 +1205,7 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
 
-        // Fresh init without a password: random one is generated and returned once.
+        // 没有密码的全新初始化：生成一个随机密码，只返回一次。
         let (_state, gen_pass) = AppState::load_or_init(params(None)).unwrap();
         assert!(gen_pass.is_some_and(|p| p.len() == 12));
         let _ = std::fs::remove_file(&path);

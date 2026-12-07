@@ -16,8 +16,8 @@ use eframe::egui::{
 };
 
 impl GameAccelApp {
-    /// Renders the 68px ultra-slim vertical icon rail matching `v03_cockpit_preview.html`:
-    /// top Terracotta brand mark, 4 gamer tabs with clean surface card highlight (no orange stripe),
+    /// 画 68 像素的超窄垂直图标栏，对应 `v03_cockpit_preview.html`：
+    /// 顶部是陶土品牌标记，4 个玩家标签用干净的表面卡片高亮（没有橙色条）。
     /// and `运维` cleanly isolated at the bottom.
     pub(crate) fn render_sidebar_contents(
         &mut self,
@@ -27,7 +27,7 @@ impl GameAccelApp {
     ) {
         ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
 
-        // Brand Bolt Mark (36x36 centered inside 52px rail width, acts as frameless drag handle)
+        // 品牌闪电标记（52 像素栏宽里居中的 36x36，兼作无边框拖动把手）
         let (brand_slot, brand_resp) =
             ui.allocate_exact_size(Vec2::new(52.0, 40.0), Sense::click_and_drag());
         if brand_resp.drag_started_by(PointerButton::Primary) {
@@ -159,7 +159,7 @@ impl GameAccelApp {
     ) {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-        // Slim 28px frameless studio topbar matching `v03_cockpit_preview.html`
+        // 28 像素的窄无边框工作室顶栏，对应 `v03_cockpit_preview.html`
         aligned_row(ui, 28.0, |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let page_title = match self.active_tab {
@@ -185,7 +185,7 @@ impl GameAccelApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
             }
 
-            // Soft recessed well port badge (`127.0.0.1:1080`, click to copy)
+            // 柔和内凹的端口徽章（`127.0.0.1:1080`，点击复制）
             let addr_str = self.cfg.listen_addr.clone();
             let port_galley = ui.fonts(|f| {
                 f.layout_no_wrap(addr_str.clone(), FontId::monospace(11.5), p.text_muted)
@@ -215,7 +215,7 @@ impl GameAccelApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
-                // Close button (minimize to system tray)
+                // 关闭按钮（收到系统托盘）
                 let (c_rect, c_resp) =
                     ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
                 if c_resp.hovered() {
@@ -240,7 +240,7 @@ impl GameAccelApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
-                // Maximize / Restore button
+                // 最大化或还原按钮
                 let (x_rect, x_resp) =
                     ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
                 if x_resp.hovered() {
@@ -264,7 +264,7 @@ impl GameAccelApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                 }
 
-                // Minimize button
+                // 最小化按钮
                 let (m_rect, m_resp) =
                     ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
                 if m_resp.hovered() {
@@ -276,7 +276,7 @@ impl GameAccelApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
 
-                // Uniform borderless Theme toggle (Sun / Moon) matching window controls
+                // 无边框的主题开关（太阳或月亮），和窗口控件一致
                 let (t_rect, t_resp) =
                     ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
                 if t_resp.hovered() {
@@ -328,7 +328,7 @@ impl GameAccelApp {
                     draw_status_pill(ui, &pill_txt, dot_col, bg, fg, stroke_col);
                 }
 
-                // Remaining empty header area -> frameless window drag handle
+                // 剩下的空白标题区，作为无边框窗口的拖动把手
                 let gap_w = ui.available_width();
                 if gap_w > 6.0 {
                     let (_, gap_resp) =

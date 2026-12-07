@@ -1,17 +1,13 @@
-//! Small shared UDP socket helpers used by both the client data plane (TUN direct UDP)
-//! and the server NAT / Hysteria2 UDP relays:
-//!
-//! - [`disable_udp_connreset`]: sets `SIO_UDP_CONNRESET = FALSE` on Windows forwarding UDP
-//!   sockets (checking `WSAIoctl`'s return code) so ICMP Port Unreachable never poisons
-//!   `recv_from` with `WSAECONNRESET` (10054).
-//! - [`RecvErrorTracker`]: absorbs isolated per-datagram `recv_from` errors while terminating
-//!   the receive loop on a sustained error streak so the next outbound packet rebuilds the
-//!   session instead of keeping a broken socket alive forever.
-//! - [`is_recoverable_recv_error`]: classifies per-datagram `recv_from` errors.
-//! - [`try_send_to`]: a truly non-blocking `send_to` that never awaits socket writability,
-//!   so one saturated per-flow socket can never stall a shared dispatch loop.
-//! - [`tune_socket_buffers`]: sets `SO_RCVBUF` / `SO_SNDBUF`, reads the effective values
-//!   back and warns when the kernel silently clamped them (e.g. Linux `rmem_max`).
+//! 客户端直连 UDP 和服务端 NAT / Hysteria2 UDP 中继共用的套接字工具：
+//! - [`disable_udp_connreset`]：在 Windows 转发用的 UDP 套接字上把 `SIO_UDP_CONNRESET` 设为 `FALSE`
+//!   （检查 `WSAIoctl` 的返回值），避免 ICMP 端口不可达把 `recv_from` 污染成 `WSAECONNRESET`（10054）。
+//! - [`RecvErrorTracker`]：吃掉零星的单包 `recv_from` 错误；连续错误达到上限就退出接收循环，
+//!   让下一个发出的包重建会话，而不是把一只坏套接字一直留着。
+//! - [`is_recoverable_recv_error`]：判断一次 `recv_from` 错误是不是单包级别的。
+//! - [`try_send_to`]：真正不阻塞的 `send_to`。不会等套接字变得可写，
+//!   所以一条流的发送缓冲满了，不会卡住共用的发送循环。
+//! - [`tune_socket_buffers`]：设置 `SO_RCVBUF` / `SO_SNDBUF`，读回实际值，
+//!   并在内核悄悄把缓冲裁小（例如 Linux 的 `rmem_max`）时打出警告。
 
 use std::io;
 use std::net::SocketAddr;
@@ -21,8 +17,8 @@ use tracing::{debug, warn};
 static WOULD_BLOCK_DROPS: AtomicU64 = AtomicU64::new(0);
 static SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a UDP `recv_from` error is transient for an unconnected per-flow socket, i.e.
-/// the receive loop must keep running instead of silently going deaf (one-way black hole).
+/// 未连接的、按流使用的 UDP 套接字上，这次 `recv_from` 错误是不是暂时的。
+/// 暂时的话接收循环必须继续，否则这条流会变成只发不收的黑洞。
 pub fn is_recoverable_recv_error(err: &io::Error) -> bool {
     match err.kind() {
         io::ErrorKind::ConnectionReset
@@ -34,35 +30,34 @@ pub fn is_recoverable_recv_error(err: &io::Error) -> bool {
         _ => {}
     }
     match err.raw_os_error() {
-        // Windows: WSAEMSGSIZE, WSAENETRESET, WSAECONNRESET, WSAECONNREFUSED,
-        // WSAENETUNREACH, WSAEHOSTUNREACH, WSAETIMEDOUT (ICMP-driven, per-datagram).
+        // Windows 错误码：WSAEMSGSIZE、WSAENETRESET、WSAECONNRESET、WSAECONNREFUSED、
+        // WSAENETUNREACH、WSAEHOSTUNREACH、WSAETIMEDOUT（由 ICMP 触发，按数据报计）。
         #[cfg(windows)]
         Some(10040 | 10052 | 10054 | 10061 | 10051 | 10065 | 10060) => true,
-        // Unix: ECONNREFUSED / EHOSTUNREACH / ENETUNREACH / EMSGSIZE from `IP_RECVERR`-style
-        // ICMP error reporting are per-datagram too (errno values differ between Linux and macOS).
+        // Unix：来自 `IP_RECVERR` 风格 ICMP 错误上报的 ECONNREFUSED / EHOSTUNREACH /
+        // ENETUNREACH / EMSGSIZE 也是按数据报计的（Linux 和 macOS 的 errno 数值不同）。
         #[cfg(unix)]
         Some(libc::ECONNREFUSED | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::EMSGSIZE) => true,
         _ => false,
     }
 }
 
-/// Maximum consecutive recoverable `recv_from` errors tolerated on a forwarding UDP socket
-/// before its receive loop exits so the next outbound datagram rebuilds a fresh session.
-/// Sporadic ICMP / oversized datagrams (`< MAX_CONSECUTIVE_RECV_ERRORS`) are absorbed and
-/// cleared as soon as a valid datagram arrives.
+/// 转发用 UDP 套接字上，连续可恢复的 `recv_from` 错误最多容忍这么多次，
+/// 超过后接收循环退出，下一个发出的数据报会重建一个新会话。
+/// 零星的 ICMP 或超大数据报（少于 `MAX_CONSECUTIVE_RECV_ERRORS`）会被吃掉，
+/// 一旦收到合法数据报就清零。
 pub const MAX_CONSECUTIVE_RECV_ERRORS: u32 = 8;
 
-/// Decision returned by [`RecvErrorTracker`] on a `recv_from` error.
+/// [`RecvErrorTracker`] 在 `recv_from` 出错时返回的决定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvErrorAction {
-    /// Sporadic transient error: keep receiving on the existing socket.
+    /// 零星的暂时错误：继续在现有套接字上接收。
     Continue,
-    /// Non-recoverable error or sustained error streak: exit the receive loop so the session
-    /// is evicted and rebuilt on the next outbound packet.
+    /// 不可恢复的错误，或错误持续成串：退出接收循环，会话被清掉，下一个发出的包会重建。
     AbortSession,
 }
 
-/// Per-socket consecutive receive-error tracker for UDP forwarding loops.
+/// 按套接字统计连续接收错误，供 UDP 转发循环使用。
 #[derive(Debug, Default)]
 pub struct RecvErrorTracker {
     streak: u32,
@@ -94,12 +89,12 @@ impl RecvErrorTracker {
     }
 }
 
-/// Disable Windows Winsock `SIO_UDP_CONNRESET` (`FALSE`) on an unconnected forwarding UDP
-/// socket so an ICMP Port Unreachable for one destination never queues a `WSAECONNRESET`
-/// (`10054`) failure on `recv_from`. Always checks `WSAIoctl`'s return value.
+/// 在未连接的转发 UDP 套接字上关闭 Windows Winsock 的 `SIO_UDP_CONNRESET`（设为 `FALSE`），
+/// 避免某一个目的地的 ICMP 端口不可达在 `recv_from` 上排队出 `WSAECONNRESET`（`10054`）。
+/// 始终检查 `WSAIoctl` 的返回值。
 #[cfg(windows)]
 pub fn disable_udp_connreset<S: std::os::windows::io::AsRawSocket>(sock: &S) -> io::Result<()> {
-    // IOC_IN (0x8000_0000) | IOC_VENDOR (0x1800_0000) | 12
+    // 控制码：IOC_IN（0x8000_0000）| IOC_VENDOR（0x1800_0000）| 12
     const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
 
     #[link(name = "ws2_32")]
@@ -120,8 +115,8 @@ pub fn disable_udp_connreset<S: std::os::windows::io::AsRawSocket>(sock: &S) -> 
 
     let enable: u32 = 0;
     let mut bytes_returned: u32 = 0;
-    // SAFETY: `sock` is a valid socket handle owned/borrowed by caller; `enable` and
-    // `bytes_returned` are live 4-byte stack locals for this synchronous ioctl.
+    // SAFETY：`sock` 是调用方拥有或借用的有效套接字句柄；`enable` 和
+    // `bytes_returned` 是这次同步 ioctl 期间活着的 4 字节栈变量。
     let rc = unsafe {
         WSAIoctl(
             sock.as_raw_socket() as usize,
@@ -147,21 +142,19 @@ pub fn disable_udp_connreset<S>(_sock: &S) -> io::Result<()> {
     Ok(())
 }
 
-/// Outcome of a non-blocking UDP send.
+/// 非阻塞 UDP 发送的结果。
 #[derive(Debug)]
 pub enum TrySend {
     Sent(usize),
-    /// The kernel send buffer is full; the datagram was dropped (UDP semantics).
+    /// 内核发送缓冲已满；这个数据报被丢掉（UDP 语义）。
     WouldBlock,
     Failed(io::Error),
 }
 
-/// Non-blocking `send_to` straight on the OS socket.
-///
-/// Unlike `tokio::net::UdpSocket::try_send_to` this does not consult tokio's cached write
-/// readiness (which is still empty right after socket creation and would spuriously drop the
-/// very first datagram of every new flow); unlike `send_to().await` it never parks the caller
-/// when the socket buffer is full. A full buffer just drops this datagram.
+/// 直接在操作系统套接字上做非阻塞 `send_to`。
+/// 和 `tokio::net::UdpSocket::try_send_to` 不同，这里不看 tokio 缓存的可写状态
+/// （套接字刚创建时缓存还是空的，会误丢每条新流的第一个数据报）；
+/// 和 `send_to().await` 不同，缓冲满时也不会把调用方挂起。缓冲满就丢掉这个数据报。
 pub fn try_send_to(sock: &tokio::net::UdpSocket, payload: &[u8], dst: SocketAddr) -> TrySend {
     let sref = socket2::SockRef::from(sock);
     match sref.send_to(payload, &dst.into()) {
@@ -180,22 +173,22 @@ pub fn try_send_to(sock: &tokio::net::UdpSocket, payload: &[u8], dst: SocketAddr
     }
 }
 
-/// Total datagrams dropped by [`try_send_to`] because a socket send buffer was full.
+/// [`try_send_to`] 因为套接字发送缓冲已满而丢掉的数据报总数。
 pub fn would_block_drops() -> u64 {
     WOULD_BLOCK_DROPS.load(Ordering::Relaxed)
 }
 
-/// Total non-`WouldBlock` send failures seen by [`try_send_to`].
+/// [`try_send_to`] 看到的、不是 `WouldBlock` 的发送失败总数。
 pub fn send_errors() -> u64 {
     SEND_ERRORS.load(Ordering::Relaxed)
 }
 
-/// `true` when the effective kernel buffer is clearly smaller than requested (< 50%).
+/// 实际内核缓冲明显小于请求值（不到 50%）时为 `true`。
 pub fn buffer_is_clamped(requested: usize, effective: usize) -> bool {
     effective.saturating_mul(2) < requested
 }
 
-/// Effective socket buffer sizes after [`tune_socket_buffers`].
+/// [`tune_socket_buffers`] 之后的实际套接字缓冲大小。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferReport {
     pub recv: Option<usize>,
@@ -204,10 +197,10 @@ pub struct BufferReport {
     pub send_clamped: bool,
 }
 
-/// Request `target` bytes for both `SO_RCVBUF` and `SO_SNDBUF`, read the effective sizes back,
-/// and `warn!` when a set call fails or the kernel clamps the value below half of `target`
-/// (Linux: raise `net.core.rmem_max` / `wmem_max`). Set `quiet` for high-churn per-flow
-/// sockets so the warning is emitted at most once per process.
+/// 把 `SO_RCVBUF` 和 `SO_SNDBUF` 都请求成 `target` 字节，再读回实际大小。
+/// 设置失败，或内核把值裁到 `target` 的一半以下时打 `warn!`
+/// （Linux 上需要调高 `net.core.rmem_max` / `wmem_max`）。高周转的按流套接字设 `quiet`，
+/// 这样每个进程最多警告一次。
 pub fn tune_socket_buffers(
     sock: &socket2::Socket,
     target: usize,
@@ -284,7 +277,7 @@ mod tests {
                 10040
             )));
         }
-        // Unix per-datagram ICMP errnos (differ between Linux and macOS/BSD) must stay recoverable.
+        // Unix 上按数据报计的 ICMP errno（Linux 和 macOS/BSD 数值不同）必须保持可恢复。
         #[cfg(unix)]
         for code in [
             libc::ECONNREFUSED,
@@ -314,7 +307,7 @@ mod tests {
     async fn try_send_to_delivers_first_datagram_on_fresh_socket() {
         let rx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let tx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // The very first send on a freshly created socket must not be dropped.
+        // 刚创建的套接字上，第一次发送绝不能被丢掉。
         match try_send_to(&tx, b"hello", rx.local_addr().unwrap()) {
             TrySend::Sent(5) => {}
             other => panic!("unexpected: {other:?}"),
@@ -335,16 +328,16 @@ mod tests {
         for _ in 1..MAX_CONSECUTIVE_RECV_ERRORS {
             assert_eq!(tracker.on_err(&transient), RecvErrorAction::Continue);
         }
-        // Valid datagram resets the streak -> subsequent sporadic errors still continue.
+        // 合法数据报会把连续计数清零，之后的零星错误仍然继续。
         tracker.on_ok();
         assert_eq!(tracker.streak(), 0);
         for _ in 1..MAX_CONSECUTIVE_RECV_ERRORS {
             assert_eq!(tracker.on_err(&transient), RecvErrorAction::Continue);
         }
-        // Reaching the consecutive limit aborts the session so it gets rebuilt.
+        // 连续错误达到上限就中止会话，让它被重建。
         assert_eq!(tracker.on_err(&transient), RecvErrorAction::AbortSession);
 
-        // Non-recoverable errors abort immediately on the first occurrence.
+        // 不可恢复的错误第一次出现就立刻中止。
         let mut fresh = RecvErrorTracker::new();
         let fatal = io::Error::from(io::ErrorKind::InvalidInput);
         assert_eq!(fresh.on_err(&fatal), RecvErrorAction::AbortSession);
@@ -353,15 +346,15 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn sio_udp_connreset_checks_return_value_and_suppresses_10054() {
-        // 1. Calling `disable_udp_connreset` on a TCP socket must return a Winsock error,
-        //    proving `WSAIoctl`'s return code is genuinely checked.
+        // 1. 在 TCP 套接字上调用 `disable_udp_connreset` 必须返回 Winsock 错误，
+        //    证明 `WSAIoctl` 的返回码确实被检查了。
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         assert!(
             disable_udp_connreset(&tcp).is_err(),
             "SIO_UDP_CONNRESET on a TCP socket must fail and propagate the error"
         );
 
-        // 2. Pick a guaranteed-closed UDP port on loopback.
+        // 2. 在回环上挑一个肯定已关闭的 UDP 端口。
         let closed_port = {
             let tmp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             tmp.local_addr().unwrap()
@@ -373,9 +366,9 @@ mod tests {
         disable_udp_connreset(&std_sock).expect("SIO_UDP_CONNRESET = FALSE must succeed on UDP");
         let sock = tokio::net::UdpSocket::from_std(std_sock).unwrap();
 
-        // Blast closed port repeatedly -> without SIO_UDP_CONNRESET=FALSE, Windows queues
-        // WSAECONNRESET (10054) on `sock.recv_from`. With it disabled, zero 10054s arrive
-        // and the real peer reply comes through cleanly.
+        // 反复轰已关闭的端口。若没有 SIO_UDP_CONNRESET=FALSE，Windows 会在
+        // `sock.recv_from` 上排队 WSAECONNRESET（10054）。关掉之后不应出现 10054，
+        // 真正的对端回复能干净地收到。
         for _ in 0..20 {
             sock.send_to(b"probe-closed", closed_port).await.unwrap();
         }

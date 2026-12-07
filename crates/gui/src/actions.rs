@@ -20,7 +20,7 @@ impl GameAccelApp {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
-    /// Persist `cfg.custom_rules` and hot-swap them into any running `Router` immediately.
+    /// 把 `cfg.custom_rules` 存下来，并立刻热替换进任何正在跑的 `Router`。
     pub(crate) fn apply_custom_rules(&mut self) {
         self.custom_rules_cell.replace(&self.cfg.custom_rules);
         save_config(&self.cfg);
@@ -75,8 +75,8 @@ impl GameAccelApp {
         if self.cfg.route_mode == mode {
             return;
         }
-        // When entering Dual mode with no domestic exit chosen yet, auto-pick another node
-        // if available so dual-node routing works immediately in 1 click.
+        // 进入双节点模式时如果还没选国内出口，有别的节点就自动挑一个，
+        // 这样点一次就能立刻按双节点分流。
         if mode == RouteMode::Dual
             && self.cfg.domestic_node().is_none()
             && let Some(other) = self
@@ -93,8 +93,8 @@ impl GameAccelApp {
         self.route_mode_cell.set(mode);
         save_config(&self.cfg);
 
-        // Entering Dual mode requires dialing the secondary node if it wasn't already dialled
-        // in the current session. Leaving Dual (Dual -> Rule/Global/Direct) is hot & instant.
+        // 进入双节点模式时，如果当前会话还没拨过副节点，就需要拨它。
+        // 离开双节点（双节点到规则、全局或直连）是热的、立刻生效。
         let desired_secondary = self.desired_secondary_node_id();
         if self.state != ConnState::Disconnected
             && mode == RouteMode::Dual
@@ -134,8 +134,8 @@ impl GameAccelApp {
         }
     }
 
-    /// Returns `Some(id)` when `Dual` mode needs a distinct secondary tunnel; `None` if not
-    /// in `Dual` mode, no domestic node is chosen, or the user chose the same node as primary.
+    /// `Dual` 模式需要一条不同的副隧道时返回 `Some(id)`；不在 `Dual` 模式、
+    /// 没选国内节点，或用户选了和主节点相同的节点时返回 `None`。
     fn desired_secondary_node_id(&self) -> Option<String> {
         if self.cfg.route_mode != RouteMode::Dual {
             return None;
@@ -158,16 +158,20 @@ impl GameAccelApp {
             self.cfg.proxy_mode = mode;
             save_config(&self.cfg);
             if self.state == ConnState::Disconnected {
+                logger::log_line("DEBUG", "macOS 切换接管模式：当前未连接，仅保存配置");
                 return;
             }
-            // Tear down the active session cleanly (so its macOS network helper restores
-            // routes / system proxy and releases `local_session_lock`) before reconnecting
-            // in the new mode.
+            // 先干净地拆掉当前会话（让它的 macOS 网络助手恢复路由和系统代理，
+            // 并放开 `local_session_lock`），再按新模式重连。
             let mode_label = match mode {
                 ProxyMode::Tun => "游戏 TUN",
                 ProxyMode::SystemProxy => "系统代理",
                 ProxyMode::Manual => "仅端口",
             };
+            logger::log_line(
+                "INFO",
+                &format!("macOS 切换接管模式：{mode_label}（先断开旧会话，等待网络恢复后重连）"),
+            );
             self.stop_connect();
             self.state = ConnState::Connecting;
             self.pending_mode_reconnect = Some(Instant::now() + Duration::from_millis(250));
@@ -180,8 +184,8 @@ impl GameAccelApp {
 
     #[cfg(not(target_os = "macos"))]
     fn switch_proxy_mode_active(&mut self, mode: ProxyMode) {
-        // TUN needs admin rights: ask first, and only switch once the user agrees to restart
-        // elevated (the current mode stays untouched if they cancel).
+        // TUN 需要管理员权限：先问，用户同意以提升权限重启之后才切换
+        // （取消的话当前模式保持不动）。
         if mode == ProxyMode::Tun && !self.is_admin {
             self.tun_admin_prompt = Some(crate::TunAdminPrompt {
                 auto_connect: self.state != ConnState::Disconnected,
@@ -197,8 +201,8 @@ impl GameAccelApp {
             return;
         }
 
-        // SystemProxy <-> Manual share the exact same QUIC + local mixed proxy session:
-        // hot-toggle Windows system proxy without dropping the tunnel.
+        // 系统代理和手动模式共用同一条 QUIC 加本地混合代理会话：
+        // 热切换 Windows 系统代理，不拆隧道。
         if prev != ProxyMode::Tun && mode != ProxyMode::Tun {
             match mode {
                 ProxyMode::SystemProxy => {
@@ -236,8 +240,7 @@ impl GameAccelApp {
             return;
         }
 
-        // Transitions involving TUN require tearing down the old session first so the
-        // local listener port and Wintun adapter finish releasing before reconnecting.
+        // 涉及 TUN 的切换必须先拆掉旧会话，让本地监听端口和 Wintun 适配器释放完再重连。
         let mode_label = match mode {
             ProxyMode::Tun => "TUN 全局",
             ProxyMode::SystemProxy => "系统代理",
@@ -250,7 +253,7 @@ impl GameAccelApp {
         self.show_toast(format!("正在切换为{mode_label}模式..."));
     }
 
-    /// (attempt, seconds until it fires) while a reconnect is pending or in flight.
+    /// 重连等待中或进行中时，返回（第几次尝试，还有多少秒触发）。
     pub(crate) fn reconnect_status(&self) -> Option<(u32, u64)> {
         self.reconnect.in_progress().then(|| {
             (
@@ -295,7 +298,7 @@ impl GameAccelApp {
                 self.last_error = Some(err.clone());
                 self.push_log(err);
             } else {
-                // User clicked connect: offer to restart elevated and connect automatically.
+                // 用户点了连接：提议以提升权限重启，并自动连接。
                 self.tun_admin_prompt = Some(crate::TunAdminPrompt {
                     auto_connect: true,
                     wake: true,
@@ -310,8 +313,8 @@ impl GameAccelApp {
         self.session_secondary_node_id = None;
         self.session_id = self.session_id.wrapping_add(1);
         let session_id = self.session_id;
-        // Allocate fresh stats per session so a winding-down previous task cannot
-        // reset `connected` or counters of the newly started session.
+        // 每个会话分配新的统计，这样正在收尾的上一个任务
+        // 不能把新会话的 `connected` 或计数清掉。
         self.stats = Arc::new(ClientStats::default());
         self.telemetry.reset();
         self.state = ConnState::Connecting;
@@ -387,6 +390,14 @@ impl GameAccelApp {
             }),
             ProxyMode::Manual => None,
         };
+        #[cfg(target_os = "macos")]
+        logger::log_line(
+            "INFO",
+            &format!(
+                "macOS 连接：接管模式 {macos_mode:?}，系统代理防覆写守护 {}",
+                self.cfg.proxy_guard
+            ),
+        );
 
         self.rt.spawn(async move {
             #[cfg(target_os = "macos")]
@@ -558,7 +569,7 @@ impl GameAccelApp {
 }
 
 impl GameAccelApp {
-    /// Drive periodic update checks and surface a one-time toast for a new version.
+    /// 驱动周期性的更新检查，有新版本时只提示一次。
     pub(crate) fn tick_updater(&mut self, ctx: &egui::Context) {
         let rt = self.rt.clone();
         self.updater
@@ -578,7 +589,7 @@ impl GameAccelApp {
         }
     }
 
-    /// Restore network state, launch the downloaded installer and exit so it can replace files.
+    /// 恢复网络状态，启动下载好的安装包，然后退出，好让它替换文件。
     pub(crate) fn install_update(&mut self, installer: &std::path::Path) {
         if self.state != ConnState::Disconnected {
             self.stop_connect();
@@ -590,7 +601,7 @@ impl GameAccelApp {
                 self.single_instance.take();
                 self.really_quit = true;
                 std::thread::spawn(|| {
-                    // Leave a moment for async teardown (routes / proxy) before exiting.
+                    // 退出前给异步拆卸（路由、代理）留一点时间。
                     std::thread::sleep(Duration::from_millis(400));
                     crate::hard_exit(0);
                 });
@@ -604,8 +615,8 @@ impl GameAccelApp {
 }
 
 impl GameAccelApp {
-    /// Restart this app elevated (UAC). The current session is only torn down once the
-    /// elevated instance has actually been started, so cancelling UAC changes nothing.
+    /// 以提升权限重启这个应用（UAC）。只有提升后的实例真的启动了，才拆当前会话，
+    /// 所以取消 UAC 什么都不会变。
     pub(crate) fn restart_as_admin(&mut self, auto_connect: bool) {
         save_config(&self.cfg);
         let args = if auto_connect {
@@ -622,7 +633,7 @@ impl GameAccelApp {
                 }
                 self.really_quit = true;
                 std::thread::spawn(|| {
-                    // Let async teardown (listener, routes, system proxy) finish first.
+                    // 先让异步拆卸（监听、路由、系统代理）做完。
                     std::thread::sleep(Duration::from_millis(400));
                     crate::hard_exit(0);
                 });
@@ -634,7 +645,7 @@ impl GameAccelApp {
         }
     }
 
-    /// "TUN needs admin — restart elevated?" confirmation dialog.
+    /// 「TUN 需要管理员，是否以提升权限重启？」确认对话框。
     pub(crate) fn render_tun_admin_prompt(&mut self, ctx: &egui::Context, p: crate::ThemePalette) {
         use crate::widgets::{aligned_row, modal_dialog, primary_btn, soft_btn};
         use eframe::egui::{Align, Layout, RichText};
@@ -741,12 +752,13 @@ fn local_proxy_url(listen_addr: &str) -> String {
 
 #[cfg(target_os = "macos")]
 impl GameAccelApp {
-    /// Probe the resident helper once per session; further calls wait for the result.
+    /// 每个会话探测一次游戏加速；之后的调用等这次结果。
     pub(crate) fn request_resident_status(&mut self, ctx: &egui::Context) {
         if !matches!(self.resident_service, crate::ResidentServiceUi::Unknown) {
             return;
         }
         self.resident_service = crate::ResidentServiceUi::Pending;
+        logger::log_line("DEBUG", "macOS 游戏加速：开始探测状态");
         let tx = self.event_tx.clone();
         let ctx = ctx.clone();
         self.rt.spawn(async move {
@@ -756,11 +768,11 @@ impl GameAccelApp {
         });
     }
 
-    /// Install, upgrade, or remove the resident helper. Disallowed while a tunnel session is
-    /// active so uninstalling never kills a live lease and triggers an auto-reconnect reinstall.
+    /// 安装、升级或移除游戏加速。隧道会话还在时不允许做，
+    /// 这样卸载不会杀掉还活着的租约，再触发自动重连时的重新安装。
     pub(crate) fn toggle_resident_service(&mut self, ctx: &egui::Context) {
         if self.state != ConnState::Disconnected {
-            self.show_toast("请先断开加速后再安装、升级或卸载常驻网络助手");
+            self.show_toast("请先断开加速后再安装、升级或卸载游戏加速");
             return;
         }
         let crate::ResidentServiceUi::Ready(status) = self.resident_service else {
@@ -773,6 +785,10 @@ impl GameAccelApp {
             | client::macos_network::ResidentServiceStatus::InstalledNotRunning => (false, "卸载"),
         };
         self.resident_service = crate::ResidentServiceUi::Busy;
+        logger::log_line(
+            "INFO",
+            &format!("macOS 游戏加速：开始{verb}（当前状态 {status:?}）"),
+        );
         let tx = self.event_tx.clone();
         let ctx = ctx.clone();
         self.rt.spawn(async move {
@@ -787,7 +803,7 @@ impl GameAccelApp {
             let result = match result {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(e)) => Err(format!("{e:#}")),
-                Err(e) => Err(format!("常驻网络助手任务异常中止: {e}")),
+                Err(e) => Err(format!("游戏加速任务异常中止: {e}")),
             };
             let _ = tx.send(AsyncEvent::ResidentDone { verb, result });
             ctx.request_repaint();

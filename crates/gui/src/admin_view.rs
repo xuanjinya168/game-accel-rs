@@ -33,7 +33,7 @@ impl GameAccelApp {
             .unwrap_or_else(AdminServerProfile::default_tunnel);
         let logged_in = self.admin.is_logged_in_for(&active_srv.id);
 
-        // 1. Compact remote server selector & endpoint bar
+        // 1. 紧凑的远端服务器选择和端点条
         card_frame(p)
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
@@ -104,13 +104,13 @@ impl GameAccelApp {
 
         ui.add_space(8.0);
 
-        // 2. Login View vs Authenticated Dashboard
+        // 2. 登录视图，或已认证的仪表盘
         if !logged_in {
             self.render_admin_login_card(ui, &active_srv, p);
             return;
         }
 
-        // 3. Authenticated: 4 Equal-Height KPI Cards (with public_host + insecure exposed)
+        // 3. 已认证：4 张等高的指标卡（露出 public_host 和 insecure）
         if let Some(ov) = &self.admin.overview {
             ui.columns(4, |cols| {
                 let host_sub = if ov.sni.is_empty() || ov.public_host.eq_ignore_ascii_case(&ov.sni)
@@ -716,7 +716,7 @@ impl GameAccelApp {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 8.0;
 
-                // 1. Filter Toolbar: User Link Picker + Protocol Chips + Search + Count
+                // 1. 过滤工具条：用户链接选择、协议芯片、搜索和计数
                 aligned_row(ui, 28.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -793,7 +793,7 @@ impl GameAccelApp {
 
                 hairline_divider(ui, p);
 
-                // 2. Anti-Squeeze Fixed-Slot Table Header + Rows
+                // 2. 防挤压的固定槽表头和行
                 let row_w = ui.available_width();
                 let w_time = 88.0;
                 let w_user = 88.0;
@@ -872,7 +872,7 @@ impl GameAccelApp {
                                 let cy = row_rect.center().y;
                                 let mut x = row_rect.left();
 
-                                // Col 1: Time (MM-DD HH:MM:SS)
+                                // 第 1 列：时间（月-日 时:分:秒）
                                 let short_time = r.time.get(5..).unwrap_or(&r.time);
                                 painter.text(
                                     Pos2::new(x + 2.0, cy),
@@ -883,7 +883,7 @@ impl GameAccelApp {
                                 );
                                 x += w_time + col_gap;
 
-                                // Col 2: Link Name
+                                // 第 2 列：链接名
                                 let user_txt = elide_text(
                                     ui,
                                     &r.link_name,
@@ -899,7 +899,7 @@ impl GameAccelApp {
                                 );
                                 x += w_user + col_gap;
 
-                                // Col 3: Protocol Badge
+                                // 第 3 列：协议徽章
                                 let (p_bg, p_fg) = match r.proto.as_str() {
                                     "HTTPS" => (p.success_soft, p.success_text),
                                     "UDP" => (p.accent_soft, p.accent_text),
@@ -909,7 +909,7 @@ impl GameAccelApp {
                                 draw_cell_badge(painter, ui, Pos2::new(x, cy), &r.proto, p_bg, p_fg);
                                 x += w_proto + col_gap;
 
-                                // Col 4: Root Domain + Target (2 crisp stacked lines)
+                                // 第 4 列：根域名和目标（两行清晰叠放）
                                 let dom_txt = elide_text(
                                     ui,
                                     &r.root_domain,
@@ -938,7 +938,7 @@ impl GameAccelApp {
                                 );
                                 x += w_domain + col_gap;
 
-                                // Col 5: Client IP
+                                // 第 5 列：客户端 IP
                                 let ip_txt = elide_text(
                                     ui,
                                     &r.client_ip,
@@ -954,7 +954,7 @@ impl GameAccelApp {
                                 );
                                 x += w_ip + col_gap;
 
-                                // Col 6: Traffic + Duration
+                                // 第 6 列：流量和时长
                                 let io_top = elide_text(
                                     ui,
                                     &format!(
@@ -986,7 +986,7 @@ impl GameAccelApp {
                                 );
                                 x += w_io + col_gap;
 
-                                // Col 7: Status Badge
+                                // 第 7 列：状态徽章
                                 let (st_lbl, st_bg, st_fg) = match r.status.as_str() {
                                     "ok" => ("正常", p.success_soft, p.success_text),
                                     "denied" => ("拒绝", p.danger_soft, p.danger_text),
@@ -998,7 +998,7 @@ impl GameAccelApp {
                 }
             });
 
-        // User Link Filter Popover
+        // 用户链接过滤弹层
         if let Some(btn_rect) = picker_anchor {
             let menu_w = 180.0;
             let pos = Pos2::new(btn_rect.left(), btn_rect.bottom() + 4.0);
@@ -1072,7 +1072,7 @@ impl GameAccelApp {
         let mut update_pass = false;
 
         ui.columns(2, |cols| {
-            // Left Card: Node Public Endpoint & TLS Settings
+            // 左卡片：节点公网端点和 TLS 设置
             card_frame(p)
                 .inner_margin(Margin::symmetric(16, 14))
                 .show(&mut cols[0], |ui| {
@@ -1196,7 +1196,7 @@ impl GameAccelApp {
                     });
                 });
 
-            // Right Card: Change Admin Password
+            // 右卡片：修改管理员密码
             card_frame(p)
                 .inner_margin(Margin::symmetric(16, 14))
                 .show(&mut cols[1], |ui| {

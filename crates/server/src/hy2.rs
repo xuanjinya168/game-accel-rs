@@ -1,5 +1,5 @@
-//! Native Hysteria2 protocol support sharing the same QUIC/TLS 1.3 (ALPN `h3`) port,
-//! user tokens, traffic counters, quota/expiry enforcement, and access logs as `gacl://`.
+//! 原生 Hysteria2 协议支持，和 `gacl://` 共用同一个 QUIC/TLS 1.3（ALPN `h3`）端口、
+//! 用户令牌、流量计数、配额和到期执行，以及访问日志。
 
 use crate::dns;
 use crate::masquerade::{serve_masquerade_followup, serve_masquerade_h3};
@@ -218,8 +218,8 @@ async fn run_hy2_session(conn: quinn::Connection, ctx: Arc<StreamContext>) -> Re
     let udp_nat = Arc::new(Hy2UdpManager::new(conn.clone(), ctx.clone()));
     let dgram_conn = conn.clone();
     let dgram_nat = udp_nat.clone();
-    // IP-targeted (game) UDP datagrams are handled inline to preserve fragment order and avoid
-    // per-packet task spawn / permit drops; only domain targets offload DNS onto `resolve_slots`.
+    // 以 IP 为目标的（游戏）UDP 数据报在线内处理，以保住分片顺序，并避免按包拉起任务或丢掉许可；
+    // 只有域名目标才把 DNS 卸到 `resolve_slots` 上。
     let resolve_slots = Arc::new(tokio::sync::Semaphore::new(32));
     let dgram_task = tokio::spawn(async move {
         while let Ok(data) = dgram_conn.read_datagram().await {
@@ -489,8 +489,7 @@ impl Hy2UdpManager {
         };
         let sent = match protocol::udp::try_send_to(&session.socket, &payload, send_addr) {
             protocol::udp::TrySend::Sent(n) => n,
-            // Kernel send buffer full: drop instead of stalling the inline datagram loop
-            // that serves every other game flow on this connection.
+            // 内核发送缓冲满了：丢掉，而不是堵住这条连接上服务所有其他游戏流的线内数据报循环。
             protocol::udp::TrySend::WouldBlock => return Ok(()),
             protocol::udp::TrySend::Failed(e) => {
                 debug!("hy2 udp send to {send_addr} failed: {e}");

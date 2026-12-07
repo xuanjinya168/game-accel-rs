@@ -1,5 +1,5 @@
-//! Black-box integration tests for the Web Admin Panel & Subscription HTTP API
-//! (*Zero To Production in Rust* style: real TCP listener on ephemeral port `127.0.0.1:0`).
+//! Web 管理面板和订阅 HTTP API 的黑盒集成测试
+//! （《Zero To Production in Rust》的风格：在临时端口 `127.0.0.1:0` 上起真实 TCP 监听）。
 
 use protocol::domain::LinkStatus;
 use protocol::share::SubscriptionPayload;
@@ -43,7 +43,7 @@ async fn panel_http_lifecycle_and_subscription_contract() {
     let base = format!("http://{addr}");
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. Unauthenticated overview must return 401
+    // 1. 未认证的概览必须返回 401
     let unauth = client
         .get(format!("{base}/api/overview"))
         .send()
@@ -51,7 +51,7 @@ async fn panel_http_lifecycle_and_subscription_contract() {
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Login and extract session cookie
+    // 2. 登录并取出会话 cookie
     let login_res = client
         .post(format!("{base}/api/login"))
         .body(r#"{"username":"admin","password":"AdminSecret99"}"#)
@@ -71,7 +71,7 @@ async fn panel_http_lifecycle_and_subscription_contract() {
         .unwrap()
         .to_string();
 
-    // 3. Authenticated overview & create link
+    // 3. 已认证的概览，并创建链接
     let ov: OverviewView = serde_json::from_str(
         &client
             .get(format!("{base}/api/overview"))
@@ -106,7 +106,7 @@ async fn panel_http_lifecycle_and_subscription_contract() {
     let created: LinkView = serde_json::from_str(&created_resp.text().await.unwrap()).unwrap();
     assert_eq!(created.status, LinkStatus::Active);
 
-    // 4. Subscription endpoint returns valid SubscriptionPayload & Userinfo header
+    // 4. 订阅端点返回合法的 SubscriptionPayload 和 Userinfo 头
     let sub_resp = client
         .get(format!("{base}/sub/{}", created.token))
         .send()
@@ -118,7 +118,7 @@ async fn panel_http_lifecycle_and_subscription_contract() {
     assert_eq!(sub.nodes.len(), 1);
     assert_eq!(sub.nodes[0].server, "203.0.113.88:8443");
 
-    // 5. Disabling the link immediately blocks subscription access
+    // 5. 禁用链接后，订阅访问立刻被拦住
     let disable_body = serde_json::to_string(&UpdateLinkInput {
         name: None,
         enabled: Some(false),
@@ -240,7 +240,7 @@ async fn panel_and_subscription_include_anytls_when_tcp_port_enabled() {
     assert_eq!(parsed_tcp.server, "203.0.113.88:443");
     assert_eq!(parsed_tcp.sni, "edge.example.com");
 
-    // Subscription includes both UDP primary node and AnyTLS TCP backup node
+    // 订阅同时包含 UDP 主节点和 AnyTLS TCP 备用节点
     let sub: SubscriptionPayload = serde_json::from_str(
         &client
             .get(format!("{base}/sub/{}", links[0].token))
@@ -258,7 +258,7 @@ async fn panel_and_subscription_include_anytls_when_tcp_port_enabled() {
     assert_eq!(sub.nodes[1].protocol, NodeProtocol::AnyTls);
     assert_eq!(sub.nodes[1].server, "203.0.113.88:443");
 
-    // Clearing tcp_port via settings removes AnyTLS URI & drops subscription back to 1 node
+    // 在设置里清掉 tcp_port 会去掉 AnyTLS URI，订阅退回 1 个节点
     let upd = client
         .put(format!("{base}/api/settings/node"))
         .header(COOKIE, &raw_cookie)

@@ -16,7 +16,7 @@ use tracing::warn;
     about = "Minimal QUIC/UDP game accelerator & proxy client"
 )]
 struct Args {
-    /// Server address (`IP:port`, `[IPv6]:port`, or `domain:port`)
+    /// 服务端地址（`IP:port`、`[IPv6]:port` 或 `domain:port`）
     #[arg(short, long, default_value = "127.0.0.1:4433")]
     server: String,
 
@@ -29,49 +29,49 @@ struct Args {
     #[arg(short, long, default_value = "dev-secret-token")]
     token: String,
 
-    /// Transport protocol: gacl, hysteria2 (hy2), or anytls
+    /// 传输协议：gacl、hysteria2（hy2）或 anytls
     #[arg(long, default_value = "gacl", value_parser = parse_protocol)]
     protocol: NodeProtocol,
 
     #[arg(long, default_value_t = true)]
     game_dup: bool,
 
-    /// Enable TUN mode. On macOS, start TUN from the GameAccel app to authorize it.
+    /// 开启 TUN 模式。macOS 上请从 GameAccel 应用启动 TUN，以便完成授权。
     #[arg(long, default_value_t = false)]
     tun: bool,
 
     #[arg(long, default_value_t = false)]
     insecure: bool,
 
-    /// Optional Brutal congestion-control target rate in Mbps for TCP lane only (0 = BBR default)
+    /// 只给 TCP 车道用的可选 Brutal 拥塞控制目标速率，单位 Mbps（0 表示默认 BBR）
     #[arg(long, default_value_t = 0)]
     brutal_mbps: u32,
 
-    /// Routing mode: rule (split CN direct / rest proxied), global, or direct
+    /// 路由模式：rule（中国直连、其余走代理的分流）、global 或 direct
     #[arg(long, default_value = "rule", value_parser = parse_route_mode)]
     route: RouteMode,
 
-    /// Domestic (CN) egress: direct or node (node requires --secondary)
+    /// 国内（CN）出口：direct 或 node（node 需要 --secondary）
     #[arg(long, default_value = "direct", value_parser = parse_domestic)]
     domestic: DomesticEgress,
 
-    /// Domestic node address; enables the secondary tunnel
+    /// 国内节点地址；设置后会启用副隧道
     #[arg(long)]
     secondary: Option<String>,
 
-    /// Domestic node SNI (defaults to --server-name)
+    /// 国内节点 SNI（默认用 --server-name）
     #[arg(long)]
     secondary_server_name: Option<String>,
 
-    /// Domestic node auth token (defaults to --token)
+    /// 国内节点认证令牌（默认用 --token）
     #[arg(long)]
     secondary_token: Option<String>,
 
-    /// Domestic node protocol (defaults to --protocol)
+    /// 国内节点协议（默认用 --protocol）
     #[arg(long, value_parser = parse_protocol)]
     secondary_protocol: Option<NodeProtocol>,
 
-    /// Directory with direct-list.txt / proxy-list.txt / geoip-cn.txt overriding built-in rules
+    /// 放 direct-list.txt、proxy-list.txt、geoip-cn.txt 的目录，用来覆盖内置规则
     #[arg(long)]
     rules_dir: Option<std::path::PathBuf>,
 }
@@ -166,11 +166,11 @@ async fn main() -> Result<()> {
         rules_dir: args.rules_dir,
     };
 
-    // Reconnect (like the GUI) whenever an established session drops (`NetworkChanged` or
-    // `TunnelLost`, e.g. when the primary tunnel notices a NIC switch before the 2s route
-    // watcher confirms 2 samples). `Ok(())` is reserved strictly for caller-requested stop.
-    // While recovering, transient setup failures (DNS not back yet, handshake timeout) keep
-    // retrying with backoff; permanent ones (auth rejected, port in use) still exit.
+    // 已建立的会话掉了就重连（和 GUI 一样）：`NetworkChanged` 或 `TunnelLost`，
+    // 例如主隧道在 2 秒路由监视确认 2 次采样之前就发现了网卡切换。
+    // `Ok(())` 严格只留给调用方要求的停止。
+    // 恢复期间，暂时的建立失败（DNS 还没回来、握手超时）按退避继续重试；
+    // 永久性的（认证被拒绝、端口被占用）仍然退出。
     let mut policy = CliReconnect::default();
     loop {
         let started = std::time::Instant::now();
@@ -200,11 +200,11 @@ async fn main() -> Result<()> {
     }
 }
 
-/// CLI reconnect decision after a session ends with an error.
+/// 会话因错误结束之后，CLI 的重连决定。
 #[derive(Debug, Default)]
 struct CliReconnect {
-    /// Set once an established session drops (`NetworkChanged` or `TunnelLost`); cleared once
-    /// a session stays up `STABLE_AFTER`.
+    /// 已建立的会话掉了（`NetworkChanged` 或 `TunnelLost`）之后置上；
+    /// 会话稳定保持 `STABLE_AFTER` 之后清掉。
     recovering: bool,
     step: u32,
 }
@@ -214,7 +214,7 @@ impl CliReconnect {
     const BASE: Duration = Duration::from_millis(500);
     const MAX: Duration = Duration::from_secs(30);
 
-    /// Wait before the next attempt, or `None` to exit with the error.
+    /// 下一次尝试之前要等的时间；`None` 表示带着这个错误退出。
     fn on_session_end(
         &mut self,
         err: &client::ConnectError,
@@ -260,7 +260,7 @@ mod tests {
             p.on_session_end(&changed(), long),
             Some(Duration::from_millis(500))
         );
-        // Network not back yet: DNS failure / handshake timeout must NOT exit.
+        // 网络还没回来：DNS 失败或握手超时不得退出。
         assert_eq!(
             p.on_session_end(&other(), quick),
             Some(Duration::from_secs(1))
@@ -272,7 +272,7 @@ mod tests {
         for _ in 0..10 {
             assert!(p.on_session_end(&other(), quick).unwrap() <= Duration::from_secs(30));
         }
-        // Permanent errors still exit even while recovering.
+        // 永久性错误即使在恢复中也要退出。
         let auth = ConnectError::AuthRejected { detail: "x".into() };
         assert_eq!(p.on_session_end(&auth, quick), None);
     }
@@ -286,8 +286,8 @@ mod tests {
     #[test]
     fn primary_tunnel_drop_before_netwatch_enters_recovery_and_keeps_retrying() {
         let mut p = CliReconnect::default();
-        // Tunnel drops first (e.g. socket reset on Wi-Fi switch with TUN off, before netwatch's
-        // 2x2s confirmation): CLI must enter recovery and keep retrying through DNS/connect errors.
+        // 隧道先掉（例如 TUN 关掉时 Wi-Fi 切换导致套接字重置，早于 netwatch 的
+        // 2 乘 2 秒确认）：CLI 必须进入恢复，并在 DNS 和连接错误中继续重试。
         assert_eq!(
             p.on_session_end(&tunnel_lost(), Duration::from_secs(15)),
             Some(Duration::from_millis(500))
@@ -306,7 +306,7 @@ mod tests {
     fn ordinary_errors_outside_recovery_exit_like_before() {
         let mut p = CliReconnect::default();
         assert_eq!(p.on_session_end(&other(), Duration::from_secs(5)), None);
-        // A recovered session that later stays up resets recovery: next plain error exits.
+        // 恢复后的会话后来保持稳定，就重置恢复状态：下一次普通错误会退出。
         assert!(
             p.on_session_end(&changed(), Duration::from_secs(5))
                 .is_some()

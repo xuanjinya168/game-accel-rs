@@ -15,37 +15,33 @@ pub mod udp;
 pub const ALPN_PROTOCOL: &[u8] = b"h3";
 pub const DEFAULT_INITIAL_MTU: u16 = 1200;
 
-/// TUN interface MTU when any active tunnel uses QUIC/Hysteria2. Kept well below
-/// the QUIC datagram payload limit at `DEFAULT_INITIAL_MTU` (~1160B minus a 12–24B
-/// `UdpFrame` header), so a full-size UDP packet from the TUN never exceeds
-/// `max_datagram_size` and gets dropped before (or without) path MTU discovery.
+/// 任一活动隧道走 QUIC / Hysteria2 时的 TUN MTU。故意低于 `DEFAULT_INITIAL_MTU`
+/// 对应的 QUIC 数据报上限（约 1160 字节，再减去 12–24 字节的 `UdpFrame` 头），
+/// 这样从 TUN 读出的整包 UDP 不会超过 `max_datagram_size`，在路径 MTU 探测之前就被丢掉。
 pub const TUN_MTU: u16 = 1120;
 
-/// TUN interface MTU when every active tunnel is TCP-based (`AnyTLS`), which has no
-/// 1200B QUIC datagram cap; leaves 100B headroom below 1500B Ethernet for PPPoE/encap.
+/// 所有活动隧道都是 TCP（AnyTLS）时的 TUN MTU。没有 1200 字节的 QUIC 数据报上限，
+/// 在 1500 字节以太网之下留 100 字节，给 PPPoE 和额外封装。
 pub const TUN_MTU_TCP: u16 = 1400;
 
-/// QUIC keep-alive interval: frequent enough to keep NAT mappings warm and to feed
-/// loss detection so a dead path is noticed quickly. Keeps >= 3 keep-alives (plus their
-/// PTO retransmissions) inside one `MAX_IDLE_TIMEOUT` window so a lossy-but-alive path is
-/// never mistaken for a black hole.
+/// QUIC 保活间隔。要够密，才能保住 NAT 映射，并给丢包检测喂样本，尽快发现死路径。
+/// 一个 `MAX_IDLE_TIMEOUT` 窗口里至少能放下 3 次保活（含它们的 PTO 重传），
+/// 这样一条丢包但还活着的路径不会被当成黑洞。
 pub const KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// QUIC idle timeout: how long a black-holed path takes to be declared dead and
-/// trigger a reconnect (was 60s, then 15s; 10s keeps the black-hole "freeze" short for
-/// games while network switches / wake-from-sleep are detected proactively by the client
-/// network watcher instead of waiting for this timeout).
+/// QUIC 空闲超时：一条已经黑洞的路径多久会被判死并触发重连。
+/// 以前是 60 秒，后来 15 秒；现在 10 秒，是为了缩短游戏卡住的时间。
+/// 切网和休眠唤醒由客户端的网络监视提前发现，不必干等这个超时。
 pub const MAX_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Outgoing QUIC datagram queue. Kept small on purpose: under congestion a stale
-/// game packet is worthless, and quinn drops the oldest queued datagrams once the
-/// buffer is full, which bounds queuing delay instead of building seconds of bloat.
+/// 发出的 QUIC 数据报队列。故意做小：拥塞时过期的游戏包没有价值。
+/// 队列满了以后 quinn 会丢掉最旧的数据报，用来限制排队延迟，而不是堆出好几秒的积压。
 pub const DATAGRAM_SEND_BUFFER: usize = 128 * 1024;
 
-/// Incoming QUIC datagram queue (application read side).
+/// 收到的 QUIC 数据报队列（应用层读取一侧）。
 pub const DATAGRAM_RECV_BUFFER: usize = 1024 * 1024;
 
-/// Current Unix timestamp in seconds (monotonic-safe fallback to 0).
+/// 当前 Unix 时间戳（秒）。时钟不可用时返回 0。
 pub fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

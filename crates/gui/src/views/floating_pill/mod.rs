@@ -25,18 +25,18 @@ const CARD_H: f32 = 44.0;
 const CARD_RADIUS: f32 = 8.0;
 
 const MENU_W: f32 = 166.0;
-// Two Win32-only rows (edge tuck, fullscreen hide) are absent on macOS.
+// 两行只在 Win32 上有（贴边收起、全屏隐藏），macOS 上没有。
 #[cfg(target_os = "macos")]
 const MENU_H: f32 = 176.0;
 #[cfg(not(target_os = "macos"))]
 const MENU_H: f32 = 236.0;
 const MENU_RADIUS: f32 = 8.0;
 
-/// Repaint interval for the floating card's breathing LED animation (~20fps).
+/// 浮动卡片呼吸灯动画的重绘间隔（大约 20 帧每秒）。
 pub(crate) const PILL_ANIM_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Map combined throughput to LED activity `0..=1` on a log scale:
-/// ≤ 1 KB/s → 0 (calm), 10 MB/s and up → 1 (fast).
+/// 把合计吞吐按对数映射到指示灯活跃度 `0..=1`：
+/// 不超过 1 KB/s 为 0（平静），10 MB/s 及以上为 1（快）。
 fn led_activity(bytes_per_sec: f64) -> f32 {
     let kb = bytes_per_sec.max(0.0) / 1024.0;
     if kb <= 1.0 {
@@ -47,7 +47,7 @@ fn led_activity(bytes_per_sec: f64) -> f32 {
 }
 
 impl GameAccelApp {
-    /// LED repaint interval: bump to ~30fps when it's breathing fast so it stays smooth.
+    /// 指示灯重绘间隔：呼吸很快时提到大约 30 帧每秒，保持平滑。
     pub(crate) fn pill_anim_interval(&self) -> Duration {
         if self.floating_pill_led_k > 0.5 {
             Duration::from_millis(33)
@@ -84,7 +84,9 @@ impl GameAccelApp {
     }
 
     pub(crate) fn render_floating_pill(&mut self, ctx: &egui::Context, p: ThemePalette) {
-        if !self.cfg.show_floating_pill {
+        // macOS 用原生顶部菜单栏（图标、可选的实时速度、原生下拉菜单），
+        // 而不是桌面上的浮动小部件。
+        if cfg!(target_os = "macos") || !self.cfg.show_floating_pill {
             self.close_floating_menu();
             self.floating_pill_fs_hidden = false;
             self.floating_pill_edge_tucked = false;
@@ -93,7 +95,7 @@ impl GameAccelApp {
             return;
         }
 
-        // Poll fullscreen state every 500ms when enabled
+        // 开启时每 500 毫秒查一次全屏状态
         if self.cfg.floating_pill_hide_fullscreen {
             if self.floating_pill_last_fs_check.elapsed() >= Duration::from_millis(500) {
                 self.floating_pill_last_fs_check = Instant::now();
@@ -119,7 +121,7 @@ impl GameAccelApp {
         } else {
             CARD_W_COMPACT
         };
-        // Only used when the window is (re)created; must stay constant afterwards.
+        // 只在窗口（重新）创建时用；之后必须保持不变。
         let saved_pos = self.cfg.floating_pill_pos;
         let init_pos = *self.floating_pill_spawn_pos.get_or_insert_with(|| {
             saved_pos
@@ -129,13 +131,13 @@ impl GameAccelApp {
 
         let now_secs = ctx.input(|i| i.time);
 
-        // Speed-reactive breathing LED. Advance phases by `dt * rate` instead of computing
-        // `sin(t * rate)`, so a changing rate speeds the LED up/down smoothly with no jump.
+        // 随速度变化的呼吸灯。用 `dt * rate` 推进相位，而不是算 `sin(t * rate)`，
+        // 这样速率变化时指示灯会平滑加快或放慢，不会跳。
         let (activity, phase) = if light_animated {
             let dt = (now_secs - self.floating_pill_led_last).clamp(0.0, 0.25);
             self.floating_pill_led_last = now_secs;
             let target_k = led_activity(self.telemetry.tx_speed_bps + self.telemetry.rx_speed_bps);
-            // Ease activity over ~0.6s so the 1s speed samples don't make the rate step.
+            // 大约 0.6 秒缓动活跃度，这样 1 秒一次的速度采样不会让速率台阶式跳变。
             let ease = 1.0 - (-dt / 0.6).exp();
             self.floating_pill_led_k += (target_k - self.floating_pill_led_k) * ease as f32;
             let activity = self.floating_pill_led_k;
@@ -213,8 +215,7 @@ impl GameAccelApp {
                     latest_outer_pos = Some([outer.min.x, outer.min.y]);
                 }
 
-                // Drive the breathing LED animation when visible & active (20fps, 30fps when
-                // the LED is breathing fast under heavy traffic).
+                // 可见且活动时驱动呼吸灯动画（20 帧每秒，大流量下呼吸很快时 30 帧每秒）。
                 if !fs_hidden && self.state != ConnState::Disconnected && light_animated {
                     vctx.request_repaint_after(anim_interval);
                 }
@@ -269,7 +270,7 @@ impl GameAccelApp {
 
                         let cy = rect.center().y;
 
-                        // Semantic upload (warm amber) & download (fresh emerald) colors
+                        // 语义色：上传暖琥珀，下载鲜翠绿
                         let (up_col, down_col) = if p.is_dark {
                             (
                                 Color32::from_rgb(245, 166, 86),
@@ -282,7 +283,7 @@ impl GameAccelApp {
                             )
                         };
 
-                        // Left breathing status LED (completely hidden when set to `Off`)
+                        // 左侧呼吸状态灯（设成关闭时完全不显示）
                         if light_animated {
                             let led_center = Pos2::new(rect.left() + 13.0, cy);
                             if self.state == ConnState::Disconnected {
@@ -300,7 +301,7 @@ impl GameAccelApp {
                             }
                         }
 
-                        // Two crisp stacked rows: upload (top) & download (bottom).
+                        // 两行清晰叠放：上面上传，下面下载。
                         let up_y = cy - 8.5;
                         let down_y = cy + 8.5;
 
@@ -327,8 +328,7 @@ impl GameAccelApp {
                             )
                         });
 
-                        // Fixed horizontal anchors in both normal and compact modes so the
-                        // arrows and speed digits never jitter horizontally as values fluctuate.
+                        // 普通和紧凑模式都固定水平锚点，数值波动时箭头和速度数字不会左右抖。
                         let (arrow_x, text_x) = if light_animated {
                             (rect.left() + 25.5, rect.left() + 33.5)
                         } else {
@@ -354,12 +354,12 @@ impl GameAccelApp {
             },
         );
 
-        // Edge auto-hide (dock & tuck to left/right/top screen border)
+        // 贴边自动隐藏（停靠并收进屏幕左、右或上边缘）
         if is_hovered || is_dragging || self.floating_menu_open {
             self.floating_pill_last_hover = Instant::now();
         }
-        // Set when we move the window ourselves this frame: `latest_outer_pos` was sampled
-        // before the move and is stale (e.g. still the tucked position), so don't persist it.
+        // 这一帧是我们自己挪的窗口时置上：`latest_outer_pos` 是移动之前采样的，
+        // 已经过期（例如还是收进去的位置），所以不要把它存下来。
         let mut moved_this_frame = false;
         if !fs_hidden {
             if cfg!(target_os = "windows") && self.cfg.floating_pill_edge_hide {
@@ -389,7 +389,7 @@ impl GameAccelApp {
             }
         }
 
-        // Debounced position persistence (skip while edge-tucked so docked anchor stays clean)
+        // 防抖的位置持久化（贴边收起时跳过，停靠锚点保持干净）
         if !self.floating_pill_edge_tucked
             && !moved_this_frame
             && let Some([nx, ny]) = latest_outer_pos
@@ -597,8 +597,8 @@ impl GameAccelApp {
                             close_menu = true;
                         }
 
-                        // Paint crisp 1px rounded border flush inside the viewport bounds so
-                        // content height can never push the bottom stroke off-screen.
+                        // 在视口边界内侧贴着画清晰的 1 像素圆角边，
+                        // 这样内容高度永远不会把底边描边推出屏幕。
                         vctx.layer_painter(egui::LayerId::new(
                             egui::Order::Foreground,
                             egui::Id::new("floating_menu_border"),
@@ -683,7 +683,7 @@ fn menu_row(
     }
 
     if checked == Some(true) {
-        // Crisp warm-amber checkmark matching reference style
+        // 清晰的暖琥珀对勾，和参考样式一致
         let cx = rect.left() + 14.0;
         let cy = rect.center().y;
         let check_col = if p.is_dark {
@@ -769,7 +769,7 @@ fn draw_light(
     }
 }
 
-/// Draw a crisp vector up/down arrow centered at `c`.
+/// 在 `c` 处画一个清晰的矢量上下箭头。
 fn draw_arrow(painter: &egui::Painter, c: Pos2, up: bool, col: Color32) {
     let s = Stroke::new(1.35_f32, col);
     let half_h = 3.8;

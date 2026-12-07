@@ -1,19 +1,15 @@
-//! Split routing (分流): decide per connection whether a target goes DIRECT from this
-//! machine, through the primary (foreign) tunnel, or through the domestic tunnel:
+//! 分流：按连接决定目标是从本机直连、走主（境外）隧道，还是走国内隧道。
+//! 决策如下：
+//! - 私网或局域网地址 -> 直连
+//! - 域名在代理名单里 -> 主隧道（已知境外站点，跳过本地 DNS）
+//! - 域名在直连名单里 -> 国内出口（geosite:cn，约 11 万个中国域名）
+//! - IP 在 geoip:cn 里 -> 国内出口
+//! - 未知域名先查本地 DNS，解析到中国 IP 走国内出口，否则走主隧道
+//! - 其余 -> 主隧道
 //!
-//! ```text
-//! private / LAN address            -> DIRECT
-//! DOMAIN in proxy-list             -> PRIMARY (known foreign sites, skips local DNS)
-//! DOMAIN in direct-list            -> domestic egress (geosite:cn — ~110k Chinese domains)
-//! IP in geoip:cn                   -> domestic egress
-//! unknown DOMAIN -> local DNS -> CN IP ? domestic egress : PRIMARY
-//! everything else                  -> PRIMARY
-//! ```
-//!
-//! "Domestic egress" is DIRECT unless a domestic node is configured and connected, in which
-//! case domestic traffic is tunnelled through it. Rule data (Loyalsoldier v2ray-rules-dat /
-//! geoip) is embedded in the binary; files with the same names in the optional `rules_dir`
-//! override the embedded copies.
+//! 「国内出口」默认是直连；配了国内节点并且已经连上时，国内流量改走那条隧道。
+//! 规则数据（Loyalsoldier 的 v2ray-rules-dat / geoip）嵌在二进制里；
+//! 可选的 `rules_dir` 里同名文件会覆盖内嵌副本。
 
 use crate::direct::DirectDialer;
 use dashmap::DashMap;
@@ -29,7 +25,7 @@ const EMBEDDED_DIRECT: &str = include_str!("../data/direct-list.txt");
 const EMBEDDED_PROXY: &str = include_str!("../data/proxy-list.txt");
 const EMBEDDED_GEOIP_CN: &str = include_str!("../data/geoip-cn.txt");
 
-/// Local DNS lookup budget for the GEOIP fallback; on timeout the target is proxied.
+/// GEOIP 回退时本地 DNS 查询的时间预算；超时就把目标送去代理。
 const GEOIP_RESOLVE_TIMEOUT: Duration = Duration::from_millis(800);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
 const DNS_CACHE_MAX: usize = 8192;
@@ -37,14 +33,14 @@ const DNS_CACHE_MAX: usize = 8192;
 /// User-facing routing mode (大陆直连 / 双节点 / 全局 / 直连).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RouteMode {
-    /// Split routing: domestic direct, foreign via primary node (default).
+    /// 分流：国内直连，境外走主节点（默认）。
     #[default]
     Rule,
-    /// Dual-node split routing: domestic via domestic node, foreign via primary node.
+    /// 双节点分流：国内走国内节点，境外走主节点。
     Dual,
-    /// Everything through the primary tunnel (except LAN/localhost).
+    /// 除局域网和本机外，全部走主隧道。
     Global,
-    /// Everything direct (tunnel effectively bypassed; handy for A/B comparison).
+    /// 全部直连（隧道等于被旁路；方便做对照）。
     Direct,
 }
 
@@ -63,8 +59,8 @@ impl RouteMode {
     }
 }
 
-/// Live, lock-free routing mode shared between the UI and the running session, so
-/// switching mode applies to the next connection without reconnecting.
+/// 界面和正在跑的会话之间共享的、无锁的路由模式。
+/// 切换后下一条连接就生效，不用重连。
 #[derive(Debug)]
 pub struct RouteModeCell(AtomicU8);
 
@@ -88,21 +84,21 @@ impl RouteModeCell {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
     Direct,
-    /// Through the primary (foreign) tunnel.
+    /// 走主（境外）隧道。
     Primary,
-    /// Through the domestic tunnel; only produced in `Dual` mode when secondary is up.
+    /// 走国内隧道；只在 `Dual` 模式且副节点已连上时才会产生。
     Secondary,
 }
 
-/// Where the domestic (CN) bucket goes when `RouteMode::Dual` is active.
+/// `RouteMode::Dual` 生效时，国内（CN）这一桶流量往哪走。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DomesticEgress {
     #[default]
     Direct,
-    /// Route through the secondary (domestic) tunnel.
+    /// 走副（国内）隧道。
     Secondary,
-    /// Reuse the primary tunnel (when the user chose the same node for both roles).
+    /// 复用主隧道（用户给两个角色选了同一个节点时）。
     Primary,
 }
 
@@ -116,8 +112,8 @@ impl DomesticEgress {
     }
 }
 
-/// Live domestic-egress policy shared between the session and its watchdog: if the domestic
-/// tunnel dies, the watchdog flips this to `Direct` so new connections fall back gracefully.
+/// 会话和它的看门狗共享的国内出口策略：国内隧道挂了，看门狗把它改成 `Direct`，
+/// 新连接就能体面地退回直连。
 #[derive(Debug)]
 pub struct DomesticEgressCell(AtomicU8);
 
@@ -137,16 +133,16 @@ impl DomesticEgressCell {
     }
 }
 
-/// Explicit exit action for a user-defined highest-priority split-routing rule.
+/// 用户自定义的最高优先级分流规则，显式指定出口动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomRuleAction {
-    /// Always bypass tunnels and dial directly from this machine (even in `Dual` mode).
+    /// 始终绕过隧道，从本机直连（`Dual` 模式也一样）。
     #[default]
     Direct,
-    /// Route through the domestic (secondary) node in `Dual` mode; falls back to Direct otherwise.
+    /// `Dual` 模式下走国内（副）节点；其他模式退回直连。
     Domestic,
-    /// Always route through the primary (foreign) node.
+    /// 始终走主（境外）节点。
     Primary,
 }
 
@@ -189,11 +185,11 @@ fn default_rule_enabled() -> bool {
     true
 }
 
-/// Serializable user-defined custom split-routing rule (persisted in GUI `config.json`).
+/// 可序列化的用户自定义分流规则（存在 GUI 的 `config.json` 里）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomRule {
-    /// Domain suffix (`steampowered.com`), exact (`full:dl.google.com`), IP (`45.67.89.10/32`),
-    /// or CIDR (`104.16.0.0/16` / `2606:4700::/32`).
+    /// 域名后缀（`steampowered.com`）、精确匹配（`full:dl.google.com`）、IP（`45.67.89.10/32`），
+    /// 或 CIDR（`104.16.0.0/16` / `2606:4700::/32`）。
     pub pattern: String,
     #[serde(default)]
     pub action: CustomRuleAction,
@@ -219,15 +215,15 @@ fn is_valid_domain_host(h: &str) -> bool {
         }
         last_label = label;
     }
-    // Reject all-numeric pseudo-domains like `123.456.789.0`
+    // 拒绝全是数字的伪域名，例如 `123.456.789.0`
     !last_label.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl CustomRule {
-    /// Normalize user input:
-    /// - supports `full:` (exact domain), `domain:` / `*.` (domain suffix), bare IP, `IP:port`,
-    ///   CIDR (`ip/prefix`), and accidental `http(s)://.../path` URLs.
-    /// - Returns `None` if the input is empty or structurally invalid.
+    /// 规范化用户输入：
+    /// - 支持 `full:`（精确域名）、`domain:` / `*.`（域名后缀）、裸 IP、`IP:port`、
+    ///   CIDR（`ip/prefix`），以及误贴进来的 `http(s)://.../path` 网址。
+    /// - 输入为空或结构不合法时返回 `None`。
     pub fn normalize_pattern(raw: &str) -> Option<String> {
         let mut s = raw.trim().to_ascii_lowercase();
         if s.is_empty() || s.contains(char::is_whitespace) {
@@ -248,7 +244,7 @@ impl CustomRule {
         }
 
         if !exact {
-            // CIDR (`ip/prefix`)
+            // 网段写法：CIDR（`ip/prefix`）
             if let Some((ip_s, len_s)) = s.split_once('/') {
                 let ip: IpAddr = ip_s.trim_matches(['[', ']']).parse().ok()?;
                 let len: u32 = len_s.parse().ok()?;
@@ -258,7 +254,7 @@ impl CustomRule {
                     _ => None,
                 };
             }
-            // Bare IP or `IP:port` / `[IPv6]:port`
+            // 裸 IP，或 `IP:port` / `[IPv6]:port`
             let bare_ip = s
                 .trim_matches(['[', ']'])
                 .parse::<IpAddr>()
@@ -272,7 +268,7 @@ impl CustomRule {
             }
         }
 
-        // Strip optional `:port`, wildcard `*.`, leading/trailing dots
+        // 去掉可选的 `:port`、通配 `*.`，以及首尾的点
         let no_path = s.split('/').next().unwrap_or("");
         let domain_only = no_path.split(':').next().unwrap_or("");
         let stripped = domain_only
@@ -290,7 +286,7 @@ impl CustomRule {
         }
     }
 
-    /// Human-readable classification badge for UI display.
+    /// 给界面显示用的、可读的分类标签。
     pub fn kind_label(raw: &str) -> &'static str {
         let Some(norm) = Self::normalize_pattern(raw) else {
             return if raw.trim().is_empty() {
@@ -313,9 +309,9 @@ impl CustomRule {
     }
 }
 
-/// Strictly parse bulk text rules, returning a line-numbered error on malformed entries.
-/// - `# ...` lines are comments; inline `# ...` comments are stripped.
-/// - Leading `!` marks a paused (`enabled = false`) rule so paused rules survive bulk round-trips.
+/// 严格解析批量文本规则，格式不对时返回带行号的错误。
+/// - `# ...` 行是注释；行内的 `# ...` 注释会被去掉。
+/// - 行首 `!` 表示暂停（`enabled = false`），这样暂停的规则在批量往返后还在。
 pub fn parse_bulk_custom_rules_checked(text: &str) -> Result<Vec<CustomRule>, String> {
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -358,7 +354,7 @@ pub fn parse_bulk_custom_rules_checked(text: &str) -> Result<Vec<CustomRule>, St
     Ok(out)
 }
 
-/// Lenient bulk parser (skips invalid lines); kept for non-interactive callers.
+/// 宽松的批量解析（跳过不合法的行）；留给非交互的调用方。
 pub fn parse_bulk_custom_rules(text: &str) -> Vec<CustomRule> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -369,7 +365,7 @@ pub fn parse_bulk_custom_rules(text: &str) -> Vec<CustomRule> {
     out
 }
 
-/// Format rules into editable bulk text (paused rules are prefixed with `!` to preserve state).
+/// 把规则格式化成可编辑的批量文本（暂停的规则加 `!` 前缀，以便保留状态）。
 pub fn format_bulk_custom_rules(rules: &[CustomRule]) -> String {
     let mut lines = Vec::with_capacity(rules.len() + 2);
     lines.push(
@@ -453,7 +449,7 @@ impl CompiledCustomRules {
         self.entries.is_empty()
     }
 
-    /// First matching enabled custom domain rule (top-to-bottom precedence).
+    /// 第一条命中的、已启用的自定义域名规则（从上到下，先匹配先生效）。
     pub fn match_domain(&self, host: &str) -> Option<(CustomRuleAction, &str)> {
         for e in &self.entries {
             let matched = match &e.matcher {
@@ -473,7 +469,7 @@ impl CompiledCustomRules {
         None
     }
 
-    /// First matching enabled custom IP / CIDR rule (top-to-bottom precedence).
+    /// 第一条命中的、已启用的自定义 IP / CIDR 规则（从上到下，先匹配先生效）。
     pub fn match_ip(&self, ip: IpAddr) -> Option<(CustomRuleAction, &str)> {
         for e in &self.entries {
             let matched = match (&e.matcher, ip) {
@@ -501,7 +497,7 @@ impl CompiledCustomRules {
     }
 }
 
-/// Live, hot-reloadable custom split-routing rules shared between the UI and running `Router`.
+/// 界面和正在跑的 `Router` 之间共享的、可热更新的自定义分流规则。
 #[derive(Debug)]
 pub struct CustomRulesCell(RwLock<Arc<CompiledCustomRules>>);
 
@@ -531,17 +527,17 @@ impl CustomRulesCell {
     }
 }
 
-/// Result of a synchronous route preview for the GUI live hit-tester.
+/// GUI 实时命中测试用的同步路由预览结果。
 #[derive(Debug, Clone)]
 pub struct RoutePreview {
     /// Human-readable description of which rule matched (e.g. `自定义 steampowered.com` or `内置代理表`).
     pub source: String,
     pub action: CustomRuleAction,
-    /// True when action is `Domestic` while current route mode is not `Dual` (falls back to Direct).
+    /// 动作为 `Domestic`，但当前路由模式不是 `Dual` 时为真（此时会退回直连）。
     pub domestic_fallback_to_direct: bool,
 }
 
-/// Synchronous preview of how `raw_input` (domain or IP) will be routed under `mode` and `rules`.
+/// 同步预览 `raw_input`（域名或 IP）在给定 `mode` 和 `rules` 下会怎么分流。
 pub fn preview_route_match(
     raw_input: &str,
     mode: RouteMode,
@@ -654,7 +650,7 @@ pub fn preview_route_match(
     ))
 }
 
-/// Sorted domain list supporting exact (`full:`) and suffix matches via binary search.
+/// 排好序的域名表，用二分查找做精确匹配（`full:`）和后缀匹配。
 #[derive(Default)]
 struct DomainSet {
     suffix: Vec<&'static str>,
@@ -674,7 +670,7 @@ impl DomainSet {
             } else if let Some(d) = line.strip_prefix("domain:") {
                 set.suffix.push(d);
             } else if line.contains(':') {
-                // regexp:/keyword: entries are rare in these lists; skipped on purpose.
+                // 这些名单里 regexp: / keyword: 很少，故意跳过。
                 continue;
             } else {
                 set.suffix.push(line);
@@ -691,7 +687,7 @@ impl DomainSet {
         self.suffix.len() + self.full.len()
     }
 
-    /// `host` must already be lowercase without a trailing dot.
+    /// `host` 必须已经是小写，且没有结尾的点。
     fn matches(&self, host: &str) -> bool {
         if self.full.binary_search(&host).is_ok() {
             return true;
@@ -709,7 +705,7 @@ impl DomainSet {
     }
 }
 
-/// Sorted, merged, non-overlapping inclusive ranges.
+/// 排好序、已合并、互不重叠的闭区间。
 #[derive(Default)]
 struct IpRanges {
     v4: Vec<(u32, u32)>,
@@ -807,7 +803,7 @@ fn in_ranges<T: Ord + Copy>(ranges: &[(T, T)], x: T) -> bool {
     idx > 0 && x <= ranges[idx - 1].1
 }
 
-/// LAN / loopback / link-local / CGNAT / multicast: never worth tunnelling.
+/// 局域网、回环、链路本地、CGNAT、组播：不值得进隧道。
 pub fn is_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => is_local_v4(a),
@@ -819,8 +815,8 @@ pub fn is_local_ip(ip: IpAddr) -> bool {
             a.is_loopback()
                 || a.is_unspecified()
                 || a.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link local
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 唯一本地地址
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 链路本地地址
         }
     }
 }
@@ -833,10 +829,10 @@ fn is_local_v4(a: Ipv4Addr) -> bool {
         || a.is_unspecified()
         || a.is_broadcast()
         || a.is_multicast()
-        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 运营商级 NAT
 }
 
-/// Immutable rule tables, built once per process (parsing ~140k lines takes tens of ms).
+/// 不可变的规则表。每个进程只建一次（解析大约 14 万行要几十毫秒）。
 pub struct RuleData {
     direct: DomainSet,
     proxy: DomainSet,
@@ -850,7 +846,7 @@ impl RuleData {
                 .map(|d| d.join(name))
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .filter(|s| !s.trim().is_empty())
-                // Leaked once per process: tables are cached for the process lifetime.
+                // 每个进程泄漏一次：表会缓存到进程结束。
                 .map(|s| &*Box::leak(s.into_boxed_str()))
                 .unwrap_or(embedded)
         };
@@ -861,8 +857,8 @@ impl RuleData {
         }
     }
 
-    /// Process-wide shared tables. `rules_dir` is only consulted on the first call;
-    /// edited override files take effect after restarting the app.
+    /// 进程内共享的表。`rules_dir` 只在第一次调用时看；
+    /// 改过的覆盖文件要重启应用才生效。
     pub fn shared(rules_dir: Option<&Path>) -> Arc<RuleData> {
         static DATA: OnceLock<Arc<RuleData>> = OnceLock::new();
         DATA.get_or_init(|| Arc::new(RuleData::load(rules_dir)))
@@ -884,36 +880,35 @@ pub struct Router {
     domestic: Arc<DomesticEgressCell>,
     custom: Arc<CustomRulesCell>,
     data: Arc<RuleData>,
-    /// host -> first resolved IP (None = resolution failed), for the GEOIP fallback.
+    /// 主机名到第一个解析出的 IP（`None` 表示解析失败），给 GEOIP 回退用。
     dns_cache: DashMap<String, (Option<IpAddr>, Instant)>,
-    /// IP -> domain learned from DNS answers seen in TUN mode, so IP-only TUN
-    /// connections can still be matched against the domain lists.
+    /// 从 TUN 模式里看到的 DNS 应答学到的 IP 到域名，这样只有 IP 的 TUN
+    /// 连接仍能拿域名名单来匹配。
     dns_hints: DashMap<IpAddr, Arc<str>>,
-    /// Physical-NIC-pinned sockets for DIRECT traffic.
+    /// 直连流量用的、绑在物理网卡上的套接字。
     pub dialer: DirectDialer,
 }
 
-/// Where a DNS query seen on the TUN should go.
+/// TUN 上看到的 DNS 查询该往哪送。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsRoute {
-    /// Domestic domain: rewrite to the domestic resolver and send direct, so the answer
-    /// points at the nearest in-China CDN node.
+    /// 国内域名：改写到国内解析器并直连发出，这样应答指向离中国最近的 CDN 节点。
     Domestic,
-    /// Send as-is directly (Direct mode).
+    /// 原样直连发出（直连模式）。
     Direct,
-    /// Through the tunnel to the original resolver (unpolluted, foreign-optimised).
+    /// 经隧道发给原来的解析器（不被污染，按境外优化）。
     Proxy,
 }
 
-/// Domestic resolver used for split DNS (AliDNS).
+/// 分流 DNS 用的国内解析器（阿里 DNS）。
 pub const DOMESTIC_DNS: std::net::SocketAddr =
     std::net::SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 53));
 const DNS_HINTS_MAX: usize = 65536;
 
-/// Domain-list bucket before the egress policy is applied.
+/// 套用出口策略之前，域名名单给出的分桶。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DomainBucket {
-    /// Localhost / machine-local names: strictly DIRECT even in `Dual` or `Global` mode.
+    /// 本机或机器本地名字：即使在 `Dual` 或 `Global` 模式也严格直连。
     Local,
     Domestic,
     Foreign,
@@ -937,7 +932,7 @@ impl Router {
         }
     }
 
-    /// Where the domestic bucket currently goes (only uses secondary/primary in `Dual` mode).
+    /// 国内这一桶当前往哪走（只有 `Dual` 模式才会用副节点或主节点）。
     fn domestic_route(&self) -> Route {
         if self.mode.get() != RouteMode::Dual {
             return Route::Direct;
@@ -957,7 +952,7 @@ impl Router {
         }
     }
 
-    /// Route for a DNS query payload (TUN UDP to port 53).
+    /// DNS 查询载荷的去向（TUN 上发往 53 端口的 UDP）。
     pub fn decide_dns_query(&self, query: &[u8]) -> DnsRoute {
         match self.mode.get() {
             RouteMode::Global => DnsRoute::Proxy,
@@ -992,7 +987,7 @@ impl Router {
         self.dns_hints.contains_key(&ip)
     }
 
-    /// Learn IP -> domain hints from a DNS response payload.
+    /// 从 DNS 响应载荷里学习 IP 到域名的提示。
     pub fn record_dns_answer(&self, response: &[u8]) {
         let Some((name, ips)) = crate::dns_msg::answer_addresses(response) else {
             return;
@@ -1013,8 +1008,8 @@ impl Router {
         self.mode.get()
     }
 
-    /// Decide where `target` goes. Only unknown domains in `Rule` mode may await a
-    /// (cached, time-bounded) local DNS lookup; everything else is synchronous.
+    /// 决定 `target` 往哪走。只有 `Rule` 模式下的未知域名才可能等待一次
+    /// （有缓存、有时限的）本地 DNS 查询；其余都是同步的。
     pub async fn decide(&self, target: &TargetAddr) -> Route {
         let route = self.decide_inner(target).await;
         tracing::debug!("route {} -> {:?}", target.to_host_port(), route);
@@ -1068,8 +1063,8 @@ impl Router {
         }
     }
 
-    /// Synchronous fast-path routing verdict for an already-resolved IP target
-    /// (avoids async state-machine overhead on the UDP game packet hot path).
+    /// 已经解析出 IP 的目标，走同步快路径判定
+    /// （避免 UDP 游戏包热路径上的异步状态机开销）。
     pub fn decide_ip_sync(&self, ip: IpAddr) -> Route {
         match self.mode.get() {
             RouteMode::Global => {
@@ -1090,7 +1085,7 @@ impl Router {
         }
         let custom = self.custom.snapshot();
         let hint = self.dns_hints.get(&ip).map(|h| h.clone());
-        // Highest priority: user custom domain rules (via DNS hint), then user custom IP/CIDR rules.
+        // 最高优先级：用户自定义域名规则（借助 DNS 提示），然后是用户自定义 IP/CIDR 规则。
         if let Some(ref name) = hint {
             let norm = normalize_host(name);
             if let Some((act, _)) = custom.match_domain(&norm) {
@@ -1100,7 +1095,7 @@ impl Router {
         if let Some((act, _)) = custom.match_ip(ip) {
             return self.resolve_custom_action(act);
         }
-        // Built-in domain lists (via DNS hint) beat GeoIP.
+        // 内置域名名单（借助 DNS 提示）优先于 GeoIP。
         if let Some(ref name) = hint
             && let Some(route) = self.decide_domain_builtin(&normalize_host(name))
         {
@@ -1113,7 +1108,7 @@ impl Router {
         }
     }
 
-    /// List-based verdict without any DNS; `None` means "unknown domain".
+    /// 只靠名单、不做任何 DNS 的判定；`None` 表示「未知域名」。
     fn decide_domain_static(&self, host: &str) -> Option<Route> {
         if host == "localhost" {
             return Some(Route::Direct);
@@ -1135,10 +1130,10 @@ impl Router {
         })
     }
 
-    /// Domain-list classification, independent of the current egress policy (so DNS
-    /// splitting keeps working when domestic traffic is routed through the domestic node).
+    /// 按域名名单分类，与当前出口策略无关（这样国内流量改走国内节点时，
+    /// DNS 分流仍然有效）。
     fn domain_bucket(&self, host: &str) -> Option<DomainBucket> {
-        // Localhost stays strictly local; tunnel-only `.local` aliases (server panel) go primary.
+        // 本机名严格留在本地；只走隧道的 `.local` 别名（服务端面板）走主隧道。
         if host == "localhost" {
             return Some(DomainBucket::Local);
         }
@@ -1154,8 +1149,8 @@ impl Router {
         None
     }
 
-    /// Resolve `host` with the local (ISP) resolver, cached; used for GEOIP fallback and
-    /// for addressing direct UDP to domain targets.
+    /// 用本地（运营商）解析器解析 `host`，带缓存；用于 GEOIP 回退，
+    /// 也用于给直连 UDP 的域名目标定地址。
     pub async fn resolve_cached(&self, host: &str) -> Option<IpAddr> {
         if let Some(hit) = self.dns_cache.get(host)
             && hit.1.elapsed() < DNS_CACHE_TTL
@@ -1226,7 +1221,7 @@ mod tests {
         for d in ["www.google.com", "youtube.com", "i.ytimg.com", "github.com"] {
             assert_eq!(r.decide(&dom(d)).await, Route::Primary, "{d}");
         }
-        // Tunnel-only panel alias must never be resolved locally or sent direct
+        // 只走隧道的面板别名绝不能在本地解析，也不能直连发出
         assert_eq!(r.decide(&dom("panel.gacl.local")).await, Route::Primary);
     }
 
@@ -1239,17 +1234,17 @@ mod tests {
         assert_eq!(r.decide(&dom("www.google.com")).await, Route::Primary);
         assert_eq!(r.decide(&ip("223.5.5.5:53")).await, Route::Secondary);
         assert_eq!(r.decide(&ip("8.8.8.8:53")).await, Route::Primary);
-        // LAN and localhost MUST always stay direct even in Dual mode!
+        // 局域网和本机即使在双节点模式也必须始终直连
         assert_eq!(r.decide(&ip("192.168.1.1:80")).await, Route::Direct);
         assert_eq!(r.decide(&ip("127.0.0.1:8080")).await, Route::Direct);
         assert_eq!(r.decide(&dom("localhost")).await, Route::Direct);
 
-        // Rule mode ignores Secondary domestic egress and keeps CN direct
+        // 规则模式忽略副节点的国内出口，中国地址保持直连
         let r_rule = router_with(RouteMode::Rule, DomesticEgress::Secondary);
         assert_eq!(r_rule.decide(&dom("www.baidu.com")).await, Route::Direct);
         assert_eq!(r_rule.decide(&dom("www.google.com")).await, Route::Primary);
 
-        // DNS splitting classifies by the domain bucket, not the egress
+        // DNS 分流按域名分桶，不按出口
         use crate::dns_msg::tests::build_query;
         assert_eq!(
             r.decide_dns_query(&build_query(1, "www.baidu.com")),
@@ -1282,8 +1277,8 @@ mod tests {
     #[tokio::test]
     async fn ip_targets_use_geoip_and_lan() {
         let r = router(RouteMode::Rule);
-        assert_eq!(r.decide(&ip("114.114.114.114:53")).await, Route::Direct); // CN DNS
-        assert_eq!(r.decide(&ip("223.5.5.5:53")).await, Route::Direct); // AliDNS
+        assert_eq!(r.decide(&ip("114.114.114.114:53")).await, Route::Direct); // 中国 DNS
+        assert_eq!(r.decide(&ip("223.5.5.5:53")).await, Route::Direct); // 阿里 DNS
         assert_eq!(r.decide(&ip("8.8.8.8:53")).await, Route::Primary);
         assert_eq!(r.decide(&ip("1.1.1.1:443")).await, Route::Primary);
         assert_eq!(r.decide(&ip("192.168.1.1:80")).await, Route::Direct);
@@ -1293,7 +1288,7 @@ mod tests {
             r.decide(&ip("[2001:4860:4860::8888]:53")).await,
             Route::Primary
         );
-        // Tunnel-only panel TUN alias (198.18.0.1) is not local -> must be tunnelled
+        // 只走隧道的面板 TUN 别名（198.18.0.1）不是本机地址，必须进隧道
         assert_eq!(r.decide(&ip("198.18.0.1:80")).await, Route::Primary);
     }
 
@@ -1330,7 +1325,7 @@ mod tests {
             DnsRoute::Proxy
         );
 
-        // A foreign IP learned as belonging to a domestic domain goes direct (and vice versa).
+        // 学到某个境外 IP 属于国内域名时走直连（反过来也一样）。
         let foreign_ip: IpAddr = "8.8.4.4".parse().unwrap();
         assert_eq!(r.decide_ip(foreign_ip), Route::Primary);
         let mut resp = build_query(4, "www.baidu.com");
@@ -1390,15 +1385,15 @@ mod tests {
             RuleData::shared(None),
         );
 
-        // Foreign proxy-list domain overridden to Direct stays Direct even in Dual mode
+        // 代理名单里的境外域名被改成直连后，双节点模式也仍然直连
         assert_eq!(r.decide(&dom("api.github.com")).await, Route::Direct);
         assert_eq!(
             r.decide_dns_query(&build_query(1, "api.github.com")),
             DnsRoute::Domestic
         );
-        // Foreign IP overridden to Domestic uses Secondary in Dual, falls back to Direct in Rule
+        // 境外 IP 被改成国内出口时，双节点走副节点，规则模式退回直连
         assert_eq!(r.decide(&ip("45.67.89.10:443")).await, Route::Secondary);
-        // Exact CN domain overridden to Primary beats direct-list & uses foreign DNS
+        // 精确的中国域名被改成主节点后，压过直连名单，并使用境外 DNS
         assert_eq!(r.decide(&dom("www.baidu.com")).await, Route::Primary);
         assert_eq!(r.decide(&dom("tieba.baidu.com")).await, Route::Secondary);
         assert_eq!(
@@ -1406,11 +1401,11 @@ mod tests {
             DnsRoute::Proxy
         );
 
-        // Switching to Rule mode makes Domestic custom rule fall back to Direct
+        // 切到规则模式后，国内自定义规则退回直连
         mode_cell.set(RouteMode::Rule);
         assert_eq!(r.decide(&ip("45.67.89.10:443")).await, Route::Direct);
 
-        // Hot-reload custom rules live without recreating Router
+        // 自定义规则热更新，不用重建 Router
         custom_cell.replace(&[]);
         assert_eq!(r.decide(&dom("api.github.com")).await, Route::Primary);
         assert_eq!(r.decide(&ip("45.67.89.10:443")).await, Route::Primary);
@@ -1458,12 +1453,12 @@ mod tests {
         assert_eq!(parsed[2].pattern, "full:a.b.com");
         assert_eq!(parsed[2].action, CustomRuleAction::Primary);
 
-        // Paused rules survive format -> parse round-trip intact
+        // 暂停的规则在格式化再解析的往返后保持原样
         let roundtrip =
             parse_bulk_custom_rules_checked(&format_bulk_custom_rules(&parsed)).unwrap();
         assert_eq!(roundtrip, parsed);
 
-        // Malformed lines return a clear line-numbered error
+        // 格式不对的行返回带行号的明确错误
         assert!(parse_bulk_custom_rules_checked("steampowered.com, bogus").is_err());
         assert!(parse_bulk_custom_rules_checked("1.2.3.4/99, direct").is_err());
     }

@@ -28,8 +28,8 @@ async fn shutdown_during_handshake_returns_without_blocking_sender() {
     let client = tokio::spawn(run_client_with_shutdown(opts, stats, None, rx));
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // An external shutdown during handshake must unblock the client promptly
-    // (regression guard for the stop path: sender never blocks, client exits).
+    // 握手期间外部要求关闭，必须立刻放开客户端
+    // （停止路径的回归守卫：发送端从不阻塞，客户端会退出）。
     let sent = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::task::spawn_blocking(move || tx.send(true)),
@@ -70,7 +70,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
 
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // 1. Generate self-signed cert for local QUIC Hysteria2 test server
+    // 1. 给本地 QUIC Hysteria2 测试服务端生成自签证书
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_der = CertificateDer::from(cert.cert.der().to_vec());
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
@@ -90,7 +90,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
     let srv_ep = Endpoint::server(srv_cfg, "127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
     let srv_addr = srv_ep.local_addr().unwrap();
 
-    // Spawn minimal Hysteria2 server handling Auth, 0x401 TCP echo, and UDP echo
+    // 拉起最小的 Hysteria2 服务端，处理认证、0x401 TCP 回显和 UDP 回显
     let srv_task = tokio::spawn(async move {
         while let Some(incoming) = srv_ep.accept().await {
             tokio::spawn(async move {
@@ -124,14 +124,14 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
                 .await;
                 let _ = send.finish();
 
-                // UDP echo loop
+                // UDP 回显循环
                 let udp_conn = conn.clone();
                 let udp_task = tokio::spawn(async move {
                     while let Ok(raw) = udp_conn.read_datagram().await {
                         if let Ok(msg) = decode_hy2_udp_message(&raw) {
                             let pkts = encode_hy2_udp_datagrams(
                                 msg.session_id,
-                                0, // intentionally 0 to verify client doesn't dedup-drop Hy2 replies
+                                0, // 故意为 0，用来确认客户端不会把 Hy2 应答当成重复丢掉
                                 &msg.addr,
                                 msg.data,
                                 1150,
@@ -143,7 +143,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
                     }
                 });
 
-                // TCP 0x401 echo loop
+                // TCP 0x401 回显循环
                 while let Ok((mut ts, mut tr)) = conn.accept_bi().await {
                     tokio::spawn(async move {
                         if read_varint(&mut tr).await.ok() != Some(HY2_TCP_STREAM_TYPE) {
@@ -165,7 +165,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
                                 return;
                             }
                         }
-                        // TCPResponse OK: status=0, msg_len=0, pad_len=0
+                        // TCPResponse 成功：status 为 0，msg_len 为 0，pad_len 为 0
                         if ts.write_all(&[0x00, 0x00, 0x00]).await.is_err() {
                             return;
                         }
@@ -183,7 +183,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
         }
     });
 
-    // 2. Probe valid & invalid tokens over Hysteria2
+    // 2. 在 Hysteria2 上探测合法和非法令牌
     let srv_str = srv_addr.to_string();
     probe_node_rtt(
         &srv_str,
@@ -208,7 +208,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
         "expected auth rejection, got: {bad_err:#}"
     );
 
-    // 3. Start full client in Hysteria2 + Global mode and test SOCKS5 TCP + UDP echo
+    // 3. 以 Hysteria2 加全局模式启动完整客户端，并测试 SOCKS5 的 TCP 和 UDP 回显
     let free_port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -236,7 +236,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
     let client_stats = stats.clone();
     let client_task = tokio::spawn(run_client_with_shutdown(opts, client_stats, None, shut_rx));
 
-    // Wait until connected & listening
+    // 等到已连接并且在监听
     for _ in 0..40 {
         if stats.connected.load(Ordering::Relaxed)
             && tokio::net::TcpStream::connect(free_port).await.is_ok()
@@ -247,13 +247,13 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
     }
     assert!(stats.connected.load(Ordering::Relaxed));
 
-    // 3a. SOCKS5 TCP CONNECT -> echo through Hysteria2 0x401 stream
+    // 3a. SOCKS5 TCP CONNECT，经 Hysteria2 的 0x401 流回显
     let mut s5 = tokio::net::TcpStream::connect(free_port).await.unwrap();
     s5.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
     let mut greet = [0u8; 2];
     s5.read_exact(&mut greet).await.unwrap();
     assert_eq!(greet, [0x05, 0x00]);
-    // CONNECT 1.1.1.1:80
+    // 连接 1.1.1.1 的 80 端口
     s5.write_all(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0, 80])
         .await
         .unwrap();
@@ -266,7 +266,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
     assert_eq!(&echo, b"hello-hy2-tcp");
     drop(s5);
 
-    // 3b. SOCKS5 UDP ASSOCIATE -> send TWO packets (server replies with packet_id=0 for both)
+    // 3b. SOCKS5 UDP ASSOCIATE，发两个包（服务端对两个包都用 packet_id 为 0 回复）
     let mut ctrl = tokio::net::TcpStream::connect(free_port).await.unwrap();
     ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
     ctrl.read_exact(&mut greet).await.unwrap();
@@ -318,7 +318,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
 
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // 1. Minimal standard AnyTLS v2 loopback server (echoes TCP + UoT v2 UDP, counts TLS sessions)
+    // 1. 最小的标准 AnyTLS v2 回环服务端（回显 TCP 和 UoT v2 UDP，并统计 TLS 会话）
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_der = CertificateDer::from(cert.cert.der().to_vec());
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
@@ -352,9 +352,9 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
                     return;
                 }
                 if auth[..32] != expected_hash {
-                    // Simulate HTTP fallback / rejection on bad password. Drain pipelined client
-                    // frames briefly after `shutdown()` so Windows Winsock does not emit a TCP RST
-                    // (`WSAECONNABORTED` 10053) due to unread bytes in `SO_RCVBUF`.
+                    // 密码不对时模拟 HTTP 回退或拒绝。`shutdown()` 之后短暂排掉已排好的客户端
+                    // 帧，这样 Windows Winsock 不会因为 `SO_RCVBUF` 里还有没读的字节而发出 TCP RST
+                    // 错误码是 `WSAECONNABORTED`（10053）。
                     let _ = tls
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                         .await;
@@ -407,7 +407,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
                             let tx_s = tx.clone();
                             let streams_s = streams.clone();
                             tokio::spawn(async move {
-                                // Accumulate bytes in a simple duplex pipe to reuse async readers
+                                // 把字节积在一条简单的双工管道里，以便复用异步读取器
                                 let (mut pipe_w, mut pipe_r) = tokio::io::duplex(16 * 1024);
                                 let pump = tokio::spawn(async move {
                                     while let Some(chunk) = srx.recv().await {
@@ -485,7 +485,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
         }
     });
 
-    // 2. Probe valid & invalid tokens over AnyTLS
+    // 2. 在 AnyTLS 上探测合法和非法令牌
     let srv_str = srv_addr.to_string();
     probe_node_rtt(
         &srv_str,
@@ -510,10 +510,10 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
         "expected auth rejection, got: {bad_err:#}"
     );
 
-    // Reset session count before starting full client
+    // 启动完整客户端之前先把会话计数清零
     accepted_tls.store(0, Ordering::Relaxed);
 
-    // 3. Start full client in AnyTLS + Global mode
+    // 3. 以 AnyTLS 加全局模式启动完整客户端
     let free_port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -551,7 +551,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
     }
     assert!(stats.connected.load(Ordering::Relaxed));
 
-    // 3a. Two sequential SOCKS5 TCP CONNECT echo calls verify both relay AND session reuse!
+    // 3a. 两次串行的 SOCKS5 TCP CONNECT 回显，同时验证中继和会话复用
     for msg in [b"hello-anytls-1", b"hello-anytls-2"] {
         let mut s5 = tokio::net::TcpStream::connect(free_port).await.unwrap();
         s5.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
@@ -572,15 +572,15 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // Control session (1) + at most 1 pooled data session reused across both sequential calls
+    // 控制会话（1 条）加最多 1 条池化数据会话，两次串行调用都复用它
     assert!(
         accepted_tls.load(Ordering::Relaxed) <= 3,
         "expected pooled TLS reuse, accepted={}",
         accepted_tls.load(Ordering::Relaxed)
     );
 
-    // 3b. Five concurrent SOCKS5 UDP ASSOCIATE sessions -> all multiplex over ONE shared
-    // UoT TLS session (zero per-flow TCP+TLS handshake bursts) and emit `cmdFIN` on close.
+    // 3b. 五个并发的 SOCKS5 UDP ASSOCIATE 会话，全部复用到一条共享的
+    // UoT TLS 会话上（每次流零 TCP 加 TLS 握手突发），关闭时发出 `cmdFIN`。
     let tls_before_udp = accepted_tls.load(Ordering::Relaxed);
     let fins_before_udp = uot_fins.load(Ordering::Relaxed);
     let mut udp_ctrls = Vec::new();
@@ -617,7 +617,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
         "expected all 5 concurrent UoT flows to share 1 TLS session, before={tls_before_udp} after={}",
         accepted_tls.load(Ordering::Relaxed)
     );
-    // Drop all 5 UDP controls -> `release_udp_flow` MUST close `rx` and emit 5 `cmdFIN`s!
+    // 丢掉全部 5 个 UDP 控制端：`release_udp_flow` 必须关掉 `rx` 并发出 5 个 `cmdFIN`
     drop(udp_ctrls);
     for _ in 0..40 {
         if uot_fins.load(Ordering::Relaxed) >= fins_before_udp + 5 {
@@ -643,10 +643,9 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
     srv_task.abort();
 }
 
-/// Regression: when TUN is off and the primary tunnel disconnects BEFORE `netwatch` confirms a
-/// route change (while the caller's shutdown channel is still `false`), `run_client_with_shutdown`
-/// must return `Err(ConnectError::TunnelLost)` rather than `Ok(())` so the CLI enters reconnect
-/// recovery instead of exiting cleanly.
+/// 回归：TUN 关掉，而且主隧道在 `netwatch` 确认路由变化之前就断开
+/// （调用方的关闭通道仍是 `false`）时，`run_client_with_shutdown`
+/// 必须返回 `Err(ConnectError::TunnelLost)`，而不是 `Ok(())`，这样 CLI 会进入重连恢复，而不是干净退出。
 #[tokio::test(flavor = "multi_thread")]
 async fn primary_tunnel_drop_without_user_shutdown_returns_tunnel_lost() {
     use protocol::anytls::{
@@ -760,8 +759,8 @@ async fn primary_tunnel_drop_without_user_shutdown_returns_tunnel_lost() {
     }
     assert!(stats.connected.load(Ordering::Relaxed));
 
-    // Drop the server-side tunnel immediately (well before netwatch's 2x2s window) while
-    // keeping `_user_shut_tx` alive and `false`.
+    // 立刻丢掉服务端那一侧的隧道（远早于 netwatch 的 2 乘 2 秒窗口），
+    // 同时保持 `_user_shut_tx` 活着并且为 `false`。
     let _ = drop_srv_tx.send(true);
     let outcome = tokio::time::timeout(Duration::from_secs(3), client_task)
         .await
@@ -780,13 +779,13 @@ async fn primary_tunnel_drop_without_user_shutdown_returns_tunnel_lost() {
 fn resolve_session_exit_preserves_tunnel_lost_when_tun_is_enabled() {
     let fp: Option<std::net::IpAddr> = Some("192.168.1.10".parse().unwrap());
 
-    // 1. TUN UDP tx loop detected primary tunnel closure first (`tun_err = TunnelLost`).
+    // 1. TUN 的 UDP 发送循环先发现主隧道关闭（`tun_err = TunnelLost`）。
     let tun_lost = tun_mode::classify_udp_tx_exit(Ok(true));
     let out1 = resolve_session_exit(false, Ok(()), Some(tun_lost), None, None, fp, fp);
     assert!(classify(&out1.unwrap_err()).is_tunnel_lost());
 
-    // 2. Primary watchdog fired AND TUN simultaneously reported a plain task-exit error:
-    //    `tunnel_lost` wins over the secondary TUN error so CLI still enters reconnect recovery.
+    // 2. 主节点看门狗触发，同时 TUN 报了一个普通的任务退出错误：
+    //    `tunnel_lost` 压过次要的 TUN 错误，CLI 仍然进入重连恢复。
     let plain_tun = anyhow::anyhow!("TUN 读包任务异常退出");
     let out2 = resolve_session_exit(
         false,
@@ -799,7 +798,7 @@ fn resolve_session_exit_preserves_tunnel_lost_when_tun_is_enabled() {
     );
     assert!(classify(&out2.unwrap_err()).is_tunnel_lost());
 
-    // 3. Genuine TUN failure while primary tunnel stayed up preserves the TUN error as `Other`.
+    // 3. 主隧道还活着时真正的 TUN 失败，保留 TUN 错误为 `Other`。
     let out3 = resolve_session_exit(
         false,
         Ok(()),

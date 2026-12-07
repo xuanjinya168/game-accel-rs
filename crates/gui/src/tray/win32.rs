@@ -1,5 +1,4 @@
-//! Win32 window-chrome stripping, DWM rounded corners, off-screen tray hiding, and popup
-//! viewport lifecycle helpers (Windows-only).
+//! Win32 窗口边框剥离、DWM 圆角、收到托盘时停到屏幕外，以及弹层视口的生命周期辅助（仅 Windows）。
 
 use super::PopupRect;
 use eframe::egui::{self, Pos2};
@@ -10,22 +9,18 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 static SAVED_WINDOW_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 
-/// Original window procedures of subclassed chromeless windows, keyed by HWND.
+/// 被去掉边框的子类化窗口原来的窗口过程，按 HWND 索引。
 static CHROMELESS_ORIG_PROCS: Mutex<Option<HashMap<isize, isize>>> = Mutex::new(None);
 
-/// Strip the Win32 native frame from a top-level window so Windows can never composite the
-/// `— □ ×` titlebar buttons over it.
-///
-/// Why this is needed: `winit 0.30` creates *every* top-level window with
-/// `WS_CAPTION | WS_BORDER | WS_SYSMENU` (`window_state.rs::to_window_styles`) and
-/// `with_decorations(false)` never clears those bits — it only expands the client rect in
-/// `WM_NCCALCSIZE`, i.e. the caption is merely *covered* by our GL surface. Any
-/// `WM_NCACTIVATE` (a context menu stealing focus, a `SetForegroundWindow`, …) makes the
-/// compositor repaint that non-client area, so the buttons leak through for a frame or two.
-///
-/// Idempotent and cheap: `GWL_STYLE`/`GWL_EXSTYLE` are read on every call and
-/// `SetWindowLongPtrW` + `SWP_FRAMECHANGED` are only issued when something actually
-/// differs, so this is safe to run once per frame.
+/// 去掉顶层窗口的 Win32 原生边框，这样 Windows 永远不能把最小化、最大化、关闭按钮合成到它上面。
+/// 为什么需要：`winit 0.30` 创建每个顶层窗口都会带上
+/// 这些样式位是 `WS_CAPTION | WS_BORDER | WS_SYSMENU`（`window_state.rs::to_window_styles`），
+/// 而 `with_decorations(false)` 从不清掉这些位——它只在 `WM_NCCALCSIZE` 里扩大客户区，
+/// 也就是标题栏只是被我们的 GL 表面盖住。任何 `WM_NCACTIVATE`
+/// （右键菜单抢走焦点、一次 `SetForegroundWindow` 等等）都会让合成器重画那块非客户区，
+/// 于是按钮会漏出一两帧。
+/// 幂等而且便宜：每次调用都读 `GWL_STYLE` / `GWL_EXSTYLE`，
+/// 只有真的有差异才发 `SetWindowLongPtrW` 和 `SWP_FRAMECHANGED`，所以每一帧跑一次也安全。
 pub(crate) fn strip_native_chrome(hwnd: isize) {
     if hwnd == 0 {
         return;
@@ -58,9 +53,9 @@ pub(crate) fn strip_native_chrome(hwnd: isize) {
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
 
-    // `u32 as isize` zero-extends on 64-bit, matching what `GetWindowLongPtrW` returns
-    // (0x9600_0000, not 0xFFFF_FFFF_9600_0000). A sign-extended constant made the style
-    // never compare equal, so `SWP_FRAMECHANGED` fired every frame and the window flickered.
+    // `u32 as isize` 在 64 位上零扩展，和 `GetWindowLongPtrW` 的返回一致
+    // （0x9600_0000，不是 0xFFFF_FFFF_9600_0000）。符号扩展的常量永远对不上样式，
+    // 于是每一帧都发 `SWP_FRAMECHANGED`，窗口就会闪。
     const WS_POPUP: isize = 0x8000_0000u32 as isize;
     const WS_CLIPCHILDREN: isize = 0x0200_0000;
     const WS_CLIPSIBLINGS: isize = 0x0400_0000;
@@ -105,8 +100,8 @@ pub(crate) fn strip_native_chrome(hwnd: isize) {
             changed = true;
         }
 
-        // Keep whatever extended bits the caller already relies on (TOPMOST, LAYERED…),
-        // only normalise the frame-ish ones that can draw a border or a taskbar entry.
+        // 保留调用方已经依赖的扩展位（置顶、分层等等），
+        // 只规范化那些会画出边框或任务栏项的边框类位。
         let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let new_ex = (cur_ex
             & !(WS_EX_DLGMODALFRAME
@@ -121,9 +116,9 @@ pub(crate) fn strip_native_chrome(hwnd: isize) {
         }
 
         if changed {
-            // NOTE: do NOT set `DWMWA_NCRENDERING_POLICY = DISABLED` — that makes
-            // `DefWindowProc` fall back to painting a classic caption (title text + — □ ×)
-            // straight over the client area on every activation change.
+            // 注意：不要把 `DWMWA_NCRENDERING_POLICY` 设成 DISABLED——那会让
+            // `DefWindowProc` 在每次激活变化时，退回去在客户区上直接画经典标题栏
+            // （标题文字加最小化、最大化、关闭）。
             let no_transitions: i32 = 1;
             let _ = DwmSetWindowAttribute(
                 hwnd as *mut c_void,
@@ -157,7 +152,7 @@ unsafe extern "system" {
     fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
 }
 
-/// Subclass procedure that stops `DefWindowProc` from drawing a native caption.
+/// 子类化过程：阻止 `DefWindowProc` 画原生标题栏。
 unsafe extern "system" fn chromeless_wndproc(
     hwnd: isize,
     msg: u32,
@@ -195,7 +190,7 @@ unsafe extern "system" fn chromeless_wndproc(
     }
 }
 
-/// Install [`chromeless_wndproc`] on `hwnd` once (idempotent; must run on the owning thread).
+/// 给 `hwnd` 装上 [`chromeless_wndproc`]，只装一次（幂等；必须在拥有它的线程上跑）。
 fn install_chromeless_subclass(hwnd: isize) {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -268,8 +263,8 @@ pub(super) fn prepare_popup_window(title: &str, rect: PopupRect) {
             let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
         }
 
-        // Drop `WS_CAPTION`/`WS_SYSMENU` & co. through the shared helper so the popup and
-        // the floating card can never drift apart again.
+        // 通过共用的辅助函数去掉 `WS_CAPTION`、`WS_SYSMENU` 等等，
+        // 这样弹层和浮动卡片不会再各走各的。
         strip_native_chrome(hwnd);
 
         let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -278,13 +273,13 @@ pub(super) fn prepare_popup_window(title: &str, rect: PopupRect) {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
         }
 
-        // Set alpha = 0 BEFORE showing the window so DWM realizes the WGL redirection
-        // surface and receives the first OpenGL `swap_buffers()` completely invisibly,
-        // eliminating the 1-frame blank/white WGL flash on `ShowWindow`.
+        // 显示窗口之前先把 alpha 设成 0，这样 DWM 会建立 WGL 重定向表面，
+        // 并在完全看不见的情况下收到第一次 OpenGL `swap_buffers()`，
+        // 消除 `ShowWindow` 时那一帧空白或发白的 WGL 闪烁。
         let _ = SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
 
-        // Only fall back to 1-bit GDI `SetWindowRgn` on Windows 10; on Windows 11,
-        // `DWMWCP_ROUND` provides smooth GPU anti-aliased 8px corners and soft shadow.
+        // 只在 Windows 10 上回退到 1 位的 GDI `SetWindowRgn`；Windows 11 上
+        // `DWMWCP_ROUND` 提供平滑的 GPU 抗锯齿 8 像素圆角和软阴影。
         if !win11_rounded {
             let diam = rect.corner_diam.max(8);
             let hrgn = CreateRoundRectRgn(0, 0, rect.w + 1, rect.h + 1, diam, diam);
@@ -430,8 +425,8 @@ pub(super) fn is_popup_dismissed(title: &str, ever_focused: &mut bool) -> bool {
     false
 }
 
-/// Find the top-level window belonging to the current process with the exact `title`.
-/// Scoping by PID prevents interfering with another running instance of GameAccel.
+/// 找当前进程里标题正好是 `title` 的顶层窗口。
+/// 按 PID 限定范围，避免干扰另一个正在跑的 GameAccel 实例。
 pub(crate) fn find_own_window(title: &str) -> isize {
     type Hwnd = *mut c_void;
     type EnumProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
@@ -484,9 +479,9 @@ pub(crate) fn find_own_window(title: &str) -> isize {
     }
 }
 
-/// Request Windows 11 native GPU anti-aliased rounded corners (`DWMWCP_ROUND`, 8px radius)
-/// or square corners (`DWMWCP_DONOTROUND`). Returns `true` on Windows 11 (`S_OK`), and
-/// `false` on Windows 10 where callers should fall back.
+/// 请求 Windows 11 原生 GPU 抗锯齿圆角（`DWMWCP_ROUND`，半径 8 像素）
+/// 或直角（`DWMWCP_DONOTROUND`）。Windows 11 上返回 `true`（`S_OK`），
+/// Windows 10 上返回 `false`，调用方应回退。
 pub(crate) fn apply_win11_rounded_corners_to(hwnd: isize, round: bool) -> bool {
     if hwnd == 0 {
         return false;
@@ -605,7 +600,7 @@ pub(super) fn ensure_main_window_region(
         return true;
     }
 
-    // Windows 10 fallback: clip to rounded GDI region.
+    // Windows 10 回退：裁成圆角 GDI 区域。
     let mut rc = WinRect {
         left: 0,
         top: 0,

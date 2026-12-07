@@ -1,8 +1,7 @@
-//! Core QUIC/UDP & HTTP/3 Hysteria2 server library and Web Admin Panel boundary.
-//!
-//! Structured per *Zero To Production in Rust* (Palmieri) and *Clean Architecture* (Martin):
-//! `lib.rs` exposes cohesive server orchestration and domain services for black-box testing,
-//! while `main.rs` remains a thin CLI configuration adapter.
+//! 核心的 QUIC/UDP 和 HTTP/3 Hysteria2 服务端库，以及 Web 管理面板的边界。
+//! 结构参考《Zero To Production in Rust》（Palmieri）和《整洁架构》（Martin）：
+//! `lib.rs` 暴露内聚的服务端编排和领域服务，方便黑盒测试，
+//! `main.rs` 只做薄的命令行配置适配。
 
 pub(crate) mod anytls;
 pub mod audit_log;
@@ -41,11 +40,11 @@ use tracing::{error, info, warn};
 const INTERNAL_PANEL_HOST: &str = "panel.gacl.local";
 const INTERNAL_PANEL_TUN_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
 pub(crate) const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Idle timeout enforced on the remaining direction of a spliced TCP stream after
-/// the opposite direction reaches EOF (prevents half-closed zombie FD exhaustion).
+/// 拼接的 TCP 流在另一方向到达 EOF 之后，剩下的方向强制执行的空闲超时
+/// （避免半关闭的僵尸文件描述符耗尽）。
 const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Validated runtime options passed from the CLI binary into the server engine.
+/// 从命令行二进制传进服务端引擎的、已校验的运行时选项。
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     pub listen: SocketAddr,
@@ -53,10 +52,10 @@ pub struct ServerOptions {
     pub tcp_fallback: Option<SocketAddr>,
     pub panel_listen: String,
     pub data_file: PathBuf,
-    /// Seed token for the default link, used only when `data_file` does not exist yet
-    /// (`None` = generate a random one).
+    /// 默认链接的种子令牌，只在 `data_file` 还不存在时使用
+    /// （`None` 表示生成一个随机的）。
     pub token: Option<String>,
-    /// Initial admin password, used only when `data_file` does not exist yet.
+    /// 初始管理员密码，只在 `data_file` 还不存在时使用。
     pub panel_pass: Option<String>,
     pub public_host: String,
     pub sni: String,
@@ -67,9 +66,9 @@ pub struct ServerOptions {
     pub brutal_mbps: u32,
 }
 
-/// Maps authenticated tunnel-only panel aliases (`panel.gacl.local`, `198.18.0.1`,
-/// or `public_host:panel_port` / `sni:panel_port`) to the loopback Web Admin Panel
-/// so port 9090 never needs to be exposed on the public internet.
+/// 把已认证、只走隧道的面板别名（`panel.gacl.local`、`198.18.0.1`，
+/// 或 `public_host:panel_port` / `sni:panel_port`）映射到回环上的 Web 管理面板，
+/// 这样 9090 端口不必暴露到公网。
 #[derive(Clone)]
 pub(crate) struct PanelRoute {
     pub(crate) local_addr: SocketAddr,
@@ -111,8 +110,7 @@ impl PanelRoute {
     }
 }
 
-/// Connection-scoped authenticated identity & accounting context shared across all
-/// TCP streams and UDP NAT sessions of a single client connection.
+/// 按连接的已认证身份和记账上下文，在单条客户端连接的全部 TCP 流和 UDP NAT 会话之间共享。
 pub(crate) struct StreamContext {
     pub(crate) counters: Arc<LiveCounters>,
     pub(crate) state: Arc<AppState>,
@@ -122,7 +120,7 @@ pub(crate) struct StreamContext {
     pub(crate) panel_route: Option<Arc<PanelRoute>>,
 }
 
-/// Per-stream target metadata used by the shared zero-stall TCP splice & audit helper.
+/// 按流的目标元数据，给共用的零停顿 TCP 拼接和审计辅助函数用。
 pub(crate) struct TcpAuditMeta {
     pub(crate) host_name: String,
     pub(crate) port: u16,
@@ -131,8 +129,8 @@ pub(crate) struct TcpAuditMeta {
     pub(crate) started: Instant,
 }
 
-/// Shared zero-stall bidirectional TCP splice and first-packet protocol/SNI sniffer
-/// used by `GACL`, `Hysteria2`, and `AnyTLS` streams.
+/// 共用的零停顿双向 TCP 拼接，以及首包协议和 SNI 嗅探，
+/// `GACL`、`Hysteria2` 和 `AnyTLS` 流都用它。
 pub(crate) async fn splice_and_audit_tcp<W, R>(
     mut proxy_send: W,
     mut proxy_recv: R,
@@ -148,8 +146,8 @@ where
     let (c2s_eof_tx, mut c2s_eof_rx) = tokio::sync::watch::channel(false);
     let (s2c_eof_tx, mut s2c_eof_rx) = tokio::sync::watch::channel(false);
 
-    // Start reverse pipe (server -> client) IMMEDIATELY so server-first protocols
-    // (SSH, MySQL, game banners) suffer ZERO sniff delay, counting bytes per chunk in real time.
+    // 立刻启动反向管道（服务端到客户端），这样服务端先说话的协议
+    // （SSH、MySQL、游戏横幅）嗅探延迟为零，并按块实时计字节。
     let c_rx = ctx.counters.clone();
     let s2c = tokio::spawn(async move {
         let n_total = protocol::io::copy_with_counter_half_close(
@@ -165,8 +163,8 @@ where
         n_total
     });
 
-    // Forward pipe (client -> server): opportunistically sniff the very first client chunk
-    // without blocking `s2c` or adding any timeout latency, then stream-count in real time.
+    // 正向管道（客户端到服务端）：顺手嗅探客户端的第一块，
+    // 不堵住 `s2c`，也不加任何超时延迟，然后实时按流计数。
     let c_tx = ctx.counters.clone();
     let initial_host = meta.host_name;
     let port = meta.port;
@@ -237,8 +235,8 @@ where
     Ok(())
 }
 
-/// Bootstraps persistent state, background quota/persistence workers, optional Web Admin Panel,
-/// optional AnyTLS TCP listener, and the main dual-protocol (`GACL` + `Hysteria2`) QUIC accept loop.
+/// 拉起持久状态、后台配额和持久化工作、可选的 Web 管理面板、
+/// 可选的 AnyTLS TCP 监听，以及主双协议（`GACL` 加 `Hysteria2`）QUIC 接受循环。
 pub async fn run_server(opts: ServerOptions) -> Result<()> {
     let has_real_cert = opts.cert.is_some() && opts.key.is_some();
     let effective_sni = if opts.sni != "localhost" {
@@ -271,7 +269,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         info!("============================================================");
     }
 
-    // Periodic 15s traffic counter persistence + online quota/expiry enforcement
+    // 每 15 秒持久化一次流量计数，并执行在线配额和到期检查
     let flush_state = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -284,7 +282,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         }
     });
 
-    // Optional built-in Web Admin Panel (default 127.0.0.1:9090, reachable inside authenticated tunnel)
+    // 可选的内置 Web 管理面板（默认 127.0.0.1:9090，已认证的隧道内可达）
     let panel_route = if !opts.panel_listen.eq_ignore_ascii_case("none") {
         let panel_addr: SocketAddr = opts
             .panel_listen
@@ -311,7 +309,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         load_or_generate_cert_key(opts.cert.as_deref(), opts.key.as_deref(), &opts.dev_domain)?;
     let masquerade_dir = opts.masquerade_dir.map(Arc::new);
 
-    // Optional AnyTLS TCP listener sharing the exact same cert, tokens, counters, and panel route
+    // 可选的 AnyTLS TCP 监听，共用同一份证书、令牌、计数器和面板路由
     if let Some(tcp_listen) = opts.tcp_listen {
         let tcp_tls_config = build_tcp_tls_config(certs.clone(), key.clone_key())?;
         let anytls_opts = AnyTlsServerOptions {
@@ -378,9 +376,9 @@ pub(crate) async fn handle_connection(
         .await
         .context("read protocol prefix")?;
 
-    // Dual-protocol dispatch on the same QUIC/ALPN-h3 port:
-    // - `GACL` prefix => native game-accel-rs client
-    // - anything else => HTTP/3 Hysteria2 auth (Shadowrocket / Clash / sing-box) or HTTP/3 masquerade
+    // 在同一个 QUIC/ALPN-h3 端口上做双协议分发：
+    // - `GACL` 前缀表示原生的 game-accel-rs 客户端
+    // - 其他则是 HTTP/3 Hysteria2 认证（Shadowrocket / Clash / sing-box），或 HTTP/3 伪装
     if &first_four != AUTH_MAGIC {
         return hy2::handle_hy2_connection(
             conn,
@@ -450,12 +448,12 @@ pub(crate) async fn handle_connection(
         panel_route,
     });
 
-    // UDP Full Cone NAT loop over QUIC Datagrams (single connection-scoped dup pacer)
+    // 在 QUIC 数据报上的 UDP 全锥 NAT 循环（这条连接共用一个副本节拍器）
     let pacer = UdpDupPacer::spawn(conn.clone());
     let nat = Arc::new(FullConeNat::new(conn.clone(), pacer, ctx.clone()));
     let dgram_conn = conn.clone();
-    // Domain targets may block on DNS; they are moved off the receive loop so one slow
-    // lookup cannot stall every IP-targeted (game) flow, with bounded concurrency.
+    // 域名目标可能堵在 DNS 上；把它们挪出接收循环，这样一次慢查询
+    // 不会拖住每一条以 IP 为目标的（游戏）流，并发有上限。
     let resolve_slots = Arc::new(tokio::sync::Semaphore::new(32));
     let dgram_task = tokio::spawn(async move {
         while let Ok(data) = dgram_conn.read_datagram().await {
@@ -481,7 +479,7 @@ pub(crate) async fn handle_connection(
         }
     });
 
-    // Accept TCP proxy streams over QUIC Streams
+    // 在 QUIC 流上接受 TCP 代理流
     while let Ok((send, recv)) = conn.accept_bi().await {
         let stream_ctx = ctx.clone();
         tokio::spawn(async move {

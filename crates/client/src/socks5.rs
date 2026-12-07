@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-/// Mixed (HTTP + HTTPS CONNECT + SOCKS5 TCP/UDP) proxy listener on a single port.
+/// 混合代理监听（HTTP、HTTPS CONNECT、SOCKS5 的 TCP 和 UDP），共用一个端口。
 pub async fn run_mixed_proxy_server(
     listen_addr: SocketAddr,
     tunnels: Arc<Tunnels>,
@@ -198,7 +198,7 @@ async fn handle_udp_associate(
 
     stats.active_udp.fetch_add(1, Ordering::Relaxed);
 
-    // Reply frames from every egress flow merge onto this channel -> one local UDP socket.
+    // 每条出口流的应答帧汇到这个通道，再由一只本地 UDP 套接字发出。
     let (out_tx, mut out_rx) = mpsc::channel::<(TargetAddr, Bytes)>(512);
     let (ctrl_closed_tx, ctrl_closed_rx) = watch::channel(false);
 
@@ -214,7 +214,7 @@ async fn handle_udp_associate(
     let mut ctrl_closed = ctrl_closed_rx.clone();
     let tx_task = tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
-        // Flow id + sequence counter per egress, reserved lazily on first use.
+        // 每个出口的流 ID 和序号计数，第一次用到时才预留。
         let mut primary_lane: Option<(u16, u16)> = None;
         let mut secondary_lane: Option<(u16, u16)> = None;
         let mut direct: Option<(Arc<UdpSocket>, AbortOnDrop)> = None;
@@ -320,7 +320,7 @@ async fn handle_udp_associate(
                 .fetch_add(payload_len as u64, Ordering::Relaxed);
         }
 
-        // The SOCKS control connection owns these flows: release them when it closes.
+        // SOCKS 控制连接拥有这些流：它关掉时把它们释放掉。
         if let Some((fid, _)) = primary_lane {
             tunnels_tx.primary().release_flow(fid);
         }
@@ -355,7 +355,7 @@ async fn handle_udp_associate(
     while tcp_ctrl.read(&mut drain).await.unwrap_or(0) > 0 {}
 
     let _ = ctrl_closed_tx.send(true);
-    // The tx task releases its reserved flows on exit; the rx task ends when it drops out_tx.
+    // 发送任务退出时释放它预留的流；接收任务在丢掉 out_tx 时结束。
     let _ = tx_task.await;
     let _ = rx_task.await;
     stats.active_udp.fetch_sub(1, Ordering::Relaxed);

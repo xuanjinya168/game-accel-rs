@@ -1,13 +1,10 @@
-//! Single-instance guard and window-wake IPC for the GameAccel desktop GUI.
-//!
-//! - **Windows**: uses a session-local Win32 mutex (`Local\GameAccel.SingleInstance.v1`) to
-//!   detect an already running instance (including across normal/elevated integrity levels via
-//!   `ERROR_ALREADY_EXISTS` / `ERROR_ACCESS_DENIED`), paired with a loopback TCP endpoint and a
-//!   per-run random token stored in the user's config directory so a second launch can wake the
-//!   existing window without hitting named-pipe DACL mismatches.
-//! - **Unix / macOS**: uses a `0600` Unix domain socket in the user's config directory (falling
-//!   back to the temp directory if the path would exceed `sun_path`), cleaning up stale socket
-//!   files left behind by a crash.
+//! GameAccel 桌面 GUI 的单实例守卫和唤醒窗口的进程间通信。
+//! - **Windows**：用会话局部的 Win32 互斥体（`Local\GameAccel.SingleInstance.v1`）
+//!   发现已经在跑的实例（包括普通和提升完整性级别之间，靠 `ERROR_ALREADY_EXISTS` /
+//!   `ERROR_ACCESS_DENIED`），再配一个回环 TCP 端点，以及存在用户配置目录里的每次运行随机令牌，
+//!   这样第二次启动能唤醒已有窗口，又不会撞上命名管道的 DACL 不匹配。
+//! - **Unix / macOS**：用用户配置目录里一个 `0600` 的 Unix 域套接字（路径会超过 `sun_path` 时
+//!   退到临时目录），并清掉崩溃留下的过期套接字文件。
 
 use crate::logger;
 use crate::storage;
@@ -60,7 +57,7 @@ impl WakeSink {
         if let Some(cb) = &self.callback {
             cb(cmd);
         } else {
-            // Upgrade Show -> ShowAndConnect if a second wake arrives before UI attaches.
+            // 界面还没接上之前又来了一次唤醒，就把 Show 升级成 ShowAndConnect。
             self.pending = Some(match (self.pending, cmd) {
                 (Some(WakeCommand::ShowAndConnect), _) | (_, WakeCommand::ShowAndConnect) => {
                     WakeCommand::ShowAndConnect
@@ -88,7 +85,7 @@ pub(crate) struct InstanceGuard {
 }
 
 impl InstanceGuard {
-    /// Attach the GUI wake handler once `eframe` has created `egui::Context`.
+    /// `eframe` 创建好 `egui::Context` 之后，接上 GUI 的唤醒处理。
     pub(crate) fn attach<F>(&self, on_wake: F)
     where
         F: Fn(WakeCommand) + Send + Sync + 'static,
@@ -98,8 +95,8 @@ impl InstanceGuard {
         }
     }
 
-    /// Explicitly release the single-instance lock before spawning a replacement process
-    /// (e.g. UAC elevation restart or auto-update installer).
+    /// 拉起替换进程之前显式放开单实例锁
+    /// （例如 UAC 提升重启，或自动更新安装包）。
     pub(crate) fn release(&mut self) {
         self.stop.store(true, Ordering::Release);
         #[cfg(target_os = "windows")]
@@ -119,10 +116,9 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// Acquire the single-instance lock or wake the already-running instance.
-///
-/// When `replace_existing` is `true` (used during Windows UAC restart handoff), waits briefly
-/// for the outgoing instance to release its lock instead of waking the dying process.
+/// 取得单实例锁，或唤醒已经在跑的实例。
+/// `replace_existing` 为 `true` 时（Windows UAC 重启交接用），短暂等待即将退出的实例放开锁，
+/// 而不是去唤醒那个正在死掉的进程。
 pub(crate) fn acquire(command: WakeCommand, replace_existing: bool) -> AcquireOutcome {
     #[cfg(target_os = "windows")]
     {
@@ -176,7 +172,7 @@ fn generate_token() -> String {
     let mut bytes = [0u8; 16];
     let rng = SystemRandom::new();
     if rng.fill(&mut bytes).is_err() {
-        // Fallback entropy from process id + monotonic clock if OS CSPRNG ever fails.
+        // 操作系统 CSPRNG 万一失败，用进程号加单调时钟做后备熵。
         let pid = std::process::id().to_le_bytes();
         let nanos = Instant::now().elapsed().as_nanos().to_le_bytes();
         for (i, b) in bytes.iter_mut().enumerate() {
@@ -189,7 +185,7 @@ fn generate_token() -> String {
 #[cfg(any(unix, test))]
 fn choose_unix_socket_path(config_dir: &Path, temp_dir: &Path, uid: u32) -> PathBuf {
     let preferred = config_dir.join("instance.sock");
-    // macOS `sockaddr_un.sun_path` is 104 bytes including NUL; leave headroom.
+    // macOS 的 `sockaddr_un.sun_path` 是 104 字节，含结尾的 NUL；留一点余量。
     if preferred.to_string_lossy().len() < 96 {
         preferred
     } else {
@@ -466,7 +462,7 @@ mod unix_impl {
         let listener = match bind_fresh_listener(&path) {
             Ok(listener) => listener,
             Err(_) => {
-                // Concurrent launch race: try notifying the winner once.
+                // 并发启动的竞争：试着通知赢的那一个一次。
                 if try_notify(&path, command) {
                     return AcquireOutcome::NotifiedExisting;
                 }
@@ -647,7 +643,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("instance.sock");
 
-        // Create a stale socket file left behind by a crashed process.
+        // 造一个崩溃进程留下的过期套接字文件。
         let stale = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         drop(stale);
         assert!(sock.exists());

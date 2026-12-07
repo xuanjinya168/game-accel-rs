@@ -206,7 +206,7 @@ pub(crate) struct AdminState {
     pub open_more_link_id: Option<String>,
     pub confirm_action: Option<(String, String)>,
 
-    // Access Audit Logs tab state
+    // 访问审计日志页的状态
     pub logs_enabled: bool,
     pub logs_total_buffered: usize,
     pub logs: Vec<AccessLogEntry>,
@@ -216,7 +216,7 @@ pub(crate) struct AdminState {
     pub log_link_picker_open: bool,
     pub confirm_clear_logs: bool,
 
-    // Node & Security Settings tab state
+    // 节点和安全设置页的状态
     pub node_form_dirty: bool,
     pub node_form_synced: bool,
     pub set_public_host: String,

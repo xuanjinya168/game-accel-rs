@@ -12,14 +12,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Fast synchronous syntax validation for `host:port` / `ip:port` / `[ipv6]:port`,
-/// delegating to the domain `ServerEndpoint` value object ("parse, don't validate").
+/// 对 `host:port` / `ip:port` / `[ipv6]:port` 做快速的同步语法校验，
+/// 交给领域里的 `ServerEndpoint` 值对象（先解析，再使用）。
 pub fn validate_server_addr(raw: &str) -> Result<()> {
     protocol::domain::ServerEndpoint::parse(raw).map(|_| ())
 }
 
-/// Resolve server `IP:port` or `domain:port` to its single preferred address (first entry of
-/// [`resolve_server_addrs`]: IPv4 first so TUN route pinning works, IPv6 as fallback).
+/// 把服务端的 `IP:port` 或 `domain:port` 解析成它唯一偏好的地址（[`resolve_server_addrs`] 的第一项：
+/// 先 IPv4，这样 TUN 路由绑定才行得通；IPv6 作为回退）。
 pub async fn resolve_server_addr(raw: &str) -> Result<SocketAddr> {
     resolve_server_addrs(raw)
         .await?
@@ -28,9 +28,9 @@ pub async fn resolve_server_addr(raw: &str) -> Result<SocketAddr> {
         .with_context(|| format!("节点域名无可用 IP: {}", raw.trim()))
 }
 
-/// Resolve server `IP:port` or `domain:port` to a de-duplicated candidate list ordered
-/// IPv4 first (in resolver order) then IPv6, so multi-A-record / dual-stack nodes can fail
-/// over to the next address when the first one is unreachable.
+/// 把服务端的 `IP:port` 或 `domain:port` 解析成去重后的候选列表，
+/// 先按解析器顺序排 IPv4，再排 IPv6。多条 A 记录或双栈节点在第一个地址不可达时，
+/// 可以故障转移到下一个地址。
 pub async fn resolve_server_addrs(raw: &str) -> Result<Vec<SocketAddr>> {
     let s = raw.trim();
     if let Ok(addr) = s.parse::<SocketAddr>() {
@@ -50,8 +50,8 @@ pub async fn resolve_server_addrs(raw: &str) -> Result<Vec<SocketAddr>> {
     Ok(ordered)
 }
 
-/// De-duplicate (canonicalizing v4-mapped IPv6) and order IPv4 before IPv6, keeping the
-/// resolver's relative order inside each family.
+/// 去重（把 v4 映射的 IPv6 规范化）并把 IPv4 排在 IPv6 前面，
+/// 每个地址族内部保留解析器的相对顺序。
 pub(crate) fn order_candidates(resolved: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let mut v4: Vec<SocketAddr> = Vec::new();
     let mut v6: Vec<SocketAddr> = Vec::new();
@@ -66,10 +66,10 @@ pub(crate) fn order_candidates(resolved: Vec<SocketAddr>) -> Vec<SocketAddr> {
     v4
 }
 
-/// Ordered connection attempts over the resolved candidates. IPv4 stays first, but address
-/// families are interleaved (RFC 8305: v4, v6, v4, ...) so a dual-stack node with several dead
-/// A records still gets its AAAA tried within the attempt budget instead of retrying the same
-/// IPv4s forever. A single-address node still gets `min_attempts` tries.
+/// 按解析出的候选排好连接尝试顺序。IPv4 仍然在前，但地址族会交错
+///（RFC 8305：v4、v6、v4……），这样有好几条死掉的 A 记录的双栈节点，
+/// 仍能在尝试预算内试到 AAAA，而不是永远重试同样的 IPv4。
+/// 只有一个地址的节点仍然会试 `min_attempts` 次。
 pub(crate) fn attempt_plan(
     candidates: &[SocketAddr],
     min_attempts: usize,
@@ -85,20 +85,19 @@ pub(crate) fn attempt_plan(
     (0..n).map(|i| ordered[i % ordered.len()]).collect()
 }
 
-/// Total wall-clock budget for a node latency probe (DNS resolution + candidate racing).
+/// 节点延迟探测的总墙钟预算（DNS 解析加候选竞速）。
 pub(crate) const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(4);
 const PROBE_MAX_STAGGER: Duration = Duration::from_millis(800);
-/// When post-DNS `remaining` is already this tight (<= 250ms), launch all candidates up front
-/// concurrently rather than paying OS timer-tick wakeups (~15.6ms on Windows) between staggers.
+/// DNS 之后剩下的时间已经这么紧（不超过 250 毫秒）时，一开始就把所有候选一起发出去，
+/// 而不是在错开间隔里付操作系统定时器唤醒的代价（Windows 上大约 15.6 毫秒）。
 const PROBE_CONCURRENT_THRESHOLD: Duration = Duration::from_millis(250);
-/// Max candidate addresses tried per connect round AND raced by latency probes (shared so a
-/// node reachable only via a later backup IP probes OK whenever it can actually connect).
+/// 每轮连接最多尝试、延迟探测最多竞速的候选地址数（两边共用，这样只有靠后的备用 IP 能通的节点，
+/// 只要真能连上，探测也会成功）。
 pub(crate) const MAX_CONNECT_CANDIDATES: usize = 4;
 
-/// Allocate the stagger between successive probe candidates from the post-DNS `remaining`
-/// budget so every candidate starts within the first third of `remaining`, reserving at least
-/// two thirds for the last candidate's handshake; when `remaining` is already tight
-/// (`<= PROBE_CONCURRENT_THRESHOLD`), return `ZERO` to launch all candidates concurrently.
+/// 按 DNS 之后剩下的 `remaining` 预算，给相继的探测候选分配错开间隔，
+/// 让每个候选都在 `remaining` 的前三分之一内启动，至少留三分之二给最后一个候选握手；
+/// `remaining` 已经很紧（`<= PROBE_CONCURRENT_THRESHOLD`）时返回 `ZERO`，所有候选一起发出。
 pub(crate) fn probe_stagger(remaining: Duration, candidate_count: usize) -> Duration {
     let n = candidate_count.min(MAX_CONNECT_CANDIDATES);
     let gaps = n.saturating_sub(1) as u32;
@@ -108,9 +107,8 @@ pub(crate) fn probe_stagger(remaining: Duration, candidate_count: usize) -> Dura
     (remaining / (3 * gaps)).min(PROBE_MAX_STAGGER)
 }
 
-/// Race up to [`MAX_CONNECT_CANDIDATES`] addresses within the post-DNS `remaining` budget,
-/// spacing attempts with [`probe_stagger`] so even the 4th candidate gets a real handshake
-/// window when earlier candidates hang without replying.
+/// 在 DNS 之后剩下的 `remaining` 预算内，最多竞速 [`MAX_CONNECT_CANDIDATES`] 个地址，
+/// 用 [`probe_stagger`] 错开尝试，这样即使前面的候选一直不回，第 4 个候选也有真正的握手窗口。
 pub(crate) async fn race_candidates_within<T, F, Fut>(
     candidates: &[SocketAddr],
     remaining: Duration,
@@ -129,10 +127,9 @@ where
         .context("测速超时 (>4s)")?
 }
 
-/// Happy-Eyeballs style race for latency probes: start the first candidate, start the next one
-/// after `stagger` (or immediately when an attempt fails), return the first success. A
-/// non-retryable error (e.g. auth rejected) ends the race at once. The caller bounds the total
-/// time with its own timeout.
+/// 延迟探测用的 Happy Eyeballs 式竞速：先启动第一个候选，`stagger` 之后启动下一个
+///（某次尝试失败则立刻启动），返回第一个成功。不可重试的错误（例如认证被拒绝）立刻结束竞速。
+/// 总时间由调用方自己的超时来限制。
 pub(crate) async fn race_candidates<T, F, Fut>(
     candidates: &[SocketAddr],
     stagger: Duration,
@@ -154,7 +151,7 @@ where
     let origin = tokio::time::Instant::now();
     let mut launched: u32 = 0;
     if stagger.is_zero() {
-        // Tight remaining budget: start all candidates concurrently without timer wakeups.
+        // 剩下的预算很紧：所有候选一起启动，不等定时器唤醒。
         for addr in pending.by_ref() {
             running.push(attempt(addr));
             launched += 1;
@@ -164,8 +161,8 @@ where
         launched = 1;
     }
 
-    // Schedule each subsequent candidate against the shared `origin` (`origin + stagger * launched`)
-    // so wakeup delays never accumulate across candidates.
+    // 后续每个候选都相对共享的 `origin` 来排（`origin + stagger * launched`），
+    // 这样唤醒延迟不会在候选之间累加。
     let mut last_err: Option<anyhow::Error> = None;
     loop {
         let next_deadline = origin + stagger * launched;
@@ -197,8 +194,8 @@ where
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("所有节点地址均不可达")))
 }
 
-/// Local wildcard bind address matching the server's address family
-/// (an IPv4-only socket cannot reach an IPv6 node and vice versa).
+/// 和服务器地址族匹配的本地通配绑定地址
+///（只绑 IPv4 的套接字到不了 IPv6 节点，反过来也一样）。
 pub(crate) fn unspecified_bind_for(server: SocketAddr) -> SocketAddr {
     if server.is_ipv6() {
         SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
@@ -218,9 +215,8 @@ pub(crate) fn bind_tuned_udp_socket(
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .context("create UDP socket")?;
-    // Raise OS UDP socket buffers (Windows defaults to ~64 KB which overflows under high-BDP QUIC)
-    // and read them back so a kernel clamp is visible in the log instead of masquerading as
-    // public-path packet loss.
+    // 调高操作系统 UDP 套接字缓冲（Windows 默认大约 64 KB，高带宽时延积的 QUIC 会溢出），
+    // 并读回来，这样内核裁小了能在日志里看见，而不是伪装成公网路径丢包。
     protocol::udp::tune_socket_buffers(&sock, buf_bytes, "client QUIC", false);
     sock.bind(&addr.into()).context("bind UDP socket")?;
     Ok(sock.into())
@@ -262,12 +258,12 @@ pub(crate) fn build_client_config(
     transport.initial_mtu(DEFAULT_INITIAL_MTU);
     transport.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
     if is_udp_lane {
-        // Dedicated game UDP datagram lane: minimal stream overhead, bounded 128 KB send buffer
+        // 专用的游戏 UDP 数据报车道：流开销尽量小，发送缓冲限制在 128 KB
         transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(4));
         transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
         transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     } else {
-        // Dedicated bulk TCP stream lane: large BDP windows, high stream concurrency
+        // 专用的批量 TCP 流车道：大带宽时延积窗口，高流并发
         transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
         transport.receive_window(quinn::VarInt::from_u32(64 * 1024 * 1024));
         transport.send_window(32 * 1024 * 1024);
@@ -276,7 +272,7 @@ pub(crate) fn build_client_config(
     }
     transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
     transport.max_idle_timeout(Some(MAX_IDLE_TIMEOUT.try_into()?));
-    // Brutal is strictly restricted to the bulk TCP lane; the game UDP lane always uses BBR.
+    // Brutal 严格只用于批量 TCP 车道；游戏 UDP 车道始终用 BBR。
     if !is_udp_lane && brutal_mbps > 0 {
         transport.congestion_controller_factory(Arc::new(protocol::brutal::BrutalConfig::new(
             brutal_mbps,
@@ -377,7 +373,7 @@ mod tests {
             "IPv4 first, then the other family"
         );
 
-        // 4 dead A records + 1 AAAA: the AAAA must still get a slot within the budget.
+        // 4 条死掉的 A 记录加 1 条 AAAA：AAAA 仍必须在预算内分到一个名额。
         let mut dual: Vec<SocketAddr> = (1..=4).map(|i| sa(&format!("10.0.0.{i}:443"))).collect();
         dual.push(sa("[2001:db8::9]:443"));
         let plan = attempt_plan(&dual, 2, 4);
@@ -397,7 +393,7 @@ mod tests {
         let started = std::time::Instant::now();
         let got = race_candidates(&[dead, alive], Duration::from_millis(100), |a| async move {
             if a == dead {
-                // Black-holed: never answers.
+                // 被黑洞：永远不回答。
                 std::future::pending::<Result<SocketAddr>>().await
             } else {
                 Ok(a)
@@ -408,7 +404,7 @@ mod tests {
         assert_eq!(got, alive);
         assert!(started.elapsed() < Duration::from_secs(1));
 
-        // A fast failure advances immediately without waiting for the stagger.
+        // 快速失败会立刻推进，不等错开间隔。
         let got = race_candidates(&[dead, alive], Duration::from_secs(30), |a| async move {
             if a == dead {
                 anyhow::bail!("connection refused")
@@ -419,7 +415,7 @@ mod tests {
         .unwrap();
         assert_eq!(got, alive);
 
-        // Auth rejection is final.
+        // 认证拒绝是最终结果。
         let err = race_candidates(&[dead, alive], Duration::from_millis(10), |_a| async move {
             Err::<(), _>(anyhow::Error::from(crate::ConnectError::AuthRejected {
                 detail: "bad token".into(),
@@ -430,8 +426,8 @@ mod tests {
         assert!(!crate::classify(&err).is_retryable());
     }
 
-    /// Only the 4th candidate is reachable: the real connect plan reaches it, so the probe
-    /// must too (shared `MAX_CONNECT_CANDIDATES`), as long as earlier ones fail fast.
+    /// 只有第 4 个候选可达：真正的连接计划能到它，探测也必须能到
+    /// （共用 `MAX_CONNECT_CANDIDATES`），只要前面的失败得够快。
     #[tokio::test]
     async fn probe_reaches_same_candidates_as_connect_plan() {
         let cands: Vec<SocketAddr> = (1..=4).map(|i| sa(&format!("10.0.0.{i}:443"))).collect();
@@ -449,15 +445,15 @@ mod tests {
         assert_eq!(got, alive);
     }
 
-    /// Regression: DNS already consumed part of the 4s probe budget AND the first 3 candidates
-    /// hang silently (no fast RST / ICMP) — only the 4th candidate responds. Adaptive stagger
-    /// from the remaining budget must still launch the 4th candidate with enough time to finish.
+    /// 回归：DNS 已经吃掉 4 秒探测预算的一部分，而且前 3 个候选
+    /// 安静地挂着（没有快速 RST 或 ICMP），只有第 4 个候选有响应。
+    /// 按剩余预算自适应的错开间隔，仍必须让第 4 个候选有足够时间跑完。
     #[tokio::test]
     async fn probe_reaches_fourth_candidate_when_first_three_hang_after_slow_dns() {
         let cands: Vec<SocketAddr> = (1..=4).map(|i| sa(&format!("10.0.0.{i}:443"))).collect();
         let alive = cands[3];
-        // Simulate 3.2s of DNS out of 4.0s -> only 800ms remaining for all 4 candidates!
-        // (Previously 3 * 1200ms = 3600ms meant candidate #4 never even started.)
+        // 模拟 4.0 秒里 DNS 用了 3.2 秒，4 个候选只剩 800 毫秒。
+        // （以前 3 * 1200 毫秒 = 3600 毫秒，第 4 个候选根本不会启动。）
         let remaining = Duration::from_millis(800);
         let stagger = probe_stagger(remaining, cands.len());
         assert!(
@@ -467,20 +463,20 @@ mod tests {
 
         let got = race_candidates_within(&cands, remaining, |a| async move {
             if a == alive {
-                // Realistic handshake latency on the 4th candidate.
+                // 第 4 个候选上比较真实的握手时延。
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 Ok(a)
             } else {
-                // First 3 candidates black-hole forever without failing fast.
+                // 前 3 个候选永远黑洞，不会快速失败。
                 std::future::pending::<Result<SocketAddr>>().await
             }
         })
         .await
         .expect("4th candidate must start and succeed within remaining budget");
         assert_eq!(got, alive);
-        // Tight 200ms remaining budget (e.g. 3.8s DNS), first 3 hang, 4th needs an 80ms
-        // handshake: `probe_stagger` drops to ZERO so all 4 candidates launch concurrently up
-        // front without losing budget to Windows ~15.6ms timer ticks.
+        // 只剩 200 毫秒的紧预算（例如 DNS 用了 3.8 秒），前 3 个挂着，第 4 个要 80 毫秒握手：
+        // `probe_stagger` 降到 `ZERO`，4 个候选一开始就一起发出，
+        // 不会把预算耗在 Windows 大约 15.6 毫秒的定时器节拍上。
         let tight = Duration::from_millis(200);
         assert_eq!(probe_stagger(tight, cands.len()), Duration::ZERO);
         let got_tight = race_candidates_within(&cands, tight, |a| async move {
@@ -495,9 +491,9 @@ mod tests {
         .expect("4th candidate needing 80ms must succeed inside a 200ms remaining budget");
         assert_eq!(got_tight, alive);
 
-        // Staggered absolute-origin schedule (`remaining = 360ms > PROBE_CONCURRENT_THRESHOLD`):
-        // staggers are anchored at `origin + k * 40ms` (not chained relative sleeps), so the
-        // 4th candidate launches near ~120ms and still completes an 80ms handshake well within 360ms.
+        // 相对绝对起点的错开排程（`remaining = 360ms`，大于 `PROBE_CONCURRENT_THRESHOLD`）：
+        // 错开锚在 `origin + k * 40ms`（不是串起来的相对睡眠），所以
+        // 第 4 个候选大约在 120 毫秒启动，80 毫秒握手仍能在 360 毫秒内完成。
         let mid = Duration::from_millis(360);
         assert!(probe_stagger(mid, cands.len()) > Duration::ZERO);
         let got_mid = race_candidates_within(&cands, mid, |a| async move {

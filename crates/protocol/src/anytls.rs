@@ -1,8 +1,5 @@
-//! Shared AnyTLS v2 wire protocol primitives, dynamic padding scheme, and sing-box
-//! UDP-over-TCP (UoT v2) framing.
-//!
-//! Wire-compatible with `anytls-go` v2 (`docs/protocol.md`), `sing-box` 1.12+, `mihomo`,
-//! and `Shadowrocket`.
+//! AnyTLS v2 的线协议、动态填充，以及 sing-box 的 UDP-over-TCP（UoT v2）帧。
+//! 与 `anytls-go` v2、`sing-box` 1.12+、`mihomo`、`Shadowrocket` 的线上格式兼容。
 
 use crate::frame::TargetAddr;
 use anyhow::{Context, Result, bail};
@@ -15,10 +12,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: u8 = 2;
 pub const FRAME_HEADER_LEN: usize = 7;
-/// Maximum payload bytes carried in a single `cmdPSH` frame (kept safely below `u16::MAX`).
+/// 单个 `cmdPSH` 帧最多携带的载荷字节。故意低于 `u16::MAX`。
 pub const MAX_PSH_PAYLOAD: usize = 32 * 1024;
 
-// AnyTLS v1 commands
+// AnyTLS v1 命令
 pub const CMD_WASTE: u8 = 0;
 pub const CMD_SYN: u8 = 1;
 pub const CMD_PSH: u8 = 2;
@@ -27,7 +24,7 @@ pub const CMD_SETTINGS: u8 = 4;
 pub const CMD_ALERT: u8 = 5;
 pub const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
 
-// AnyTLS v2 commands
+// AnyTLS v2 命令
 pub const CMD_SYNACK: u8 = 7;
 pub const CMD_HEART_REQUEST: u8 = 8;
 pub const CMD_HEART_RESPONSE: u8 = 9;
@@ -35,8 +32,8 @@ pub const CMD_SERVER_SETTINGS: u8 = 10;
 
 pub const CHECK_MARK: isize = -1;
 
-/// Exact default padding scheme from `anytls-go/proxy/padding/padding.go` (no trailing newline)
-/// so its MD5 matches official servers out of the box.
+/// 与 `anytls-go/proxy/padding/padding.go` 完全一致的默认填充方案（末尾不加换行），
+/// 这样 MD5 才能和官方服务端对上。
 pub const DEFAULT_PADDING_SCHEME: &str = "\
 stop=8\n\
 0=30-30\n\
@@ -48,16 +45,16 @@ stop=8\n\
 6=500-1000\n\
 7=500-1000";
 
-/// sing-box UDP-over-TCP magic destinations.
+/// sing-box UDP-over-TCP 的魔术目标主机名。
 pub const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
 pub const UOT_V1_MAGIC_HOST: &str = "sp.udp-over-tcp.arpa";
 
-/// sing-box UoT per-packet `AddrParser` address family tags (note: differs from SOCKS5 ATYP!).
+/// sing-box UoT 每个包的地址族标记（`AddrParser`）。和 SOCKS5 的 ATYP 不一样。
 pub const UOT_ATYP_IPV4: u8 = 0x00;
 pub const UOT_ATYP_IPV6: u8 = 0x01;
 pub const UOT_ATYP_DOMAIN: u8 = 0x02;
 
-/// Compute `SHA-256(password)` used as the 32-byte AnyTLS authentication prefix.
+/// 计算 `SHA-256(password)`，作为 AnyTLS 认证前缀的 32 字节。
 pub fn password_sha256(password: &str) -> [u8; 32] {
     let d = digest(&SHA256, password.as_bytes());
     let mut out = [0u8; 32];
@@ -65,8 +62,8 @@ pub fn password_sha256(password: &str) -> [u8; 32] {
     out
 }
 
-/// Encode the initial AnyTLS authentication packet sent immediately after TLS handshake:
-/// `[sha256(password): 32B][padding0_len: u16be][padding0: zero bytes]`
+/// 编码 TLS 握手刚结束时发出的 AnyTLS 认证包：
+/// `[sha256(password): 32 字节][padding0_len: u16 大端][padding0: 全 0]`
 pub fn encode_auth_header(password: &str, padding0_len: u16) -> BytesMut {
     let mut buf = BytesMut::with_capacity(34 + padding0_len as usize);
     buf.put_slice(&password_sha256(password));
@@ -100,7 +97,7 @@ impl FrameHeader {
     }
 }
 
-/// Encode a single AnyTLS frame (`[cmd: 1B][stream_id: 4B][len: 2B][data]`).
+/// 编码一帧 AnyTLS（`[cmd: 1 字节][stream_id: 4 字节][len: 2 字节][data]`）。
 pub fn encode_frame(cmd: u8, stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
     if data.len() > u16::MAX as usize {
         bail!(
@@ -119,7 +116,7 @@ pub fn encode_frame(cmd: u8, stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Read one AnyTLS frame header and its payload from `reader`.
+/// 从 `reader` 读一帧 AnyTLS 的帧头和载荷。
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<(FrameHeader, Bytes)> {
@@ -134,7 +131,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     Ok((hdr, Bytes::from(payload)))
 }
 
-/// Encode an AnyTLS `StringMap` (`key=value` lines joined by `\n`).
+/// 编码 AnyTLS 的 `StringMap`（`key=value` 行用 `\n` 接起来）。
 pub fn encode_string_map(entries: &[(&str, &str)]) -> Vec<u8> {
     let mut out = String::new();
     for (i, (k, v)) in entries.iter().enumerate() {
@@ -148,7 +145,7 @@ pub fn encode_string_map(entries: &[(&str, &str)]) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Decode an AnyTLS `StringMap` (`key=value` lines separated by `\n`).
+/// 解码 AnyTLS 的 `StringMap`（`key=value` 行用 `\n` 分开）。
 pub fn decode_string_map(raw: &[u8]) -> HashMap<String, String> {
     let text = String::from_utf8_lossy(raw);
     let mut map = HashMap::new();
@@ -167,7 +164,7 @@ enum PaddingRule {
     CheckMark,
 }
 
-/// Parsed AnyTLS `paddingScheme` matching `anytls-go/proxy/padding`.
+/// 解析后的 AnyTLS `paddingScheme`，与 `anytls-go/proxy/padding` 一致。
 #[derive(Debug, Clone)]
 pub struct PaddingFactory {
     pub raw_scheme: Vec<u8>,
@@ -223,8 +220,8 @@ impl PaddingFactory {
         })
     }
 
-    /// Generate target plaintext TLS record payload sizes for packet index `pkt`.
-    /// `CHECK_MARK` (`-1`) instructs the writer to stop padding if all real payload has been flushed.
+    /// 为第 `pkt` 个包生成目标明文 TLS 记录的载荷长度。
+    /// `CHECK_MARK`（`-1`）表示真实载荷已经刷完，写端应停止填充。
     pub fn generate_record_payload_sizes(&self, pkt: u32) -> Vec<isize> {
         let Some(entries) = self.rules.get(&pkt) else {
             return Vec::new();
@@ -246,7 +243,7 @@ impl PaddingFactory {
         out
     }
 
-    /// Generate `padding0` length for the initial authentication packet.
+    /// 为初始认证包生成 `padding0` 的长度。
     pub fn padding0_len(&self) -> u16 {
         self.generate_record_payload_sizes(0)
             .into_iter()
@@ -256,7 +253,7 @@ impl PaddingFactory {
     }
 }
 
-/// Stateful per-session outbound record shaper implementing `anytls-go`'s `Session.writeConn`.
+/// 有状态的、按会话的出站记录整形器，实现 `anytls-go` 的 `Session.writeConn`。
 #[derive(Debug, Default)]
 pub struct PaddingShaper {
     send_padding: bool,
@@ -279,13 +276,13 @@ impl PaddingShaper {
         self.buffering = buffering;
     }
 
-    /// Returns `true` while the shaper is still buffering or applying initial per-packet
-    /// padding rules; once `false`, writes pass straight through and may be safely batched.
+    /// 整形器还在缓冲，或还在套用最初的逐包填充规则时返回 `true`。
+    /// 变成 `false` 之后，写入直接穿过，可以安全地合并发送。
     pub fn is_shaping(&self) -> bool {
         self.send_padding || self.buffering
     }
 
-    /// Shape outgoing wire bytes into one or more TLS write records according to `factory`.
+    /// 按 `factory` 把出去的线上字节整形成一条或多条 TLS 写记录。
     pub fn shape_write(&mut self, incoming: &[u8], factory: &PaddingFactory) -> Vec<Vec<u8>> {
         if self.buffering {
             self.buffer.extend_from_slice(incoming);
@@ -385,9 +382,7 @@ impl PaddingShaper {
     }
 }
 
-// ============================================================================
-// sing-box UDP-over-TCP (UoT v2 & v1) Wire Codec
-// ============================================================================
+// sing-box 的 UDP-over-TCP（UoT v2 与 v1）线上编解码
 
 pub fn is_uot_v2_target(target: &TargetAddr) -> bool {
     matches!(target, TargetAddr::Domain(host, _) if host.eq_ignore_ascii_case(UOT_V2_MAGIC_HOST))
@@ -431,8 +426,8 @@ impl UotRequest {
     }
 }
 
-/// Encode a UoT packet using `sing-box`'s `AddrParser` (`0x00`=IPv4, `0x01`=IPv6, `0x02`=FQDN)
-/// when `!is_connect`, or length-prefixed payload only when `is_connect`.
+/// 用 `sing-box` 的 `AddrParser` 编码一个 UoT 包（`0x00` 为 IPv4，`0x01` 为 IPv6，`0x02` 为域名）。
+/// `!is_connect` 时带地址；`is_connect` 时只写带长度前缀的载荷。
 pub fn encode_uot_packet(is_connect: bool, addr: &TargetAddr, payload: &[u8]) -> Result<Bytes> {
     if payload.len() > u16::MAX as usize {
         bail!("UoT payload too large: {} bytes", payload.len());
@@ -467,7 +462,7 @@ pub fn encode_uot_packet(is_connect: bool, addr: &TargetAddr, payload: &[u8]) ->
     Ok(buf.freeze())
 }
 
-/// Read one UoT packet from `reader`.
+/// 从 `reader` 读一个 UoT 包。
 pub async fn read_uot_packet<R: AsyncRead + Unpin>(
     reader: &mut R,
     is_connect: bool,
@@ -515,9 +510,7 @@ pub async fn read_uot_packet<R: AsyncRead + Unpin>(
     Ok((addr, Bytes::from(payload)))
 }
 
-// ============================================================================
-// Pure-Rust RFC 1321 MD5 (used solely for AnyTLS `padding-md5` negotiation)
-// ============================================================================
+// 纯 Rust 的 RFC 1321 MD5，只用于 AnyTLS 的 `padding-md5` 协商
 
 pub fn md5_digest(input: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
@@ -634,14 +627,14 @@ mod tests {
         let syn = encode_frame(CMD_SYN, 1, &[]).unwrap();
         assert!(shaper.shape_write(&syn, &factory).is_empty());
 
-        // Release buffer on first stream write -> pkt 1 should coalesce settings+syn+payload
-        // and append cmdWaste padding if shorter than 100..400.
+        // 第一次写流时释放缓冲：第 1 个包应把 settings、syn 和载荷拼在一起，
+        // 短于 100..400 时再补 cmdWaste 填充。
         shaper.set_buffering(false);
         let addr_psh = encode_frame(CMD_PSH, 1, b"target").unwrap();
         let records = shaper.shape_write(&addr_psh, &factory);
         assert_eq!(records.len(), 1);
         assert!(records[0].len() >= 100);
-        // Re-parsing all frames in records[0] yields SETTINGS, SYN, PSH, and optional WASTE.
+        // 把 records[0] 里的帧全部重新解析，应得到 SETTINGS、SYN、PSH，以及可选的 WASTE。
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -662,14 +655,14 @@ mod tests {
             assert_eq!(cur.position() as usize, records[0].len());
         });
 
-        // pkt 2 uses checkmark `c`: small payload emits 1 record and stops early!
+        // 第 2 个包用检查标记 `c`：载荷很小时只发出 1 条记录并提前停止。
         let small = encode_frame(CMD_PSH, 1, b"hi").unwrap();
         let rec2 = shaper.shape_write(&small, &factory);
         assert_eq!(rec2.len(), 1);
         assert!((400..500).contains(&rec2[0].len()));
         assert!(shaper.is_shaping());
 
-        // Advance through remaining shaping packets until `stop` (8), after which batching is allowed.
+        // 把剩下的整形包走到 `stop`（8）为止，之后才允许合并发送。
         for _ in 3..factory.stop {
             let _ = shaper.shape_write(&small, &factory);
             assert!(shaper.is_shaping());
@@ -704,7 +697,7 @@ mod tests {
             assert_eq!(got_payload.as_ref(), b"udp-query");
         }
 
-        // Connect mode omits per-packet address
+        // 连接模式不带逐包地址
         let fixed = TargetAddr::Ip("8.8.8.8:53".parse().unwrap());
         let pkt = encode_uot_packet(true, &fixed, b"fast").unwrap();
         assert_eq!(pkt.len(), 2 + 4);

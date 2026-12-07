@@ -32,8 +32,8 @@ pub async fn read_auth_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<S
     read_auth_request_after_magic(reader).await
 }
 
-/// Read the remainder of a GACL auth request after the 4-byte `AUTH_MAGIC` prefix
-/// has already been consumed (used by dual-protocol servers dispatching GACL vs Hysteria2).
+/// 读完 4 字节 `AUTH_MAGIC` 之后，继续读 GACL 认证请求的剩余部分。
+/// 双协议服务端用它区分 GACL 和 Hysteria2。
 pub async fn read_auth_request_after_magic<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String> {
     let mut header = [0u8; 2];
     reader

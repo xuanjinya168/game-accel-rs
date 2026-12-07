@@ -17,9 +17,8 @@ pub fn card_frame(p: ThemePalette) -> Frame {
         .shadow(p.card_shadow)
 }
 
-/// Allocates an exact-size Bento card (`size` outer pixels, `CornerRadius::same(14)`),
-/// guaranteeing 0.0px edge alignment across asymmetric grid rows & columns regardless of
-/// how short or long the inner content is.
+/// 分配一块精确尺寸的便当卡片（外缘 `size` 像素，`CornerRadius::same(14)`），
+/// 不管里面的内容长短，不对称的网格行和列边缘都对齐到 0.0 像素。
 pub fn bento_card_exact<R>(
     ui: &mut egui::Ui,
     size: Vec2,
@@ -60,7 +59,7 @@ pub fn bento_card_exact<R>(
     add_contents(&mut child)
 }
 
-/// Crisp 1px horizontal hairline divider replacing raw `ui.separator()`.
+/// 清晰的 1 像素水平发丝分割线，用来替换原始的 `ui.separator()`。
 pub fn hairline_divider(ui: &mut egui::Ui, p: ThemePalette) {
     let w = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
@@ -73,8 +72,8 @@ pub fn hairline_divider(ui: &mut egui::Ui, p: ThemePalette) {
     );
 }
 
-/// Deterministic fixed-height horizontal row (`Align::Center`) that locks `max_rect.height()`
-/// upfront so left-side text labels and taller right-side controls share the exact same centerline.
+/// 确定高度的水平行（`Align::Center`），事先锁死 `max_rect.height()`，
+/// 这样左侧文字标签和更高的右侧控件共用同一条中线。
 pub fn aligned_row<R>(
     ui: &mut egui::Ui,
     height: f32,
@@ -92,8 +91,7 @@ pub fn aligned_row<R>(
     )
 }
 
-/// Truncates `text` to fit within `max_width` pixels using binary search over glyph metrics,
-/// appending `…` only when needed.
+/// 用字形度量做二分，把 `text` 截到 `max_width` 像素以内，只在需要时才加 `…`。
 pub fn elide_text(ui: &egui::Ui, text: &str, font: FontId, max_width: f32) -> String {
     if max_width <= 8.0 || text.is_empty() {
         return String::new();
@@ -134,8 +132,8 @@ pub fn elide_text(ui: &egui::Ui, text: &str, font: FontId, max_width: f32) -> St
     format!("{prefix}{ellipsis}")
 }
 
-/// Borderless recessed-well segmented control matching `v03_cockpit_preview.html`:
-/// soft `--c-well` track without outer stroke, crisp white/elevated active pill with bold ink.
+/// 无边框、内凹的分段控件，对应 `v03_cockpit_preview.html`：
+/// 柔和的 `--c-well` 轨道，没有外描边；当前项是清晰的白底抬起胶囊，字重更粗。
 pub fn segmented_control<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -209,8 +207,8 @@ pub fn segmented_control<T: Copy + PartialEq>(
     picked
 }
 
-/// Optical vertical centering for single-line text using actual glyph ink bounds (`mesh_bounds`)
-/// rather than font line-box height, preventing CJK text from sitting 1.5-2px too high in buttons/pills.
+/// 用真实字形墨水边界（`mesh_bounds`）而不是字体行框高度，给单行文字做光学垂直居中，
+/// 避免中文在按钮或胶囊里高出 1.5 到 2 像素。
 #[inline]
 pub(crate) fn galley_center_y(rect: egui::Rect, galley: &egui::Galley) -> f32 {
     if galley.mesh_bounds.is_positive() {
@@ -220,7 +218,7 @@ pub(crate) fn galley_center_y(rect: egui::Rect, galley: &egui::Galley) -> f32 {
     }
 }
 
-/// Unified primary Terracotta button (consistent hover & press feedback everywhere).
+/// 统一的主色陶土按钮（各处的悬停和按下反馈一致）。
 pub fn primary_btn(ui: &mut egui::Ui, text: &str, p: ThemePalette) -> egui::Response {
     let font = font_bold(FONT_SM);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE));
@@ -250,7 +248,7 @@ pub fn primary_btn(ui: &mut egui::Ui, text: &str, p: ThemePalette) -> egui::Resp
     resp
 }
 
-/// Unified secondary outlined button.
+/// 统一的次要描边按钮。
 pub fn soft_btn(ui: &mut egui::Ui, text: &str, p: ThemePalette) -> egui::Response {
     let font = FontId::proportional(FONT_SM);
     let enabled = ui.is_enabled();
@@ -290,8 +288,8 @@ pub fn soft_btn(ui: &mut egui::Ui, text: &str, p: ThemePalette) -> egui::Respons
     resp
 }
 
-/// Compact inline action button (`26px` height) with crisp card surface & 1px border so it
-/// remains clearly visible inside both `bg_card` and `bg_card_alt` containers.
+/// 紧凑的行内操作按钮（高 `26px`），卡片表面清晰、1 像素边框，
+/// 放在 `bg_card` 和 `bg_card_alt` 容器里都看得清。
 pub fn chip_btn(ui: &mut egui::Ui, text: &str, p: ThemePalette, is_danger: bool) -> egui::Response {
     let font = FontId::proportional(FONT_SM);
     let enabled = ui.is_enabled();
@@ -335,8 +333,8 @@ pub fn chip_btn(ui: &mut egui::Ui, text: &str, p: ThemePalette, is_danger: bool)
     resp
 }
 
-/// Compact dropdown trigger chip (`26px` height) with a vector chevron icon so it never
-/// depends on missing Unicode triangle glyphs (`▾` -> `□`).
+/// 紧凑的下拉触发芯片（高 `26px`），用矢量尖角图标，
+/// 这样不依赖缺失的 Unicode 三角字形（`▾` 会变成方框）。
 pub fn dropdown_chip_btn(
     ui: &mut egui::Ui,
     text: &str,
@@ -471,8 +469,8 @@ pub fn draw_status_pill(
     painter.galley(Pos2::new(rect.left() + 18.0, ty), galley, fg);
 }
 
-/// Hero Deck Action Button (`138 x 46` locked slot, `CornerRadius::same(12)`), matching
-/// `v03_cockpit_preview.html` pixel-for-pixel (Norman State-vs-Action separation).
+/// 主甲板操作按钮（锁定 `138 x 46` 的槽，`CornerRadius::same(12)`），
+/// 和 `v03_cockpit_preview.html` 逐像素对应（诺曼的状态与动作分离）。
 pub fn draw_hero_action_button(
     ui: &mut egui::Ui,
     state: ConnState,
@@ -547,14 +545,14 @@ pub fn draw_hero_action_button(
     let total_w = icon_w + gap + galley.size().x;
     let start_x = rect.center().x - total_w * 0.5;
 
-    // Power icon's stem extends 1.4px above the ring (`[-7.6, +6.2]`), so +0.7 centers its ink box.
+    // 电源图标的杆比圆环高出 1.4 像素（`[-7.6, +6.2]`），所以加 0.7 才能让墨水盒居中。
     icons::draw_power_icon(
         painter,
         Pos2::new(start_x + icon_w * 0.5, rect.center().y + 0.7),
         fg_col,
     );
-    // Align by actual rendered ink bounds (`mesh_bounds`) rather than line-box height so CJK
-    // glyphs sit dead-center inside the 46px button and level with the power icon.
+    // 按实际渲染的墨水边界（`mesh_bounds`）而不是行框高度对齐，这样中文
+    // 字形落在 46 像素按钮的正中，并和电源图标平齐。
     let text_y = galley_center_y(rect, &galley);
     painter.galley(Pos2::new(start_x + icon_w + gap, text_y), galley, fg_col);
 
@@ -580,8 +578,8 @@ pub fn styled_input(
     )
 }
 
-/// Deterministic exact-size single-line text input (`size.x x size.y` outer box, never overflows
-/// parent width or row height, optically centered CJK text via `Align::Center` child box).
+/// 确定尺寸的单行文本输入（外框 `size.x x size.y`，从不溢出父级宽度或行高，
+/// 通过 `Align::Center` 子框让中文光学居中）。
 pub fn styled_input_exact(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -661,8 +659,8 @@ pub fn styled_multiline(
     inner_resp.expect("styled_multiline inner response")
 }
 
-/// Compact toolbar search field (`26px` height matching `chip_btn` / `accent_chip_btn`)
-/// with optically centered search icon and input text.
+/// 紧凑的工具栏搜索框（高 `26px`，和 `chip_btn` / `accent_chip_btn` 一致），
+/// 搜索图标和输入文字光学居中。
 pub fn styled_search_input(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -711,8 +709,8 @@ pub fn styled_search_input(
     );
 }
 
-/// Unified RTT color thresholds across Dashboard, Nodes, and Tray:
-/// `< 100 ms` green, `< 200 ms` warm amber, `>= 200 ms` danger red.
+/// 仪表盘、节点和托盘统一的 RTT 颜色阈值：
+/// 小于 100 毫秒为绿，小于 200 毫秒为暖琥珀，大于等于 200 毫秒为危险红。
 pub fn rtt_color(ms: u64, p: ThemePalette) -> Color32 {
     if ms < 100 {
         p.success_text
@@ -723,7 +721,7 @@ pub fn rtt_color(ms: u64, p: ThemePalette) -> Color32 {
     }
 }
 
-/// Linear RGB interpolation between two opaque/alpha colors (`t` clamped to `0..=1`).
+/// 在两个不透明或带透明度的颜色之间做线性 RGB 插值（`t` 限制在 `0..=1`）。
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let blend = |x: u8, y: u8| -> u8 { ((x as f32) + (y as f32 - x as f32) * t).round() as u8 };
@@ -886,8 +884,8 @@ pub fn draw_rtt_sparkline(
         painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(width, col)));
     };
 
-    // Primary node curve: Slate Ink in Dual mode (clean contrast with Emerald domestic curve),
-    // Emerald in single-node mode.
+    // 主节点曲线：双节点模式用石板墨色（和翠绿色的国内曲线对比清楚），
+    // 单节点模式用翠绿。
     let primary_col = if has_dual {
         p.data_primary
     } else {
@@ -909,7 +907,7 @@ pub fn draw_rtt_sparkline(
         painter.circle_filled(last_pt, 3.0, primary_col);
     }
 
-    // Secondary (domestic) node curve in Dual mode (split into contiguous runs on `None` gaps).
+    // 双节点模式下的副（国内）节点曲线（在 `None` 空隙处拆成连续的段）。
     if has_dual && let Some(sec) = secondary_history {
         let sec_col = p.success_text;
         let offset = history.len().saturating_sub(sec.len());
@@ -933,7 +931,7 @@ pub fn draw_rtt_sparkline(
     }
 }
 
-/// Real-time traffic throughput sparkline using calm Slate-Ink (`p.data_primary` / `p.data_secondary`).
+/// 实时流量吞吐火花线，用沉稳的石板墨色（`p.data_primary` / `p.data_secondary`）。
 pub fn draw_traffic_sparkline(
     ui: &mut egui::Ui,
     history: &VecDeque<(f64, f64)>,
@@ -1046,10 +1044,9 @@ pub fn draw_traffic_sparkline(
     }
 }
 
-/// Corner radius for full-viewport overlays (modal backdrops).
-///
-/// On macOS the frameless window relies on a transparent framebuffer instead of OS region
-/// clipping, so full-window backdrops must round their corners to match the main shell.
+/// 铺满视口的遮罩（模态背景）用的圆角半径。
+/// macOS 上无边框窗口靠透明帧缓冲，而不是操作系统区域裁剪，
+/// 所以铺满窗口的背景必须把圆角画成和主外壳一致。
 pub(crate) fn window_backdrop_radius(ctx: &egui::Context) -> CornerRadius {
     #[cfg(target_os = "macos")]
     {
@@ -1069,7 +1066,7 @@ pub(crate) fn window_backdrop_radius(ctx: &egui::Context) -> CornerRadius {
     }
 }
 
-/// Renders a centered floating modal dialog with a dimmed backdrop, Esc/backdrop/close handling.
+/// 画一个居中的浮动模态对话框，带变暗背景，并处理 Esc、点背景和关闭。
 pub fn modal_dialog(
     ctx: &egui::Context,
     id: &str,

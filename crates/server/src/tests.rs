@@ -501,7 +501,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     })
     .unwrap();
 
-    // Mock HTTP fallback backend (simulating local Nginx Hugo blog)
+    // 模拟 HTTP 回退后端（本地 Nginx 上的 Hugo 博客）
     let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fb_addr = fb_listener.local_addr().unwrap();
     let fb_task = tokio::spawn(async move {
@@ -522,7 +522,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     let (certs, key) = load_or_generate_cert_key(None, None, "localhost").unwrap();
     let tcp_tls = build_tcp_tls_config(certs, key).unwrap();
 
-    // Pick a free ephemeral TCP port for AnyTLS server
+    // 给 AnyTLS 服务端挑一个空闲的临时 TCP 端口
     let probe_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let anytls_addr = probe_sock.local_addr().unwrap();
     drop(probe_sock);
@@ -540,7 +540,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
         .await;
     });
 
-    // Wait until listener accepts TCP
+    // 等到监听器开始接受 TCP
     for _ in 0..40 {
         if TcpStream::connect(anytls_addr).await.is_ok() {
             break;
@@ -556,7 +556,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     );
     let connector = TlsConnector::from(tls_client_cfg);
 
-    // 1. Non-AnyTLS HTTP browser request must fall back transparently to mock Nginx
+    // 1. 非 AnyTLS 的 HTTP 浏览器请求必须透明地回退到模拟的 Nginx
     {
         let tcp = TcpStream::connect(anytls_addr).await.unwrap();
         let mut tls = connector
@@ -575,7 +575,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
         );
     }
 
-    // 2. Authenticated AnyTLS v2 session: settings + padding update + heartbeat + TCP + UoT + kick
+    // 2. 已认证的 AnyTLS v2 会话：设置、填充更新、心跳、TCP、UoT，以及踢下线
     let tcp = TcpStream::connect(anytls_addr).await.unwrap();
     let mut tls = connector
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -585,7 +585,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     let auth = encode_auth_header("anytls-secret-token-42", 30);
     tls.write_all(&auth).await.unwrap();
 
-    // Send cmdSettings with intentionally mismatched padding-md5 to verify cmdUpdatePaddingScheme
+    // 发送故意对不上 padding-md5 的 cmdSettings，用来验证 cmdUpdatePaddingScheme
     let settings = encode_frame(
         CMD_SETTINGS,
         0,
@@ -610,7 +610,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
         Some("2")
     );
 
-    // 2a. Heartbeat round-trip
+    // 2a. 心跳往返
     tls.write_all(&encode_frame(CMD_HEART_REQUEST, 42, &[]).unwrap())
         .await
         .unwrap();
@@ -619,7 +619,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     assert_eq!(h_hb.cmd, CMD_HEART_RESPONSE);
     assert_eq!(h_hb.stream_id, 42);
 
-    // 2b. Server-first TCP banner zero-stall + cmdSYNACK(empty)
+    // 2b. 服务端先发的 TCP 横幅零停顿，外加空的 cmdSYNACK
     let banner_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let banner_addr = banner_srv.local_addr().unwrap();
     tokio::spawn(async move {
@@ -661,7 +661,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     assert_eq!(&got_banner, b"SSH-2.0-AnyTlsBanner\r\n");
     assert!(started.elapsed() < Duration::from_millis(500));
 
-    // 2c. Failed TCP dial reports error via non-empty cmdSYNACK
+    // 2c. TCP 拨号失败时，用非空的 cmdSYNACK 报告错误
     tls.write_all(&encode_frame(CMD_SYN, 2, &[]).unwrap())
         .await
         .unwrap();
@@ -677,12 +677,12 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     assert_eq!(h_err.cmd, CMD_SYNACK);
     assert_eq!(h_err.stream_id, 2);
     assert!(!p_err.is_empty(), "failed dial must carry error text");
-    // Drain server FIN for stream 2
+    // 排空流 2 的服务端 FIN
     let (h_fin, _) = read_frame(&mut tls).await.unwrap();
     assert_eq!(h_fin.cmd, protocol::anytls::CMD_FIN);
     assert_eq!(h_fin.stream_id, 2);
 
-    // 2d. UDP-over-TCP v2 Full Cone UDP echo
+    // 2d. UDP-over-TCP v2 的全锥 UDP 回显
     let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_addr = udp_echo.local_addr().unwrap();
     tokio::spawn(async move {
@@ -734,7 +734,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     assert_eq!(got_src, TargetAddr::Ip(udp_addr));
     assert_eq!(got_payload.as_ref(), b"hello-anytls-uot");
 
-    // 2e. Admin disable must immediately kick the active AnyTLS TLS session
+    // 2e. 管理端禁用必须立刻踢掉正在活动的 AnyTLS TLS 会话
     let link_id = state.list_links()[0].id.clone();
     state
         .update_link(
@@ -762,13 +762,12 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     let _ = std::fs::remove_file(data_path.with_file_name("access.log"));
 }
 
-/// Acceptance test for Windows `SIO_UDP_CONNRESET = FALSE` + consecutive `recv_from` error
-/// rebuild on server `FullConeNat`:
-/// - Sending to a closed local UDP port does NOT poison the NAT socket with 10054;
-/// - Sporadic recoverable errors (`< MAX_CONSECUTIVE_RECV_ERRORS`) keep the exact same socket;
-/// - Sustained consecutive errors (`>= MAX_CONSECUTIVE_RECV_ERRORS`) terminate `recv_task` even
-///   while outbound datagrams keep refreshing `last_active`, and the very next datagram rebuilds
-///   a fresh NAT socket and restores reply delivery.
+/// 验收测试：Windows 上 `SIO_UDP_CONNRESET = FALSE`，以及服务端 `FullConeNat` 在连续
+/// `recv_from` 出错后重建：
+/// - 发往已关闭的本地 UDP 端口不会用 10054 污染 NAT 套接字；
+/// - 零星的可恢复错误（少于 `MAX_CONSECUTIVE_RECV_ERRORS`）保持同一只套接字；
+/// - 持续的连续错误（达到 `MAX_CONSECUTIVE_RECV_ERRORS`）会结束 `recv_task`，即使
+///   发出的数据报还在刷新 `last_active`；紧接着的下一个数据报会重建一只新的 NAT 套接字，并恢复应答。
 #[tokio::test]
 async fn full_cone_nat_sporadic_errors_keep_socket_and_sustained_errors_rebuild_and_recover() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -860,7 +859,7 @@ async fn full_cone_nat_sporadic_errors_keep_socket_and_sustained_errors_rebuild_
         .unwrap()
     };
 
-    // 1. Blast closed UDP port + sporadic injected errors (3 < 8) -> same socket, replies work!
+    // 1. 轰已关闭的 UDP 端口，再注入零星错误（3 次，少于 8 次）：同一只套接字，应答仍然正常
     nat.set_injected_recv_errors(3);
     for seq in 0u16..10 {
         nat.handle_datagram(send_pkt(seq, closed_udp_addr, b"dead"))
@@ -885,7 +884,7 @@ async fn full_cone_nat_sporadic_errors_keep_socket_and_sustained_errors_rebuild_
         "sporadic errors must NOT rebuild the NAT socket"
     );
 
-    // 2. Sustained consecutive error streak (>= MAX_CONSECUTIVE_RECV_ERRORS) while sends continue:
+    // 2. 发送还在继续时，连续错误达到 `MAX_CONSECUTIVE_RECV_ERRORS`：
     nat.set_injected_recv_errors(protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS);
     nat.handle_datagram(send_pkt(11, echo_addr, b"wake-rx"))
         .await
@@ -901,7 +900,7 @@ async fn full_cone_nat_sporadic_errors_keep_socket_and_sustained_errors_rebuild_
         "sustained recv errors must exit recv_task"
     );
 
-    // 3. Next outbound datagram rebuilds the NAT session and restores echo replies!
+    // 3. 下一个发出的数据报重建 NAT 会话，并恢复回显应答
     while tokio::time::timeout(Duration::from_millis(2), client_conn.read_datagram())
         .await
         .is_ok()
@@ -929,10 +928,10 @@ async fn full_cone_nat_sporadic_errors_keep_socket_and_sustained_errors_rebuild_
     let _ = std::fs::remove_file(&data_path);
 }
 
-/// Acceptance test: when `--brutal-mbps` is enabled on the server and an HTTP/3-over-UDP bulk
-/// download runs simultaneously with game UDP over the outer UDP QUIC lane (`udp_conn`), the
-/// server's UDP lane stays irreversibly pinned to BBR (`ServerLaneCc::PinnedBbr`) from start to
-/// finish while the dedicated TCP lane (`tcp_conn`) uses Brutal (`ServerLaneCc::TcpBrutal`).
+/// 验收测试：服务端打开 `--brutal-mbps`，HTTP/3-over-UDP 的批量下载和游戏 UDP
+/// 同时走外层 UDP QUIC 车道（`udp_conn`）时，服务端的 UDP 车道从开始到结束
+/// 都不可逆地钉在 BBR（`ServerLaneCc::PinnedBbr`）上，专用 TCP 车道（`tcp_conn`）
+/// 则使用 Brutal（`ServerLaneCc::TcpBrutal`）。
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_lane_stays_pinned_to_bbr_during_concurrent_h3_download_and_game_udp() {
     exercise_udp_lanes(true).await;
@@ -964,7 +963,7 @@ async fn exercise_udp_lanes(paced: bool) {
     })
     .unwrap();
 
-    // Enable `--brutal-mbps 200` on the server listener.
+    // 在服务端监听器上打开 `--brutal-mbps 200`。
     let server_cfg = build_server_config(None, None, "localhost", 200).unwrap();
     let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
     let server_addr = server_ep.local_addr().unwrap();
@@ -998,7 +997,7 @@ async fn exercise_udp_lanes(paced: bool) {
             tp.datagram_receive_buffer_size(Some(1024 * 1024));
             tp.datagram_send_buffer_size(128 * 1024);
         } else {
-            // Mirrors `client::quic::build_client_config(..., is_udp_lane = false, ...)`.
+            // 对应 `client::quic::build_client_config(..., is_udp_lane = false, ...)`。
             tp.datagram_receive_buffer_size(None);
         }
         cfg.transport_config(Arc::new(tp));
@@ -1054,7 +1053,7 @@ async fn exercise_udp_lanes(paced: bool) {
         ServerLaneCc::PinnedBbr
     );
 
-    // Backend 1: simulated HTTP/3 UDP:443 server blasting ~4 MB of 1000B UDP download packets.
+    // 后端 1：模拟的 HTTP/3 UDP 443 服务器，猛发大约 4 MB、每包 1000 字节的下载包。
     let h3_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let h3_addr = h3_srv.local_addr().unwrap();
     let h3_task = tokio::spawn(async move {
@@ -1078,7 +1077,7 @@ async fn exercise_udp_lanes(paced: bool) {
         (sent, start, Instant::now())
     });
 
-    // Backend 2: game UDP server echoing small 64B game ticks concurrently.
+    // 后端 2：游戏 UDP 服务器，同时回显 64 字节的小游戏帧。
     let game_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let game_addr = game_srv.local_addr().unwrap();
     let game_task = tokio::spawn(async move {
@@ -1088,8 +1087,8 @@ async fn exercise_udp_lanes(paced: bool) {
         }
     });
 
-    // Receiver draining both HTTP/3 UDP download (flow 1) and game UDP replies (flow 2) while
-    // continuously asserting `srv_udp_conn` NEVER leaves `PinnedBbr`.
+    // 接收端同时排空 HTTP/3 UDP 下载（流 1）和游戏 UDP 应答（流 2），
+    // 并持续断言 `srv_udp_conn` 从不离开 `PinnedBbr`。
     let udp_rx_conn = udp_conn.clone();
     let srv_udp_watch = srv_udp_conn.clone();
     let srv_tcp_watch = srv_tcp_conn.clone();
@@ -1121,7 +1120,7 @@ async fn exercise_udp_lanes(paced: bool) {
         (h3_bytes, game_replies)
     });
 
-    // Trigger the HTTP/3 UDP download on flow 1 AND send concurrent game UDP ticks on flow 2!
+    // 在流 1 上触发 HTTP/3 UDP 下载，同时在流 2 上发送并发的游戏 UDP 帧
     udp_conn
         .send_datagram(
             UdpFrame {
@@ -1205,14 +1204,13 @@ async fn exercise_udp_lanes(paced: bool) {
     );
 }
 
-/// Acceptance test for:
-/// 1) Idle/capacity NAT eviction genuinely aborts `recv_task` and releases the underlying OS UDP
-///    socket (`Weak<UdpSocket>::upgrade() == None` and the OS port can be rebound immediately),
-///    even when no reply ever arrives to wake `recv_from`;
-/// 2) Across both dead-socket rebuild AND idle eviction + recreation of the same `flow_id`,
-///    downlink `tx_seq` stays strictly monotonic so the client's real `DedupWindow` (which has
-///    already observed `0..=104`) accepts the very first post-rebuild packet (`#105`) with zero
-///    packets mistakenly dropped as duplicates.
+/// 验收测试：
+/// 1) 空闲或容量导致的 NAT 清退会真的中止 `recv_task` 并释放底层操作系统 UDP
+///    套接字（`Weak<UdpSocket>::upgrade() == None`，而且这个操作系统端口能立刻重新绑定），
+///    即使从来没有应答来唤醒 `recv_from`；
+/// 2) 无论是死套接字重建，还是同一 `flow_id` 空闲清退后再创建，
+///    下行 `tx_seq` 都严格单调，这样客户端真正的 `DedupWindow`（已经见过 `0..=104`）
+///    会接受重建后的第一个包（`#105`），不会有包被误当成重复丢掉。
 #[tokio::test]
 async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continuous() {
     use protocol::dedup::DedupWindow;
@@ -1281,7 +1279,7 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
     let pacer = UdpDupPacer::spawn(srv_conn.clone());
     let nat = FullConeNat::new(srv_conn.clone(), pacer, ctx);
 
-    // --- Part 1: Silent flow parked in `recv_from` must drop its OS socket on idle eviction ---
+    // 第一部分：停在 `recv_from` 里的沉默流，空闲清退时必须丢掉它的操作系统套接字
     let silent_sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let silent_addr = silent_sink.local_addr().unwrap();
     let silent_flow: u16 = 41;
@@ -1304,7 +1302,7 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
     let evicted_port = nat.local_port_of_flow(silent_flow).unwrap();
     assert!(weak_sock.upgrade().is_some());
 
-    // Simulate idle expiration without any inbound UDP packet ever waking `recv_from`.
+    // 模拟空闲到期，没有任何入站 UDP 包来唤醒 `recv_from`。
     nat.reap_expired_at(unix_now_secs() + 1000);
     for _ in 0..50 {
         if weak_sock.upgrade().is_none() {
@@ -1317,7 +1315,7 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         weak_sock.upgrade().is_none(),
         "evicted NatEntry leaked its UdpSocket via recv_task strong reference"
     );
-    // OS-level proof: the exact local UDP port can now be bound again.
+    // 操作系统层面的证明：这个本地 UDP 端口现在可以重新绑定。
     let rebound = std::net::UdpSocket::bind(("127.0.0.1", evicted_port));
     assert!(
         rebound.is_ok(),
@@ -1327,7 +1325,7 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
     drop(rebound);
     drop(silent_sink);
 
-    // --- Part 2: Continuous `tx_seq` across socket rebuild & eviction through client DedupWindow ---
+    // 第二部分：套接字重建和清退之后，`tx_seq` 穿过客户端 DedupWindow 仍然连续
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo.local_addr().unwrap();
     let echo_task = tokio::spawn(async move {
@@ -1338,7 +1336,7 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
     });
 
     let flow_id: u16 = 77;
-    // Exact same deduplicator used by client `tun_mode.rs` and `socks5.rs` per `flow_id`.
+    // 和客户端 `tun_mode.rs`、`socks5.rs` 按 `flow_id` 用的是同一个去重器。
     let mut client_dedup = DedupWindow::new();
 
     let send_and_recv_deduped = |seq: u16, msg: String| {
@@ -1353,8 +1351,8 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         .unwrap()
     };
 
-    // Exchange 105 packets (`0..105`) so client `DedupWindow` advances `max_seq` to `104`
-    // (well below `RESET_DISTANCE = 1024`, where a reset to `0` used to black-hole 105 packets!).
+    // 交换 105 个包（`0..105`），让客户端 `DedupWindow` 把 `max_seq` 推进到 `104`
+    // （远低于 `RESET_DISTANCE = 1024`；以前重置回 `0` 会黑洞掉 105 个包）。
     for seq in 0u16..105 {
         let expected = format!("pre-{seq}");
         nat.handle_datagram(send_and_recv_deduped(seq, expected.clone()))
@@ -1374,7 +1372,7 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         assert_eq!(&delivered.payload[..], expected.as_bytes());
     }
 
-    // Trigger sustained recv errors -> NAT socket dies & rebuilds on next packet.
+    // 触发持续的接收错误：NAT 套接字死亡，下一个包到来时重建。
     nat.set_injected_recv_errors(protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS);
     nat.handle_datagram(send_and_recv_deduped(105, "trigger-abort".to_string()))
         .await
@@ -1386,7 +1384,7 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(!nat.is_flow_alive(flow_id));
-    // Drain any stray paced duplicate from before the abort through `client_dedup`.
+    // 把中止之前可能残留的节拍副本，通过 `client_dedup` 排掉。
     while let Ok(Ok(raw)) =
         tokio::time::timeout(Duration::from_millis(15), client_conn.read_datagram()).await
     {
@@ -1396,8 +1394,8 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         }
     }
 
-    // Send 10 packets after rebuild: EVERY SINGLE ONE (starting from the very 1st packet!)
-    // must pass `client_dedup.check_and_insert(f.seq)` without a single false duplicate drop!
+    // 重建后再发 10 个包：每一个（从第一个包开始）
+    // 都必须通过 `client_dedup.check_and_insert(f.seq)`，不能有一次误判成重复。
     for idx in 0u16..10 {
         let up_seq = 106 + idx;
         let expected = format!("post-rebuild-{idx}");
@@ -1425,8 +1423,8 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         assert_eq!(&delivered.payload[..], expected.as_bytes());
     }
 
-    // Also verify idle eviction + >4096 other flows touching the table while `flow_id` has NO
-    // `NatEntry` still preserves `flow_id`'s downlink `tx_seq` (no reset to 0 / no 105-packet drop)!
+    // 再验证：空闲清退，以及超过 4096 条其他流碰过这张表时，这个 `flow_id` 没有
+    // `NatEntry`，它的下行 `tx_seq` 仍然保留（不会重置成 0，也不会丢掉 105 个包）。
     nat.reap_expired_at(unix_now_secs() + 1000);
     assert!(!nat.has_entry(flow_id));
     for other_fid in 1000u16..6000u16 {
@@ -1458,9 +1456,9 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
     };
     assert_eq!(&after_evict.payload[..], b"post-evict-and-5000-flows");
 
-    // --- Part 3: When `recv_task` exits normally on errors and removes its own `NatEntry` from
-    // `entries`, the upstream `DedupWindow` in `FlowMeta` MUST still survive so a late game-mode
-    // duplicate copy arriving right after rebuild is NOT forwarded twice to the game server! ---
+    // 第三部分：`recv_task` 因错误正常退出并从 `entries` 里删掉自己的 `NatEntry` 之后，
+    // `FlowMeta` 里的上游 `DedupWindow` 必须还在，这样重建后立刻到达的游戏模式
+    // 迟到副本不会被转发给游戏服务器两次。
     let game_target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let game_target_addr = game_target.local_addr().unwrap();
     let received_by_game: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1468,8 +1466,8 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
     let game_target_task = tokio::spawn(async move {
         let mut buf = [0u8; 256];
         loop {
-            // Note: echoing to the just-closed pre-rebuild NAT port triggers Windows 10054 on
-            // this plain test socket, so keep receiving across transient errors.
+            // 注意：回显到刚刚关掉的重建前 NAT 端口，会在这只普通测试套接字上触发 Windows 10054，
+            // 所以接收要跨过这些暂时错误继续进行。
             if let Ok((n, peer)) = game_target.recv_from(&mut buf).await {
                 received_bg.lock().unwrap().push(buf[..n].to_vec());
                 let _ = game_target.send_to(&buf[..n], peer).await;
@@ -1490,8 +1488,8 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         .unwrap()
     };
 
-    // 1) Original game packet `seq = 50` arrives and is forwarded once; simultaneously inject
-    //    sustained recv errors so `recv_task` exits and removes `dup_flow` from `nat.entries`.
+    // 1) 原来的游戏包 `seq = 50` 到达并被转发一次；同时注入持续的接收错误，
+    //    让 `recv_task` 退出并从 `nat.entries` 里删掉 `dup_flow`。
     nat.set_injected_recv_errors(protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS);
     nat.handle_datagram(make_game_pkt(50, b"game-shot-50"))
         .await
@@ -1507,15 +1505,15 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         "recv_task must have removed its own NatEntry before rebuild"
     );
 
-    // Make this socketless flow older than 5,000 new, unexpired upstream records.
-    // Use the socket registration path without allocating thousands of OS sockets.
+    // 让这条没有套接字的流，比 5000 条新的、还没过期的上游记录更老。
+    // 走套接字注册路径，但不要分配成千上万个操作系统套接字。
     let later = unix_now_secs() + 1;
     for fid in 1000..6000 {
         nat.register_upstream_flow_for_test(fid, later);
     }
 
-    // 2) Late dual-send copy of `seq = 50` arrives AFTER `NatEntry` was removed, followed by new
-    //    packet `seq = 51`. The rebuilt flow must drop duplicate `seq = 50` and forward `seq = 51`!
+    // 2) `NatEntry` 被删掉之后，迟到的双发副本 `seq = 50` 到达，后面跟着新包 `seq = 51`。
+    //    重建后的流必须丢掉重复的 `seq = 50`，并转发 `seq = 51`。
     nat.handle_datagram(make_game_pkt(50, b"game-shot-50"))
         .await
         .unwrap();
@@ -1529,7 +1527,7 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // Give a brief beat to catch any erroneous extra forwarding.
+    // 稍等一下，抓住任何错误的额外转发。
     tokio::time::sleep(Duration::from_millis(30)).await;
     let got_game = received_by_game.lock().unwrap().clone();
     assert_eq!(

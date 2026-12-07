@@ -1,5 +1,5 @@
-//! Asymmetric Bento Desktop Studio Dashboard (`840 × 548`), matching `v03_cockpit_preview.html`
-//! pixel-for-pixel via `bento_card_exact` deterministic geometry locks.
+//! 不对称的便当桌面工作室仪表盘（`840 × 548`），用 `bento_card_exact` 的确定几何锁，
+//! 和 `v03_cockpit_preview.html` 逐像素对应。
 
 use crate::icons;
 use crate::storage::{ProxyMode, RouteMode, format_bytes, format_speed};
@@ -30,14 +30,10 @@ impl GameAccelApp {
         let gap = 12.0_f32;
         ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
 
-        // =========================================================================
-        // ZONE 1: Full-Width Hero Command Deck (`full_w × 114px` exact outer bounds)
-        // =========================================================================
+        // 区域 1：全宽主指挥甲板（外框精确为 `full_w × 114px`）
         self.render_hero_deck(ui, full_w, p);
 
-        // =========================================================================
-        // ZONE 2: Asymmetric 7:5 Bento Split (Left Telemetry | Right Controls+Lines)
-        // =========================================================================
+        // 区域 2：不对称的 7:5 便当分栏（左遥测，右控制和线路）
         let bottom_h = ui.available_height().max(240.0);
         let right_w = (full_w * (5.0 / 12.0)).round().clamp(268.0, 360.0);
         let left_w = (full_w - right_w - gap).max(280.0);
@@ -96,7 +92,7 @@ impl GameAccelApp {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = col_gap;
 
-                    // Left Anti-Squeeze Text Runway (strictly locked to `runway_w`)
+                    // 左侧防挤压文字跑道（严格锁在 `runway_w`）
                     ui.allocate_ui_with_layout(
                         Vec2::new(runway_w, 82.0),
                         Layout::top_down(Align::LEFT),
@@ -104,7 +100,7 @@ impl GameAccelApp {
                             ui.set_min_width(runway_w);
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
 
-                            // Row 1 (22px): Pure State Capsule + Timer + Protocol Tag
+                            // 第 1 行（22px）：纯状态胶囊、计时和协议标签
                             aligned_row(ui, 22.0, |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let (badge_txt, dot_col, badge_bg, badge_fg) =
@@ -205,7 +201,7 @@ impl GameAccelApp {
                                     rule_galley,
                                     rule_fg,
                                 );
-                                // Crisp tiny vector `>` chevron vertically dead-center
+                                // 清晰的小矢量 `>` 尖角，垂直正中
                                 let cx = rule_rect.right() - 7.0;
                                 let cy = rule_rect.center().y;
                                 let cs = Stroke::new(1.2_f32, rule_fg.gamma_multiply(0.85));
@@ -225,7 +221,7 @@ impl GameAccelApp {
                                 }
                             });
 
-                            // Row 2 (28px): Active Node Headline (18px Native Bold, single-line elided)
+                            // 第 2 行（28px）：当前节点标题（18px 原生粗体，单行省略）
                             aligned_row(ui, 28.0, |ui| {
                                 if let Some(ref node) = active_node {
                                     let shown_title = elide_text(
@@ -255,7 +251,7 @@ impl GameAccelApp {
                                 }
                             });
 
-                            // Row 3 (20px): Explicit System Takeover & Split-Routing Feedback
+                            // 第 3 行（20px）：明确的系统接管和分流反馈
                             aligned_row(ui, 20.0, |ui| {
                                 let (raw_desc, desc_col) = if let Some(err) = &self.last_error {
                                     (format!("连接提示：{err}"), p.danger_text)
@@ -278,7 +274,7 @@ impl GameAccelApp {
                         },
                     );
 
-                    // Right Fixed 144px Action Slot (flush right, vertically centered)
+                    // 右侧固定 144px 的操作槽（贴右，垂直居中）
                     ui.allocate_ui_with_layout(
                         Vec2::new(action_slot_w, 82.0),
                         Layout::right_to_left(Align::Center),
@@ -407,7 +403,7 @@ impl GameAccelApp {
             |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
 
-                // 1. Clean 2-Line 4-Column Tabular Metric Strip (matches v03_cockpit_preview.html!)
+                // 1. 干净的两行四列等宽指标条（对应 v03_cockpit_preview.html）
                 let strip_w = ui.available_width();
                 let (strip_rect, _) =
                     ui.allocate_exact_size(Vec2::new(strip_w, 42.0), Sense::hover());
@@ -505,7 +501,7 @@ impl GameAccelApp {
                         p.text_muted,
                     );
                     // Proportional 14.5px for CJK/mixed labels (`TCP 复用`, `0.5% 双发`) so they
-                    // match the optical height & weight of 17px Consolas numeric metrics cleanly.
+                    // 和 17px Consolas 数字指标的光学高度、字重对齐干净。
                     let has_cjk = val.chars().any(|c| c as u32 > 0x2E7F);
                     let val_font = if has_cjk {
                         font_bold(14.5)
@@ -524,7 +520,7 @@ impl GameAccelApp {
 
                 hairline_divider(ui, p);
 
-                // 2. Sparkline Header (26px locked height)
+                // 2. 火花线标题（锁定高度 26px）
                 aligned_row(ui, 26.0, |ui| {
                     if let Some(cm) = segmented_control(
                         ui,
@@ -609,7 +605,7 @@ impl GameAccelApp {
                                     && sec_rtt > 0
                                     && let Some(&last) = self.telemetry.rtt_history.back()
                                 {
-                                    // Right-to-left layout: tight 5px dot-to-label pairing, 12px between pairs
+                                    // 从右到左排：点和标签紧贴 5px，组与组之间 12px
                                     let paint_legend_item =
                                         |ui: &mut egui::Ui, dot_col: Color32, text: String| {
                                             let galley = ui.fonts(|f| {
@@ -671,7 +667,7 @@ impl GameAccelApp {
                     });
                 });
 
-                // 3. Live Canvas filling exact remaining height
+                // 3. 实时画布，填满剩下的精确高度
                 match self.chart_mode {
                     ChartMode::Traffic => {
                         draw_traffic_sparkline(ui, &self.telemetry.speed_history, is_live, p)
@@ -708,7 +704,7 @@ impl GameAccelApp {
             domestic_popup_open = false;
         }
 
-        // Top Card (94px standard / 132px when Dual mode reveals the inline domestic picker)
+        // 上方卡片（标准 94px；双节点模式露出行内国内选择器时为 132px）
         bento_card_exact(
             ui,
             Vec2::new(col_w, top_card_h),
@@ -876,7 +872,7 @@ impl GameAccelApp {
             },
         );
 
-        // Inline dropdown popup for picking ANY node as the domestic exit (no page jump!)
+        // 行内下拉，用来把任意节点选成国内出口（不用跳页面）
         if domestic_popup_open && let Some(trigger_rect) = domestic_trigger_rect {
             let popup_pos = Pos2::new(trigger_rect.left(), trigger_rect.bottom() + 4.0);
             let popup_w = trigger_rect.width().max(200.0);
@@ -1134,8 +1130,8 @@ impl GameAccelApp {
                                 let resp =
                                     resp.on_hover_text(format!("{}\n{}", node.name, node.server));
 
-                                // Exact match to HTML: borderless recessed `--c-well` when selected,
-                                // transparent when idle, soft `--c-hover` on pointer hover.
+                                // 和 HTML 精确对应：选中时是无边框内凹的 `--c-well`，
+                                // 空闲时透明，指针悬停时是柔和的 `--c-hover`。
                                 let bg = if is_selected {
                                     p.bg_card_alt
                                 } else if resp.hovered() {
@@ -1159,7 +1155,7 @@ impl GameAccelApp {
                                     dot_col,
                                 );
 
-                                // Strict 56px right-locked tabular RTT slot
+                                // 严格锁在右侧 56px 的等宽 RTT 槽
                                 let rtt_slot_w = 56.0;
                                 let (rtt_txt, rtt_col) = if is_selected && is_live && live_rtt > 0 {
                                     (format!("{live_rtt} ms"), rtt_color(live_rtt, p))
@@ -1212,7 +1208,7 @@ impl GameAccelApp {
                             }
                         });
 
-                    // Soft bottom fade cue whenever more nodes exist below the visible scroll fold.
+                    // 可见滚动折线下面还有更多节点时，底部放一条柔和的渐隐提示。
                     let overflow_below = scroll_out.content_size.y
                         - scroll_out.state.offset.y
                         - scroll_out.inner_rect.height();

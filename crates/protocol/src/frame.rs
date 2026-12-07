@@ -148,8 +148,8 @@ impl TargetAddr {
     }
 }
 
-/// Compact UDP frame carried inside QUIC Datagram (RFC 9221).
-/// Format: [FlowID: 2B][Seq: 2B][Flags: 1B][TargetAddr][Payload]
+/// 放在 QUIC 数据报（RFC 9221）里的紧凑 UDP 帧。
+/// 格式：[FlowID: 2 字节][Seq: 2 字节][Flags: 1 字节][TargetAddr][Payload]
 #[derive(Debug, Clone)]
 pub struct UdpFrame {
     pub flow_id: u16,

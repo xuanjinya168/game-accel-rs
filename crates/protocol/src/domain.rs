@@ -1,15 +1,14 @@
-//! Domain value objects and shared ubiquitous language across protocol, client, server, and GUI.
-//!
-//! Follows *Domain-Driven Design* (Evans) and *Zero To Production in Rust* (Palmieri):
-//! "Parse, don't validate" — invalid endpoints or stringly-typed link states are rejected
-//! at the boundary rather than re-checked throughout business logic.
+//! 协议、客户端、服务端和 GUI 共用的领域值对象和统一语言。
+//! 遵循《领域驱动设计》（Evans）和 *Zero To Production in Rust*（Palmieri）：
+//! 「先解析，再使用」——非法端点或靠字符串约定的链路状态在边界就被拒绝，
+//! 而不是在业务逻辑里反复再检查一遍。
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::IpAddr;
 
-/// Validated `host:port` or `[IPv6]:port` server endpoint value object.
+/// 校验过的服务端端点值对象，形如 `host:port` 或 `[IPv6]:port`。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ServerEndpoint {
@@ -103,8 +102,8 @@ impl From<ServerEndpoint> for String {
     }
 }
 
-/// Strongly-typed share link lifecycle status (wire-compatible with `"active"`, `"disabled"`,
-/// `"expired"`, and `"over_limit"` JSON representations).
+/// 强类型的分享链接生命周期状态（线上与 `"active"`、`"disabled"`、
+/// `"expired"`、`"over_limit"` 这几种 JSON 表示兼容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkStatus {
@@ -129,7 +128,7 @@ impl LinkStatus {
     }
 }
 
-/// Outcome classification for server access audit records.
+/// 服务端访问审计记录的结果分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AccessOutcome {
@@ -148,7 +147,7 @@ impl AccessOutcome {
     }
 }
 
-/// Cohesive value object replacing 10-argument positional access log calls.
+/// 把原先 10 个位置参数的访问日志调用收成一个内聚的值对象。
 #[derive(Debug, Clone)]
 pub struct AccessLogRecord {
     pub link_id: String,
@@ -163,15 +162,15 @@ pub struct AccessLogRecord {
     pub outcome: AccessOutcome,
 }
 
-/// Real-time game link quality telemetry sample.
+/// 实时游戏链路质量遥测样本。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinkQuality {
     pub rtt_ms: u64,
-    /// Smoothed RFC 3550 jitter in tenths of a millisecond (`18` => `±1.8 ms`).
+    /// 平滑后的 RFC 3550 抖动，单位是十分之一毫秒（`18` 表示 `±1.8 ms`）。
     pub jitter_tenths_ms: u32,
-    /// Recent packet loss ratio in basis points (`100` => `1.0%`, `0` => `0.0%`).
+    /// 最近的丢包率，单位是基点（`100` 表示 `1.0%`，`0` 表示 `0.0%`）。
     pub loss_bps: u32,
-    /// Whether adaptive `< 200B` game packet dual-send is currently engaged.
+    /// 小于 200 字节的游戏包，自适应双发当前是否开启。
     pub dup_active: bool,
 }
 

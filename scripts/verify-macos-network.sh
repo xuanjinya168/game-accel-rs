@@ -185,7 +185,10 @@ check_state_dir_clean() {
     local entry leftovers=""
     for entry in "$state_dir"/* "$state_dir"/.[!.]* "$state_dir"/..?*; do
         [[ -e "$entry" || -L "$entry" ]] || continue
-        [[ "${entry##*/}" == lock ]] || leftovers+=" ${entry##*/}"
+        case "${entry##*/}" in
+            lock|helper.log|helper.log.old) ;;
+            *) leftovers+=" ${entry##*/}" ;;
+        esac
     done
     if [ -z "$leftovers" ]; then
         ok "恢复记录目录无遗留文件"

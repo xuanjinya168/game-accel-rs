@@ -1,8 +1,6 @@
-//! In-app updater backed by GitHub Releases.
-//!
-//! Flow: query `releases/latest` → if newer, download the Inno Setup installer asset plus
-//! `SHA256SUMS.txt` → verify the hash → run the installer silently (it closes this app,
-//! replaces files in Program Files and relaunches the new version).
+//! 应用内更新，背后是 GitHub Releases。
+//! 流程：查 `releases/latest`，有更新就下载 Inno Setup 安装包和 `SHA256SUMS.txt`，
+//! 核对哈希，然后静默运行安装包（它会关掉这个应用，替换 Program Files 里的文件，并启动新版本）。
 
 use crate::logger::log_line;
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -15,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 pub const REPO: &str = "xuanjinya168/game-accel-rs";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// First automatic check shortly after startup, then periodically.
+/// 启动后不久做第一次自动检查，然后周期性进行。
 const FIRST_AUTO_CHECK_DELAY: Duration = Duration::from_secs(8);
 const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -81,7 +79,7 @@ impl Updater {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
-    /// Run the periodic background check if it's due. Returns quickly when not due.
+    /// 到点就做周期性后台检查。还没到点时很快返回。
     pub fn tick_auto_check(
         &mut self,
         enabled: bool,
@@ -92,7 +90,7 @@ impl Updater {
             return;
         }
         self.next_auto_check = Instant::now() + AUTO_CHECK_INTERVAL;
-        // Don't clobber a pending download / ready installer / visible result.
+        // 不要覆盖正在下载、已经就绪的安装包，或还显示着的结果。
         if matches!(
             self.status(),
             UpdateStatus::Idle | UpdateStatus::UpToDate { .. }
@@ -101,8 +99,8 @@ impl Updater {
         }
     }
 
-    /// Trigger an immediate update check (e.g. when the user toggles auto-check from Off to On)
-    /// and push out the next periodic background check so it doesn't double-fire.
+    /// 立刻触发一次更新检查（例如用户把自动检查从关拨到开），
+    /// 并把下一次周期性后台检查推后，避免连着触发两次。
     pub fn trigger_check_now(&mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context) {
         self.next_auto_check = Instant::now() + AUTO_CHECK_INTERVAL;
         if matches!(
@@ -113,7 +111,7 @@ impl Updater {
         }
     }
 
-    /// Query GitHub for the latest release. `silent` checks don't surface network errors.
+    /// 向 GitHub 查询最新发布。`silent` 检查不把网络错误露出来。
     pub fn check(&self, rt: &tokio::runtime::Runtime, ctx: &egui::Context, silent: bool) {
         if self.status().is_busy() {
             return;
@@ -147,7 +145,7 @@ impl Updater {
         });
     }
 
-    /// Download and verify the installer for `info`.
+    /// 下载并核对 `info` 对应的安装包。
     pub fn download(&self, rt: &tokio::runtime::Runtime, ctx: &egui::Context, info: ReleaseInfo) {
         if self.status().is_busy() {
             return;
@@ -190,8 +188,8 @@ fn http_client() -> Result<reqwest::Client> {
         .context("创建 HTTP 客户端失败")
 }
 
-/// Query the latest release without calling `api.github.com`, avoiding its 60 req/hr
-/// per-IP unauthenticated rate limit (easily hit by users sharing a proxy exit IP).
+/// 不调用 `api.github.com` 就查询最新发布，避开它每 IP 每小时 60 次的未认证限流
+/// （共用一个代理出口 IP 的用户很容易撞上）。
 async fn fetch_latest() -> Result<Option<ReleaseInfo>> {
     let no_redirect = reqwest::Client::builder()
         .user_agent(format!("game-accel/{CURRENT_VERSION}"))
@@ -226,7 +224,7 @@ async fn fetch_latest() -> Result<Option<ReleaseInfo>> {
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| anyhow!("GitHub 重定向缺少 Location 头"))?;
     let Some(tag) = parse_tag_from_location(location) else {
-        // E.g. redirected to `/releases` when no release has been published yet.
+        // 例如还没有发布时被重定向到 `/releases`。
         return Ok(None);
     };
 
@@ -238,6 +236,10 @@ async fn fetch_latest() -> Result<Option<ReleaseInfo>> {
     // macOS 分发的是 DMG，Release 里没有 Inno Setup 安装器，也不需要校验清单；
     // 这里只取版本号和发布页链接，由界面引导用户去下载。
     if cfg!(target_os = "macos") {
+        log_line(
+            "INFO",
+            &format!("macOS 更新：发现新版本 {version}，引导前往下载页"),
+        );
         return Ok(Some(ReleaseInfo {
             version,
             html_url: format!("https://github.com/{REPO}/releases/tag/{tag}"),
@@ -349,9 +351,9 @@ async fn download_and_verify(
     Ok(final_path)
 }
 
-/// Run the downloaded installer silently. Inno Setup closes this app (Restart Manager),
-/// upgrades the install in place and relaunches the new version — elevated only if this
-/// instance was elevated (`relaunch_admin`), otherwise as the normal user.
+/// 静默运行下载好的安装包。Inno Setup 会关掉这个应用（重启管理器），
+/// 就地升级安装，并启动新版本——只有当前实例已经提升权限时才提升
+/// （`relaunch_admin`），否则以普通用户运行。
 pub fn launch_installer(installer: &std::path::Path, relaunch_admin: bool) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -376,7 +378,7 @@ pub fn launch_installer(installer: &std::path::Path, relaunch_admin: bool) -> Re
         }
         let params = wide(args.as_ref());
         const SW_SHOWNORMAL: i32 = 1;
-        // ShellExecute (not CreateProcess) so a UAC prompt is shown when we're not elevated.
+        // 用 ShellExecute 而不是 CreateProcess，这样没提升权限时会弹出 UAC。
         let rc = unsafe {
             ShellExecuteW(
                 0,
@@ -399,7 +401,7 @@ pub fn launch_installer(installer: &std::path::Path, relaunch_admin: bool) -> Re
     }
 }
 
-/// Whether this exe runs from the installed location (Program Files).
+/// 这个可执行文件是否从安装位置（Program Files）运行。
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn is_installed_copy() -> bool {
     let Ok(exe) = std::env::current_exe() else {
@@ -424,8 +426,9 @@ pub fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     {
         // macOS 没有 rundll32，交给 open(1) 用默认浏览器打开。
-        if let Err(e) = std::process::Command::new("open").arg(url).spawn() {
-            log_line("WARN", &format!("打开链接失败: {e}"));
+        match std::process::Command::new("open").arg(url).spawn() {
+            Ok(_) => log_line("INFO", &format!("macOS 已用默认浏览器打开链接: {url}")),
+            Err(e) => log_line("WARN", &format!("打开链接失败: {e}")),
         }
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -434,15 +437,15 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Extract the release tag from a `releases/latest` redirect `Location` URL, e.g.
-/// `https://github.com/owner/repo/releases/tag/v0.2.4` -> `Some("v0.2.4")`.
+/// 从 `releases/latest` 重定向的 `Location` URL 里抽出发布标签，例如
+/// `https://github.com/owner/repo/releases/tag/v0.2.4` 得到 `Some("v0.2.4")`。
 fn parse_tag_from_location(location: &str) -> Option<String> {
     let rest = location.split_once("/releases/tag/")?.1;
     let tag = rest.split(['?', '#', '/']).next().unwrap_or("").trim();
     (!tag.is_empty()).then(|| tag.to_string())
 }
 
-/// Find the first `(filename, sha256)` entry in `SHA256SUMS.txt` whose filename ends with `suffix`.
+/// 在 `SHA256SUMS.txt` 里找第一条文件名以 `suffix` 结尾的 `(文件名, sha256)`。
 fn find_asset_in_sha256sums(text: &str, suffix: &str) -> Option<(String, String)> {
     text.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
@@ -457,7 +460,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Numeric dotted-version comparison; pre-release suffixes (`-beta`) are ignored.
+/// 按点分数字比较版本；预发布后缀（`-beta`）忽略。
 fn is_newer(candidate: &str, current: &str) -> bool {
     fn parts(v: &str) -> Vec<u64> {
         v.split(['-', '+'])

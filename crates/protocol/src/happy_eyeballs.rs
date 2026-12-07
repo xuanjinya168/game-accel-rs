@@ -1,8 +1,6 @@
-//! RFC 8305 Happy Eyeballs address-family interleaving and staggered TCP dial racing.
-//!
-//! Shared between the server outbound dialer (`server::dns`) and the client direct
-//! dialer (`client::direct`) so neither pays a multi-second serial timeout when one
-//! address family (commonly IPv6 without egress) black-holes SYNs.
+//! RFC 8305 Happy Eyeballs：按地址族交错，并错开 TCP 拨号竞速。
+//! 服务端出站拨号（`server::dns`）和客户端直连拨号（`client::direct`）共用，
+//! 这样某一地址族（常见是没有出口的 IPv6）把 SYN 黑洞掉时，不必串行等好几秒。
 
 use std::future::Future;
 use std::io;
@@ -10,14 +8,13 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
 
-/// RFC 8305 connection attempt stagger between candidate addresses.
+/// RFC 8305 里，相邻候选地址之间的连接尝试错开间隔。
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(200);
-/// Cap candidate attempts per dial after family interleaving.
+/// 地址族交错之后，单次拨号最多尝试这么多个候选。
 pub const MAX_HAPPY_EYEBALLS_ATTEMPTS: usize = 8;
 
-/// Interleave addresses by address family (RFC 8305 §4) while preserving OS preference
-/// for the first address, so a black-holed IPv6 path immediately falls over to IPv4
-/// on the second attempt instead of waiting through every AAAA record first.
+/// 按地址族交错地址（RFC 8305 §4），同时保留操作系统对第一个地址的偏好。
+/// 这样 IPv6 路径被黑洞时，第二次尝试立刻落到 IPv4，而不是先把每条 AAAA 记录等完。
 pub fn interleave_by_family(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     if addrs.len() <= 2 {
         return addrs;
@@ -49,8 +46,8 @@ pub fn interleave_by_family(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
-/// Race candidate `addrs` using RFC 8305 staggered attempts up to `total`, advancing
-/// immediately on fast failures and dropping all losing attempts as soon as one wins.
+/// 用 RFC 8305 的错开尝试去竞速 `addrs`，最多 `total` 个。快速失败立刻推进，
+/// 有一个成功就把其余失败的尝试全部丢掉。
 pub async fn connect_happy_eyeballs_with<T, F, Fut>(
     addrs: Vec<SocketAddr>,
     total: Duration,
@@ -76,7 +73,7 @@ where
     let mut next_idx = 0usize;
     let mut last_err: Option<io::Error> = None;
 
-    // Start the first candidate immediately.
+    // 第一个候选立刻开始。
     let first = ordered[next_idx];
     next_idx += 1;
     join_set.spawn(dial_fn(first));
@@ -98,7 +95,7 @@ where
                         Some(Ok(Ok(conn))) => return Ok(conn),
                         Some(Ok(Err(e))) => {
                             last_err = Some(e);
-                            // RFC 8305: advance immediately on fast failure instead of waiting out the stagger.
+                            // RFC 8305：快速失败时立刻推进，而不是把错开间隔等完。
                             let addr = ordered[next_idx];
                             next_idx += 1;
                             join_set.spawn(dial_fn(addr));

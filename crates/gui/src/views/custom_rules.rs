@@ -16,7 +16,7 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-/// Inner content width matching the HTML prototype (`.cr-modal` 590–612px outer card).
+/// 内部内容宽度，对应 HTML 原型（`.cr-modal` 外卡片 590 到 612 像素）。
 const INNER_W: f32 = 576.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +126,7 @@ impl GameAccelApp {
         let mut save_requested = false;
         let route_mode = self.cfg.route_mode;
 
-        // Dimmed backdrop
+        // 变暗的背景
         let screen = ctx.screen_rect();
         let backdrop_radius = crate::widgets::window_backdrop_radius(ctx);
         egui::Area::new(egui::Id::new(("custom_rules_modal", "backdrop")))
@@ -273,7 +273,7 @@ impl GameAccelApp {
                         });
                 }
 
-                // 3. Body: List Pane vs Bulk Text Pane
+                // 3. 主体：列表面板或批量文本面板
                 match modal.tab {
                     EditorTab::List => {
                         let mut do_add = false;
@@ -411,7 +411,7 @@ impl GameAccelApp {
                             ui.label(RichText::new(err).size(FONT_XS).color(p.danger_text));
                         }
 
-                        // Single-layer clean rules list matching `.cr-list` / `.cr-row` (no double frame!)
+                        // 单层干净的规则列表，对应 `.cr-list` / `.cr-row`（不要双层框）
                         let mut toggle_idx: Option<usize> = None;
                         let mut cycle_idx: Option<usize> = None;
                         let mut delete_idx: Option<usize> = None;
@@ -459,7 +459,7 @@ impl GameAccelApp {
                                                 aligned_row(ui, 24.0, |ui| {
                                                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                                                    // Enable/disable checkbox
+                                                    // 启用或停用的复选框
                                                     let (cb_r, cb_resp) = ui.allocate_exact_size(
                                                         Vec2::splat(16.0),
                                                         Sense::click(),
@@ -515,7 +515,7 @@ impl GameAccelApp {
                                                         toggle_idx = Some(idx);
                                                     }
 
-                                                    // White-surface pill `.cr-kind` badge
+                                                    // 白底胶囊 `.cr-kind` 徽章
                                                     let kind =
                                                         CustomRule::kind_label(&rule.pattern);
                                                     let kind_fg = if rule.enabled {
@@ -555,7 +555,7 @@ impl GameAccelApp {
                                                         kind_fg,
                                                     );
 
-                                                    // Monospace pattern (with strikethrough when paused)
+                                                    // 等宽的模式（暂停时加删除线）
                                                     let text_col = if rule.enabled {
                                                         p.text_primary
                                                     } else {
@@ -578,7 +578,7 @@ impl GameAccelApp {
                                                     }
                                                     ui.label(pat_rt).on_hover_text(&rule.pattern);
 
-                                                    // Right controls: bordered `×` + pill action badge + fallback hint
+                                                    // 右侧控件：带边框的 `×`、胶囊动作徽章，以及回退提示
                                                     ui.with_layout(
                                                         Layout::right_to_left(Align::Center),
                                                         |ui| {
@@ -737,7 +737,7 @@ impl GameAccelApp {
                     }
                 }
 
-                // 4. Live Route Hit Simulator (`.cr-test-bar`, result-first layout, cached)
+                // 4. 实时路由命中模拟（`.cr-test-bar`，结果优先的布局，带缓存）
                 Frame::new()
                     .fill(p.bg_card_alt)
                     .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -827,7 +827,7 @@ impl GameAccelApp {
                         });
                     });
 
-                // 5. Footer: clean action buttons (quiet tip only when list has rules)
+                // 5. 页脚：干净的操作按钮（只有列表里有规则时才给安静的提示）
                 aligned_row(ui, 30.0, |ui| {
                     if modal.tab == EditorTab::List && !modal.draft_rules.is_empty() {
                         ui.label(

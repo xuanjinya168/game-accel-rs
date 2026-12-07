@@ -5,13 +5,10 @@ use tokio::sync::watch;
 
 const COPY_BUF_SIZE: usize = 64 * 1024;
 
-/// Copy bytes from `reader` to `writer` in 64 KB chunks, updating `counter` in real time
-/// after every chunk instead of waiting for EOF.
-///
-/// Unlike `tokio::io::copy`, this:
-/// 1. Keeps live throughput / traffic meters accurate during long-lived HTTP/2, YouTube,
-///    or WebSocket TCP streams;
-/// 2. Preserves all bytes already transferred even if the peer resets the connection.
+/// 以 64 KB 一块把字节从 `reader` 拷到 `writer`，每块结束就更新 `counter`，而不是等到 EOF。
+/// 和 `tokio::io::copy` 不同，这里：
+/// 1. 长连接（HTTP/2、YouTube、WebSocket 这类 TCP 流）进行中，吞吐和流量计也是准的；
+/// 2. 对端重置连接时，已经传过的字节仍然保留。
 pub async fn copy_with_counter<R, W>(reader: &mut R, writer: &mut W, counter: &AtomicU64) -> u64
 where
     R: AsyncRead + Unpin,
@@ -36,9 +33,8 @@ where
     total
 }
 
-/// Read one chunk from `reader`, arming `half_close_idle_timeout` once `peer_eof`
-/// signals `true` (or its sender drops). While both directions are open, no timeout is
-/// applied so healthy idle full-duplex connections (SSH, WebSocket, HTTP/2) stay alive.
+/// 从 `reader` 读一块。`peer_eof` 变成 `true`（或其发送端被丢掉）之后，才套上 `half_close_idle_timeout`。
+/// 两个方向都还开着时不设超时，这样空闲的全双工连接（SSH、WebSocket、HTTP/2）不会被掐掉。
 pub async fn read_with_half_close_idle<R>(
     reader: &mut R,
     buf: &mut [u8],
@@ -59,7 +55,7 @@ where
             r = reader.read(buf) => return r,
             res = peer_eof.changed() => {
                 if res.is_err() {
-                    // Sender dropped -> peer already finished; arm timeout immediately.
+                    // 发送端被丢掉：对端已经结束，立刻开始计超时。
                     return match tokio::time::timeout(half_close_idle_timeout, reader.read(buf)).await {
                         Ok(r) => r,
                         Err(_) => Ok(0),
@@ -70,12 +66,10 @@ where
     }
 }
 
-/// Like [`copy_with_counter`], but once the opposite direction signals EOF on `peer_eof`,
-/// each subsequent read must make progress within `half_close_idle_timeout`.
-///
-/// This preserves legitimate half-closed flows (e.g., HTTP/1.0 requests that close their
-/// write half before reading a multi-chunk response) while bounding zombie half-closed
-/// streams and target socket FD exhaustion.
+/// 和 [`copy_with_counter`] 一样，但另一方向在 `peer_eof` 上发出 EOF 之后，
+/// 后续每次读都必须在 `half_close_idle_timeout` 内有进展。
+/// 这样合法的半关闭流还能走完（例如 HTTP/1.0 先关掉写半边，再读多块响应），
+/// 同时限制僵尸半关闭流把目标套接字 FD 耗尽。
 pub async fn copy_with_counter_half_close<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -105,10 +99,9 @@ where
     total
 }
 
-/// Bidirectional splice of two full-duplex streams with a half-close idle timeout:
-/// while both sides are open no timeout applies; once either side hits EOF and shuts down
-/// the opposite write half, the remaining direction must keep making progress within
-/// `half_close_idle_timeout`.
+/// 两条全双工流的双向拼接，带半关闭空闲超时：
+/// 两边都开着时不设超时；任一边遇到 EOF 并关掉对面的写半边之后，
+/// 剩下的方向必须在 `half_close_idle_timeout` 内持续有进展。
 pub async fn splice_half_close<A, B>(a: A, b: B, half_close_idle_timeout: Duration)
 where
     A: AsyncRead + AsyncWrite + Send + 'static,
@@ -187,7 +180,7 @@ mod tests {
                 async move { copy_with_counter(&mut src_r, &mut dst_w, &counter_bg).await },
             );
 
-        // Send first chunk WITHOUT closing the stream (simulating long-lived HTTP/2 / YouTube)
+        // 先发第一块，不关流（模拟长连接的 HTTP/2 / YouTube）
         src_w.write_all(&vec![b'A'; 400]).await.unwrap();
         let mut received = vec![0u8; 400];
         dst_r.read_exact(&mut received).await.unwrap();
@@ -197,7 +190,7 @@ mod tests {
             "counter must update immediately while stream is still open"
         );
 
-        // Drop destination reader to force a write error on next chunk (simulating TCP RST)
+        // 丢掉目的端的 reader，让下一块写入出错（模拟 TCP RST）
         drop(dst_r);
         let _ = src_w.write_all(&[b'B'; 200]).await;
         drop(src_w);
@@ -229,14 +222,14 @@ mod tests {
             .await
         });
 
-        // While peer is still open, task must NOT time out even past 80ms.
+        // 对端还开着时，即使过了 80ms，任务也不得超时。
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(
             !copy_task.is_finished(),
             "full-duplex idle stream must not be killed before peer EOF"
         );
 
-        // Once peer signals EOF and this side remains silent, it must exit after ~80ms.
+        // 对端发出 EOF 之后这一侧一直沉默，大约 80ms 后必须退出。
         let started = Instant::now();
         let _ = peer_eof_tx.send(true);
         let total = tokio::time::timeout(Duration::from_secs(1), copy_task)
@@ -254,7 +247,7 @@ mod tests {
         let counter = Arc::new(AtomicU64::new(0));
         let (peer_eof_tx, mut peer_eof_rx) = watch::channel(false);
 
-        // Simulate HTTP/1.0: client already closed its write half before server responds.
+        // 模拟 HTTP/1.0：服务端响应之前，客户端已经关掉自己的写半边。
         let _ = peer_eof_tx.send(true);
 
         let c = counter.clone();
@@ -269,7 +262,7 @@ mod tests {
             .await
         });
 
-        // Stream 4 chunks spaced 50ms apart (total 200ms > 120ms timeout): each chunk resets idle timer.
+        // 4 块间隔 50ms（一共 200ms，大于 120ms 超时）：每一块都会重置空闲计时。
         let mut received = vec![0u8; 64];
         for _ in 0..4 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -290,7 +283,7 @@ mod tests {
 
         let task = tokio::spawn(splice_half_close(a_end, b_end, Duration::from_millis(80)));
 
-        // Close side A while side B stays completely silent forever.
+        // 关掉 A 侧，B 侧一直完全沉默。
         a_peer.shutdown().await.unwrap();
         drop(a_peer);
 

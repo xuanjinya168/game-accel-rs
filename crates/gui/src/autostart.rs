@@ -1,10 +1,9 @@
-//! Cross-platform login auto-launch management.
-//!
-//! - **Windows**: registers a Windows Task Scheduler logon task (`RunLevel=HighestAvailable`
-//!   when running elevated so TUN users start without a UAC prompt, or `LeastPrivilege` under
-//!   normal rights with a `HKCU\...\Run` fallback when Task Scheduler denies access).
-//! - **macOS**: writes or removes a per-user `LaunchAgent` plist under
-//!   `~/Library/LaunchAgents/local.game-accel.gui.plist` (no administrator password required).
+//! 跨平台的登录自动启动管理。
+//! - **Windows**：登记一个 Windows 任务计划程序的登录任务（以管理员运行时 `RunLevel=HighestAvailable`，
+//!   这样 TUN 用户启动不用 UAC 提示；普通权限用 `LeastPrivilege`，任务计划程序拒绝时
+//!   退回 `HKCU\...\Run`）。
+//! - **macOS**：在 `~/Library/LaunchAgents/local.game-accel.gui.plist` 写或删一份按用户的
+//!   `LaunchAgent` plist（不需要管理员密码）。
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use anyhow::Context;
@@ -136,10 +135,8 @@ fn render_macos_launch_agent_plist(executable: &str) -> String {
     )
 }
 
-/// Enable or disable login auto-launch for the current user.
-///
-/// Returns a short human-readable note on success (e.g. indicating UAC-free elevated startup on
-/// Windows when configured as administrator).
+/// 为当前用户打开或关掉登录自动启动。
+/// 成功时返回一句简短的、给人看的说明（例如在 Windows 上配成管理员时，表示启动不用 UAC）。
 pub(crate) fn set_auto_launch(enabled: bool, is_admin: bool) -> Result<&'static str> {
     #[cfg(target_os = "windows")]
     {
@@ -157,7 +154,7 @@ pub(crate) fn set_auto_launch(enabled: bool, is_admin: bool) -> Result<&'static 
     }
 }
 
-/// Detect whether login auto-launch is currently registered in the OS.
+/// 探测操作系统里当前是否登记了登录自动启动。
 pub(crate) fn is_auto_launch_registered() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -186,16 +183,30 @@ mod macos_impl {
     }
 
     pub(super) fn is_registered() -> bool {
-        plist_path().is_ok_and(|p| p.is_file())
+        let registered = plist_path().is_ok_and(|p| p.is_file());
+        crate::logger::log_line("DEBUG", &format!("macOS 开机自启：已注册={registered}"));
+        registered
     }
 
     pub(super) fn set_auto_launch(enabled: bool) -> Result<&'static str> {
         let path = plist_path()?;
+        crate::logger::log_line(
+            "INFO",
+            &format!("macOS 开机自启：enabled={enabled} plist={}", path.display()),
+        );
         if !enabled {
             match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).context("移除 macOS 登录启动项失败"),
+                Ok(()) => crate::logger::log_line("INFO", "macOS 开机自启：已移除 LaunchAgent"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    crate::logger::log_line("DEBUG", "macOS 开机自启：LaunchAgent 本就不存在");
+                }
+                Err(e) => {
+                    crate::logger::log_line(
+                        "ERROR",
+                        &format!("macOS 开机自启：移除 LaunchAgent 失败: {e}"),
+                    );
+                    return Err(e).context("移除 macOS 登录启动项失败");
+                }
             }
             return Ok("已关闭开机自动启动");
         }
@@ -203,6 +214,10 @@ mod macos_impl {
         let exe = std::env::current_exe().context("无法获取当前程序路径")?;
         let exe_str = exe.to_str().context("程序路径不是有效的 UTF-8")?;
         let plist = render_macos_launch_agent_plist(exe_str);
+        crate::logger::log_line(
+            "DEBUG",
+            &format!("macOS 开机自启：可执行文件 {}", exe.display()),
+        );
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("创建 ~/Library/LaunchAgents 目录失败")?;
@@ -211,6 +226,7 @@ mod macos_impl {
         std::fs::write(&tmp, plist.as_bytes()).context("写入 macOS 登录启动配置失败")?;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
         std::fs::rename(&tmp, &path).context("保存 macOS 登录启动配置失败")?;
+        crate::logger::log_line("INFO", "macOS 开机自启：LaunchAgent 已写入");
         Ok("已开启开机自动启动（LaunchAgent）")
     }
 }
@@ -259,7 +275,7 @@ mod windows_impl {
     fn create_task_from_xml(name: &str, xml: &str) -> Result<()> {
         let tmp_path =
             std::env::temp_dir().join(format!("gameaccel-autostart-{}.xml", std::process::id()));
-        // Windows Task Scheduler XML expects UTF-16LE with BOM when declared encoding="UTF-16".
+        // Windows 任务计划程序的 XML 在声明 encoding="UTF-16" 时期望带 BOM 的 UTF-16LE。
         let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
         utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
         for unit in xml.encode_utf16() {
@@ -459,7 +475,7 @@ mod windows_impl {
             return Ok("已开启开机自动启动");
         }
 
-        // Fall back to per-user Run key if Task Scheduler restricts standard users.
+        // 任务计划程序限制标准用户时，退回按用户的 Run 键。
         let cmd = format_windows_run_command(&exe, AUTOSTART_ARG);
         write_hkcu_run_entry(&cmd)?;
         Ok("已开启开机自动启动（当前用户注册表）")

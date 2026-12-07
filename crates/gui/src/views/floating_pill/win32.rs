@@ -3,7 +3,7 @@ use super::{CARD_H, CARD_RADIUS, FLOATING_CARD_TITLE};
 use super::{MENU_H, MENU_W};
 use eframe::egui::{self, Pos2};
 
-/// Win32 window title of the floating card viewport, used to find its `HWND` by name.
+/// 浮动卡片视口的 Win32 窗口标题，用来按名字找它的 `HWND`。
 #[cfg(target_os = "windows")]
 fn card_window_title() -> &'static str {
     FLOATING_CARD_TITLE
@@ -28,8 +28,8 @@ pub(super) fn default_card_pos(ppp: f32, card_w: f32) -> Pos2 {
     Pos2::new(960.0, 36.0)
 }
 
-/// Pure geometry: place a `(menu_w, menu_h)` popup strictly outside `card` `(x, y, w, h)`
-/// with `gap` spacing, clamped inside `work` `(left, top, right, bottom)` inset by `margin`.
+/// 纯几何：把一个 `(menu_w, menu_h)` 的弹层严格放在卡片 `(x, y, w, h)` 外面，
+/// 间距为 `gap`，并夹在工作区 `(left, top, right, bottom)` 内，内边距为 `margin`。
 #[cfg(any(target_os = "windows", test))]
 fn place_menu_outside_card(
     card: [i32; 4],
@@ -47,9 +47,8 @@ fn place_menu_outside_card(
     let wr = (wr_raw - margin).max(wl + mw);
     let wb = (wb_raw - margin).max(wt + mh);
 
-    // Clamp only to the work-area edge (not `wb_raw - ch`) so a card placed on top of the
-    // taskbar anchors the menu directly `gap` above the taskbar instead of leaving a phantom
-    // card-height gap.
+    // 只夹到工作区边缘（不是 `wb_raw - ch`），这样压在任务栏上的卡片
+    // 会把菜单直接锚在任务栏上方 `gap` 处，而不是留出一块幻影的卡片高度空隙。
     let cl = cx.clamp(wl_raw, (wr_raw - cw).max(wl_raw));
     let ct = cy.clamp(wt_raw, wb_raw);
     let cr = cl + cw;
@@ -73,7 +72,7 @@ fn place_menu_outside_card(
     } else if fits_below {
         [aligned_x, below_y]
     } else {
-        // Ultra-short screen fallback: place beside the card so it still never covers it.
+        // 极矮屏幕的回退：放在卡片旁边，仍然不会盖住它。
         let side_x = if cl - gap - mw >= wl {
             cl - gap - mw
         } else {
@@ -84,8 +83,7 @@ fn place_menu_outside_card(
     }
 }
 
-/// Anchor the context menu strictly outside the floating card's bounds so the speed readout
-/// remains completely unobstructed while the menu is open.
+/// 把右键菜单严格锚在浮动卡片边界外面，菜单开着时速度读数完全不被挡住。
 pub(super) fn compute_card_menu_pos(
     card_vppp: f32,
     card_w: f32,
@@ -125,11 +123,11 @@ pub(super) fn compute_card_menu_pos(
     }
 }
 
-/// Cached HWND so we don't `EnumWindows` over every top-level window on each frame.
+/// 缓存的 HWND，免得每一帧都对所有顶层窗口做 `EnumWindows`。
 #[cfg(target_os = "windows")]
 static CARD_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// Whether the taskbar guard should keep the card above the taskbar.
+/// 任务栏守卫是否应让卡片保持在任务栏之上。
 #[cfg(target_os = "windows")]
 static KEEP_ABOVE_TASKBAR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -163,10 +161,9 @@ pub(super) fn set_taskbar_guard(enabled: bool) {
         const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
         const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 
-        /// The taskbar is itself a topmost window: on Windows 11, not only activating
-        /// `Shell_TrayWnd` directly but also opening/closing Start, tray overflow, Quick
-        /// Settings, or switching windows can push `Shell_TrayWnd` above our card in the
-        /// topmost Z-band. Check the real Z-order and re-assert immediately when buried.
+        /// 任务栏本身是置顶窗口：在 Windows 11 上，不只是直接激活 `Shell_TrayWnd`，
+        /// 打开或关闭开始菜单、托盘溢出、快速设置，或切换窗口，都可能把 `Shell_TrayWnd`
+        /// 推到我们卡片之上的置顶 Z 带里。检查真实 Z 序，被压住时立刻重新声明。
         unsafe extern "system" fn on_foreground(
             _hook: isize,
             _event: u32,
@@ -184,7 +181,7 @@ pub(super) fn set_taskbar_guard(enabled: bool) {
             }
         }
 
-        // Out-of-context hooks are delivered through this (UI) thread's message loop.
+        // 跨上下文的钩子通过这个（界面）线程的消息循环投递。
         unsafe {
             let _ = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -228,8 +225,8 @@ fn is_taskbar_window(hwnd: isize) -> bool {
     }
 }
 
-/// Returns `true` when `Shell_TrayWnd` or `Shell_SecondaryTrayWnd` currently sits ABOVE
-/// `card_hwnd` in the Win32 Z-order (meaning a card parked over the taskbar is buried behind it).
+/// `Shell_TrayWnd` 或 `Shell_SecondaryTrayWnd` 当前在 Win32 Z 序里位于 `card_hwnd` 之上时返回 `true`
+///（也就是停在任务栏上的卡片被它压住了）。
 #[cfg(target_os = "windows")]
 fn is_card_behind_taskbar(card_hwnd: isize) -> bool {
     #[link(name = "user32")]
@@ -364,7 +361,7 @@ fn find_own_window_by_size(
         fn GetWindowRect(hwnd: isize, rect: *mut WinRect) -> i32;
     }
 
-    /// Returns `(x, y, w, h)` if `hwnd` belongs to `pid` and roughly has the expected size.
+    /// `hwnd` 属于 `pid` 且大小大致符合预期时，返回 `(x, y, w, h)`。
     unsafe fn probe(hwnd: Hwnd, pid: u32, exp_w: i32, exp_h: i32) -> Option<(i32, i32, i32, i32)> {
         unsafe {
             let mut wpid: u32 = 0;
@@ -421,8 +418,8 @@ fn find_own_window_by_size(
     }
 }
 
-/// Keep the floating card detached from the main window owner, respect topmost/fullscreen
-/// visibility settings, and clip its Win32 region to an exact rounded rectangle.
+/// 让浮动卡片脱离主窗口的所有者，遵守置顶和全屏可见性设置，
+/// 并把 Win32 区域裁成精确的圆角矩形。
 pub(super) fn ensure_floating_card_window(
     ppp: f32,
     card_w: f32,
@@ -470,10 +467,9 @@ pub(super) fn ensure_floating_card_window(
             fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
         }
 
-        // Resolve by title first: it is unique per viewport and does not depend on the window
-        // already having the exact expected pixel size (early frames, DPI transitions and the
-        // rounded `HRGN` region all break a size match). The size probe stays as a fallback and
-        // keeps `CARD_HWND` warm for the other helpers in this module.
+        // 先按标题找：每个视口的标题是唯一的，而且不依赖窗口已经是预期的像素大小
+        // （最初几帧、DPI 切换，以及圆角 `HRGN` 区域都会让按大小匹配失败）。
+        // 按大小探测留作回退，并让 `CARD_HWND` 对这个模块里的其他辅助函数保持可用。
         let exp_w = (card_w * ppp).round() as i32;
         let exp_h = (CARD_H * ppp).round() as i32;
         let by_title = crate::tray::find_own_window(card_window_title());
@@ -486,23 +482,23 @@ pub(super) fn ensure_floating_card_window(
         let Some((hwnd, x, y, w, h)) = found else {
             return;
         };
-        // Keep the size-based cache pointing at this window for `raise_card_topmost` etc.
+        // 让按大小的缓存指向这个窗口，供 `raise_card_topmost` 等使用。
         CARD_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
         if w <= 0 || h <= 0 {
             return;
         }
 
         unsafe {
-            // Detach owner so hiding/restoring the main window never flickers the floating card.
+            // 拆掉所有者，这样隐藏或恢复主窗口不会让浮动卡片闪一下。
             const GWLP_HWNDPARENT: i32 = -8;
             if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != 0 {
                 let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
             }
 
-            // The card is frameless in egui's eyes only: `winit` always creates it with
-            // `WS_CAPTION | WS_SYSMENU`, and the context menu taking focus fires `WM_NCACTIVATE`,
-            // which made the native `— □ ×` buttons flash over the card. Strip the real style
-            // bits (idempotent & no-op once applied) so there is nothing left to composite.
+            // 卡片只在 egui 眼里是无边框的：`winit` 创建时总会带上
+            // `WS_CAPTION | WS_SYSMENU`，右键菜单拿到焦点会触发 `WM_NCACTIVATE`，
+            // 于是原生的最小化、最大化、关闭按钮会闪在卡片上。把真正的样式位去掉
+            // （幂等，已经去掉后再做是空操作），这样就没有东西可合成了。
             crate::tray::strip_native_chrome(hwnd);
 
             const SW_HIDE: i32 = 0;
@@ -525,8 +521,8 @@ pub(super) fn ensure_floating_card_window(
                 return;
             }
 
-            // A saved position can be entirely off-screen after a monitor is unplugged.
-            // Keep the intentional edge-hide strip and allow dragging between monitors.
+            // 显示器拔掉之后，保存的位置可能完全在屏幕外。
+            // 保留有意的贴边隐藏条，并允许在显示器之间拖动。
             if MonitorFromWindow(hwnd as Hwnd, 0) == 0
                 && GetAsyncKeyState(1) >= 0
                 && let Some((left, top, right, bottom)) = monitor_work_rect_for_hwnd(hwnd)
@@ -543,8 +539,8 @@ pub(super) fn ensure_floating_card_window(
             }
 
             let cur_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-            // Re-assert above the taskbar both when the taskbar itself is foreground and
-            // whenever Windows 11 Shell silently pushed `Shell_TrayWnd` above us in Z-order.
+            // 任务栏自己在前台时，以及 Windows 11 的 Shell 悄悄把 `Shell_TrayWnd`
+            // 在 Z 序里推到我们上面时，都重新声明在任务栏之上。
             let taskbar_active = always_on_top && is_taskbar_window(GetForegroundWindow() as isize);
             let buried_behind_taskbar =
                 always_on_top && !own_popup_open && is_card_behind_taskbar(hwnd);
@@ -562,8 +558,8 @@ pub(super) fn ensure_floating_card_window(
                 } else {
                     HWND_NOTOPMOST
                 };
-                // Only pass SWP_SHOWWINDOW when actually hidden; re-"showing" an already
-                // visible window on every raise frame can make it blink.
+                // 只有真的隐藏时才传 SWP_SHOWWINDOW；每一帧抬升时再对已经可见的窗口
+                // 「显示」一次，会让它闪。
                 let show_flag = if visible { 0 } else { SWP_SHOWWINDOW };
                 let _ = SetWindowPos(
                     hwnd,
@@ -576,9 +572,8 @@ pub(super) fn ensure_floating_card_window(
                 );
             }
 
-            // Prefer Windows 11 native GPU anti-aliased 8px corners; only fall back to 1-bit
-            // GDI `CreateRoundRectRgn` on Windows 10 where `DWMWA_WINDOW_CORNER_PREFERENCE`
-            // is unsupported.
+            // 优先用 Windows 11 原生 GPU 抗锯齿的 8 像素圆角；只在 Windows 10 上
+            // （不支持 `DWMWA_WINDOW_CORNER_PREFERENCE`）回退到 1 位的 GDI `CreateRoundRectRgn`。
             static CARD_ROUNDED_HWND: std::sync::atomic::AtomicIsize =
                 std::sync::atomic::AtomicIsize::new(0);
             let win11_rounded =
@@ -625,7 +620,7 @@ pub(super) fn ensure_floating_card_window(
     }
 }
 
-/// Detect whether another non-desktop foreground window covers its entire monitor.
+/// 探测是否有另一个非桌面的前台窗口盖住了它所在的整块显示器。
 pub(super) fn is_another_app_fullscreen() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -679,8 +674,8 @@ pub(super) fn is_another_app_fullscreen() -> bool {
                 return false;
             }
 
-            // A normal maximized window (title bar present) can cover the whole monitor when the
-            // taskbar is auto-hidden; that's not "fullscreen", so don't hide the card for it.
+            // 普通的最大化窗口（标题栏还在）在任务栏自动隐藏时可以盖住整块显示器；
+            // 那不是「全屏」，不要因此藏起卡片。
             const GWL_STYLE: i32 = -16;
             const WS_CAPTION: isize = 0x00C0_0000;
             let style = GetWindowLongPtrW(fg as isize, GWL_STYLE);
@@ -727,7 +722,7 @@ pub(super) fn is_another_app_fullscreen() -> bool {
             if card.is_null() || MonitorFromWindow(card, MONITOR_DEFAULTTONEAREST) != hmon {
                 return false;
             }
-            // Exclusive (D3D) fullscreen games may not expose a monitor-sized foreground rect.
+            // 独占（D3D）全屏游戏可能不会暴露一个和显示器一样大的前台矩形。
             const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
             let mut quns: i32 = 0;
             if SHQueryUserNotificationState(&mut quns) == 0 && quns == QUNS_RUNNING_D3D_FULL_SCREEN
@@ -827,8 +822,8 @@ fn monitor_work_rect_for_hwnd(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-/// If the floating card is docked near the left, right, or top screen edge, return its
-/// physical tucked `[x, y]` leaving a 6px peek strip visible.
+/// 浮动卡片贴在屏幕左、右或上边缘时，返回它收进去之后的物理 `[x, y]`，
+/// 留一条 6 像素的露出条。
 pub(super) fn compute_tucked_pos(ppp: f32, card_w: f32) -> Option<[i32; 2]> {
     #[cfg(target_os = "windows")]
     {
@@ -858,7 +853,7 @@ pub(super) fn compute_tucked_pos(ppp: f32, card_w: f32) -> Option<[i32; 2]> {
     }
 }
 
-/// Restore a tucked card back inside its monitor work area.
+/// 把收进去的卡片恢复到它所在显示器的工作区里。
 pub(super) fn compute_untucked_pos(ppp: f32, card_w: f32) -> Option<[i32; 2]> {
     #[cfg(target_os = "windows")]
     {
@@ -928,18 +923,18 @@ mod tests {
     #[test]
     fn menu_never_overlaps_floating_card() {
         let work = [0, 0, 1920, 1040];
-        let menu = [208, 295]; // 125% DPI
+        let menu = [208, 295]; // 125% 的 DPI
         let card_size = [123, 55];
         let gap = 10;
         let margin = 10;
 
         for (cx, cy) in [
-            (1750, 920), // bottom-right
-            (900, 880),  // bottom-center
-            (20, 900),   // bottom-left
-            (1750, 45),  // top-right
-            (900, 45),   // top-center
-            (900, 500),  // middle
+            (1750, 920), // 右下
+            (900, 880),  // 底部居中
+            (20, 900),   // 左下
+            (1750, 45),  // 右上
+            (900, 45),   // 顶部居中
+            (900, 500),  // 中间
         ] {
             let [mx, my] = place_menu_outside_card(
                 [cx, cy, card_size[0], card_size[1]],
@@ -959,8 +954,8 @@ mod tests {
             );
         }
 
-        // Card sitting on the bottom taskbar (below work_bottom = 1040): menu should sit
-        // directly `gap` above the taskbar with no phantom extra card-height gap.
+        // 卡片坐在底部任务栏上（低于 work_bottom = 1040）：菜单应直接在任务栏上方 `gap` 处，
+        // 不再多出一块幻影的卡片高度空隙。
         let [_mx, my_tb] = place_menu_outside_card([1400, 1042, 123, 55], menu, work, gap, margin);
         assert_eq!(my_tb + menu[1], work[3] - gap);
     }

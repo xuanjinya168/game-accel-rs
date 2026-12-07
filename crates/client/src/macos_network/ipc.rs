@@ -1,5 +1,5 @@
-//! Framed Unix-socket protocol, peer credential verification, and `SCM_RIGHTS` file-descriptor
-//! transfer between the GUI/client and the privileged macOS network helper.
+//! 带帧的 Unix 套接字协议、对端凭据校验，以及 GUI/客户端和特权 macOS 网络助手之间
+//! 用 `SCM_RIGHTS` 传递文件描述符。
 
 use anyhow::{Result, ensure};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
@@ -13,7 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Request {
     Tun {
         servers: Vec<IpAddr>,
@@ -26,14 +26,14 @@ pub(super) enum Request {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Network {
     pub(super) name: String,
     pub(super) ipv4: u32,
     pub(super) ipv6: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Reply {
     Restored,
     Proxy,
@@ -50,9 +50,11 @@ impl SocketDirectory {
         if path.is_null() {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(PathBuf::from(std::ffi::OsStr::from_bytes(
+        let directory = PathBuf::from(std::ffi::OsStr::from_bytes(
             unsafe { CStr::from_ptr(path) }.to_bytes(),
-        ))))
+        ));
+        tracing::debug!(path = %directory.display(), "macOS 网络助手：已创建临时套接字目录");
+        Ok(Self(directory))
     }
 }
 
@@ -78,6 +80,10 @@ pub(super) fn check_peer(
 ) -> Result<()> {
     let uid = peer_uid(socket)?;
     let fd = socket.as_raw_fd();
+    tracing::debug!(uid, expected_uid, expected_pid = ?expected_pid, "macOS 网络助手：校验对端身份");
+    if uid != expected_uid {
+        tracing::warn!(uid, expected_uid, "macOS 网络助手：连接身份不匹配");
+    }
     ensure!(uid == expected_uid, "本地网络助手连接身份不匹配");
     if let Some(expected_pid) = expected_pid {
         let mut pid: libc::pid_t = 0;
@@ -91,6 +97,9 @@ pub(super) fn check_peer(
                 &mut len,
             )
         };
+        if ret != 0 || pid != expected_pid {
+            tracing::warn!(ret, pid, expected_pid, "macOS 网络助手：发起进程身份不匹配");
+        }
         ensure!(
             ret == 0 && pid == expected_pid,
             "网络助手发起进程身份不匹配"
@@ -102,6 +111,7 @@ pub(super) fn check_peer(
 pub(super) fn send_frame(socket: &mut UnixStream, body: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(body)?;
     ensure!(bytes.len() <= 16_384, "网络助手消息过大");
+    tracing::trace!(bytes = bytes.len(), "macOS 网络助手：发送消息");
     socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
     socket.write_all(&bytes)?;
     Ok(())
@@ -112,6 +122,7 @@ pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(socket: &mut UnixStream) 
     socket.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
     ensure!(len <= 16_384, "网络助手消息过大");
+    tracing::trace!(bytes = len, "macOS 网络助手：接收消息");
     let mut bytes = vec![0; len];
     socket.read_exact(&mut bytes)?;
     Ok(serde_json::from_slice(&bytes)?)
@@ -119,6 +130,7 @@ pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(socket: &mut UnixStream) 
 
 pub(super) fn send_device(socket: &UnixStream, device: &impl AsRawFd) -> Result<()> {
     let fds = [device.as_raw_fd()];
+    tracing::debug!(fd = fds[0], "macOS 网络助手：发送 TUN 文件描述符");
     let written = sendmsg::<()>(
         socket.as_raw_fd(),
         &[IoSlice::new(b"T")],
@@ -126,6 +138,9 @@ pub(super) fn send_device(socket: &UnixStream, device: &impl AsRawFd) -> Result<
         MsgFlags::empty(),
         None,
     )?;
+    if written != 1 {
+        tracing::warn!(written, "macOS 网络助手：TUN 文件描述符未完整发送");
+    }
     ensure!(written == 1, "无法发送 TUN 文件描述符");
     Ok(())
 }
@@ -148,11 +163,27 @@ pub(super) fn receive_device(socket: &UnixStream) -> Result<OwnedFd> {
             }
         }
     }
+    tracing::debug!(
+        bytes = message.bytes,
+        devices = devices.len(),
+        "macOS 网络助手：收到 TUN 文件描述符消息"
+    );
+    if message.bytes != 1 || devices.len() != 1 {
+        tracing::warn!(
+            bytes = message.bytes,
+            devices = devices.len(),
+            "macOS 网络助手：TUN 文件描述符消息不完整"
+        );
+    }
     ensure!(
         message.bytes == 1 && devices.len() == 1,
         "未收到 TUN 文件描述符"
     );
     let device = devices.pop().unwrap();
+    tracing::debug!(
+        fd = device.as_raw_fd(),
+        "macOS 网络助手：已接收 TUN 文件描述符"
+    );
     if unsafe { libc::fcntl(device.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
         return Err(io::Error::last_os_error().into());
     }

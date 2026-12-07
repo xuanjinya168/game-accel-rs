@@ -15,7 +15,7 @@ use protocol::share::{NodeProfile, NodeProtocol, parse_import_text};
 
 impl GameAccelApp {
     pub(super) fn render_nodes(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
-        // Unified top action toolbar (32px locked height; Export relocated here from Settings)
+        // 统一的顶部操作工具条（锁定高度 32px；导出从设置挪到这里）
         aligned_row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if primary_btn(ui, "+ 新建节点", p).clicked() {
@@ -61,7 +61,7 @@ impl GameAccelApp {
 
         ui.add_space(6.0);
 
-        // Modal A: Import share links or JSON
+        // 弹层 A：导入分享链接或 JSON
         if self.import_panel_open {
             let ctx = ui.ctx().clone();
             let mut close_import = false;
@@ -111,7 +111,7 @@ impl GameAccelApp {
             }
         }
 
-        // Modal B: Subscription URL management
+        // 弹层 B：订阅地址管理
         if self.sub_panel_open {
             let ctx = ui.ctx().clone();
             let mut fetch_url: Option<String> = None;
@@ -191,7 +191,7 @@ impl GameAccelApp {
             }
         }
 
-        // Modal C: Node Add / Edit Dialog
+        // 弹层 C：添加或编辑节点对话框
         let mut editor_save: Option<NodeProfile> = None;
         let mut editor_cancel = false;
         if let Some(ed) = &mut self.node_editor {
@@ -394,7 +394,7 @@ impl GameAccelApp {
             self.node_editor = None;
         }
 
-        // Concise Empty-state Card with direct CTA buttons
+        // 简洁的空状态卡片，带直接的行动按钮
         if self.cfg.nodes.is_empty() {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -424,7 +424,7 @@ impl GameAccelApp {
             return;
         }
 
-        // Node List Cards (Whole-card 1-click selection; hot-reconnects if currently connected)
+        // 节点列表卡片（整张卡片一点就选中；当前已连接时会热重连）
         let nodes = self.cfg.nodes.clone();
         let modal_open =
             self.node_editor.is_some() || self.import_panel_open || self.sub_panel_open;
@@ -453,7 +453,7 @@ impl GameAccelApp {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing = Vec2::new(7.0, 4.0);
 
-                        // Row 1: Locked 26px height so dot, name, pills & right buttons align at 0px offset
+                        // 第 1 行：锁定高度 26px，让圆点、名字、胶囊和右侧按钮对齐到 0 偏移
                         aligned_row(ui, 26.0, |ui| {
                             let (dr, _) =
                                 ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
@@ -567,7 +567,7 @@ impl GameAccelApp {
                             });
                         });
 
-                        // Row 2: Clean monospace endpoint + meaningful traits only (no TLS 1.3 spam)
+                        // 第 2 行：干净的等宽端点，只留有意义的特征（不堆 TLS 1.3）
                         ui.horizontal(|ui| {
                             ui.add_space(15.0);
                             let host_only = node
@@ -594,7 +594,7 @@ impl GameAccelApp {
                         });
                     });
 
-                // Whole-card click to select without overlapping right-side action buttons
+                // 整张卡片点击选中，不和右侧操作按钮重叠
                 if !modal_open && !is_active && !action_interacted {
                     let card_rect = frame_resp.response.rect;
                     if ui.rect_contains_pointer(card_rect) {

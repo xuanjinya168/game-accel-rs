@@ -1,9 +1,7 @@
-//! DIRECT outbound sockets that never loop back into our own TUN.
-//!
-//! With TUN mode on, the half-default routes send everything into the virtual NIC,
-//! including our own "direct" connections. Like sing-box/Clash `auto-detect-interface`,
-//! direct sockets are pinned to the physical interface with `IP_UNICAST_IF` (Windows),
-//! so no per-prefix routing table entries are needed for split routing.
+//! 直连出站套接字，绝不绕回我们自己的 TUN。
+//! TUN 模式开着时，半默认路由会把所有东西送进虚拟网卡，包括我们自己的「直连」。
+//! 和 sing-box/Clash 的 `auto-detect-interface` 一样，直连套接字用 `IP_UNICAST_IF`（Windows）
+//! 绑到物理接口，分流不需要按前缀写路由表。
 
 use protocol::frame::TargetAddr;
 use protocol::happy_eyeballs::{HAPPY_EYEBALLS_DELAY, connect_happy_eyeballs_with};
@@ -51,7 +49,7 @@ async fn connect_tcp_with_interface(
 
 #[derive(Debug, Default)]
 pub struct DirectDialer {
-    /// Physical IPv4 interface index to pin direct sockets to; 0 = unpinned (TUN off).
+    /// 直连套接字要绑到的物理 IPv4 接口索引；0 表示不绑（TUN 关着）。
     if4: AtomicU32,
     #[cfg(target_os = "macos")]
     if6: AtomicU32,
@@ -64,6 +62,7 @@ impl DirectDialer {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn set_ipv6_interface(&self, if_index: Option<u32>) {
+        tracing::debug!(?if_index, "macOS 直连：设置 IPv6 出口网卡");
         self.if6.store(if_index.unwrap_or(0), Ordering::Relaxed);
     }
 
@@ -85,13 +84,13 @@ impl DirectDialer {
         }
     }
 
-    /// Connect to one address, pinned to the physical NIC when TUN is active.
+    /// 连一个地址；TUN 开着时绑到物理网卡。
     pub async fn connect_tcp(&self, addr: SocketAddr) -> io::Result<TcpStream> {
         connect_tcp_with_interface(addr, self.interface_for(addr)).await
     }
 
-    /// Resolve (OS resolver) and connect within `total` using RFC 8305 Happy Eyeballs
-    /// address racing so a broken IPv6 path falls over to IPv4 in ~200ms instead of stalling.
+    /// 在 `total` 内解析（操作系统解析器）并连接，用 RFC 8305 Happy Eyeballs 做地址竞速，
+    /// 这样坏掉的 IPv6 路径大约 200 毫秒就落到 IPv4，而不是一直卡住。
     pub async fn connect_target(
         &self,
         target: &TargetAddr,
@@ -130,8 +129,8 @@ impl DirectDialer {
         .await
     }
 
-    /// Unconnected IPv4 UDP socket for direct traffic, pinned like `connect_tcp` and configured
-    /// with `SIO_UDP_CONNRESET = FALSE` on Windows so ICMP Port Unreachable never poisons it.
+    /// 直连流量用的、未连接的 IPv4 UDP 套接字，绑定方式和 `connect_tcp` 一样。
+    /// Windows 上设 `SIO_UDP_CONNRESET = FALSE`，这样 ICMP 端口不可达不会污染它。
     pub fn bind_udp_v4(&self) -> io::Result<UdpSocket> {
         let std_sock = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
         protocol::udp::disable_udp_connreset(&std_sock)?;
@@ -188,7 +187,9 @@ fn macos_pin(sock: &impl std::os::fd::AsRawFd, ipv6: bool, index: u32) -> io::Re
     if result == 0 {
         Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        let error = io::Error::last_os_error();
+        tracing::debug!(ipv6, index, %error, "macOS 直连：绑定物理网卡失败");
+        Err(error)
     }
 }
 
@@ -197,8 +198,8 @@ fn pin_v4<S>(_sock: &S, _if_index: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Interface the OS would use to reach the public internet, queried BEFORE the TUN
-/// half-default routes are installed (afterwards it would answer with the TUN itself).
+/// 操作系统访问公网会用的接口。必须在装上 TUN 半默认路由之前查询
+/// （之后它会回答 TUN 自己）。
 pub fn detect_physical_interface_v4() -> Option<u32> {
     #[cfg(windows)]
     {
@@ -230,9 +231,9 @@ mod win {
     }
 
     pub fn set_unicast_if_v4(sock: u64, if_index: u32) -> io::Result<()> {
-        // For IPv4, IP_UNICAST_IF takes the interface index in NETWORK byte order.
+        // 对 IPv4，IP_UNICAST_IF 要的接口索引是网络字节序。
         let value = if_index.to_be();
-        // SAFETY: valid socket handle owned by the caller; optval points to 4 live bytes.
+        // SAFETY：调用方拥有的有效套接字句柄；optval 指向 4 个活着的字节。
         let rc = unsafe {
             setsockopt(
                 sock as usize,
@@ -245,15 +246,15 @@ mod win {
         if rc == 0 {
             Ok(())
         } else {
-            // SAFETY: plain thread-local error query.
+            // SAFETY：普通的线程局部错误查询。
             Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
         }
     }
 
     pub fn best_interface_v4(dest: Ipv4Addr) -> Option<u32> {
         let mut index = 0u32;
-        // dwDestAddr is an IPAddr (network byte order in memory).
-        // SAFETY: `index` is a valid out-pointer for the duration of the call.
+        // dwDestAddr 是 IPAddr（内存里是网络字节序）。
+        // SAFETY：这次调用期间 `index` 是有效的输出指针。
         let rc = unsafe { GetBestInterface(u32::from_ne_bytes(dest.octets()), &mut index) };
         (rc == 0 && index != 0).then_some(index)
     }
@@ -267,14 +268,13 @@ mod tests {
     async fn pinned_sockets_still_work() {
         let dialer = DirectDialer::default();
         if let Some(idx) = detect_physical_interface_v4() {
-            // Pinning to the physical NIC must still allow sending/binding.
+            // 绑到物理网卡之后，发送和绑定仍然必须可行。
             dialer.set_interface(Some(idx));
         }
         let udp = dialer.bind_udp_v4().unwrap();
         assert!(udp.local_addr().unwrap().is_ipv4());
 
-        // Unpinned dial to a loopback listener (pinning to a physical NIC would
-        // legitimately prevent reaching loopback, so test that path unpinned).
+        // 不绑定地拨到回环监听器（绑到物理网卡会合理地到不了回环，所以这条路径不绑定来测）。
         dialer.set_interface(None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
