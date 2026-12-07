@@ -578,23 +578,61 @@ impl GameAccelApp {
             && self.update_notified.as_deref() != Some(info.version.as_str())
         {
             self.update_notified = Some(info.version.clone());
-            // macOS 只能跳转下载，不能一键安装，措辞要跟着平台走。
-            let action = if cfg!(target_os = "macos") {
-                "可在「设置 → 更新与数据」中前往下载"
-            } else {
+            let action = if info.can_download() {
                 "可在「设置 → 更新与数据」中一键升级"
+            } else {
+                "可在「设置 → 更新与数据」中前往下载"
             };
             self.push_log(format!("发现新版本 v{}，{action}", info.version));
             self.show_toast(format!("发现新版本 v{}，{action}", info.version));
         }
     }
 
-    /// 恢复网络状态，启动下载好的安装包，然后退出，好让它替换文件。
-    pub(crate) fn install_update(&mut self, installer: &std::path::Path) {
+    /// 恢复网络状态，启动下载好的安装包或完成 macOS 应用包替换，然后退出以切换到新版本。
+    pub(crate) fn install_update(
+        &mut self,
+        ctx: &egui::Context,
+        info: &crate::updater::ReleaseInfo,
+        installer: &std::path::Path,
+    ) {
+        if self.updater.status().is_busy() {
+            return;
+        }
         if self.state != ConnState::Disconnected {
             self.stop_connect();
         }
         save_config(&self.cfg);
+        self.updater
+            .set_status(ctx, crate::updater::UpdateStatus::Installing(info.clone()));
+
+        #[cfg(target_os = "macos")]
+        {
+            self.push_log(format!(
+                "正在安装 v{}，等待网络清理并校验安装镜像…",
+                info.version
+            ));
+            let info = info.clone();
+            let installer = installer.to_path_buf();
+            let tx = self.event_tx.clone();
+            let ctx = ctx.clone();
+            self.rt.spawn(async move {
+                client::wait_for_macos_network_cleanup().await;
+                let dmg = installer.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || crate::updater::install_macos_dmg(&dmg))
+                        .await
+                        .map_err(|e| format!("安装任务异常中断：{e}"))
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                let _ = tx.send(AsyncEvent::MacosUpdateInstalled {
+                    info,
+                    installer,
+                    result,
+                });
+                ctx.request_repaint();
+            });
+        }
+
+        #[cfg(not(target_os = "macos"))]
         match crate::updater::launch_installer(installer, self.is_admin) {
             Ok(()) => {
                 logger::log_line("INFO", "已启动新版本安装程序，退出当前版本以完成升级");
@@ -607,6 +645,13 @@ impl GameAccelApp {
                 });
             }
             Err(e) => {
+                self.updater.set_status(
+                    ctx,
+                    crate::updater::UpdateStatus::Ready {
+                        info: info.clone(),
+                        installer: installer.to_path_buf(),
+                    },
+                );
                 self.push_log(format!("{e:#}"));
                 self.show_toast(format!("{e:#}"));
             }

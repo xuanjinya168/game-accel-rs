@@ -109,6 +109,13 @@ enum AsyncEvent {
         verb: &'static str,
         result: Result<(), String>,
     },
+    /// macOS 应用内 DMG 替换完成后的结果，交回主线程释放单实例锁并重启。
+    #[cfg(target_os = "macos")]
+    MacosUpdateInstalled {
+        info: updater::ReleaseInfo,
+        installer: std::path::PathBuf,
+        result: Result<updater::MacosUpdateOutcome, String>,
+    },
 }
 
 /// macOS 常驻特权助手的安装状态，显示在设置里。
@@ -712,9 +719,7 @@ impl eframe::App for GameAccelApp {
             self.close_tray_popover();
             self.close_floating_menu();
         }
-        if !cfg!(target_os = "macos") {
-            self.tick_updater(ctx);
-        }
+        self.tick_updater(ctx);
 
         if !cfg!(target_os = "macos")
             && ctx.input(|i| i.viewport().close_requested())
@@ -742,11 +747,13 @@ impl eframe::App for GameAccelApp {
         );
         #[cfg(not(target_os = "macos"))]
         let resident_busy = false;
+        let updater_busy = self.updater.status().is_busy();
         if pill_animating {
             ctx.request_repaint_after(self.pill_anim_interval());
         } else if self.state != ConnState::Disconnected
             || any_probing
             || resident_busy
+            || updater_busy
             || self.auto_launch_busy
             || self.sub_loading
             || self.admin.busy
@@ -758,6 +765,11 @@ impl eframe::App for GameAccelApp {
             || self.floating_pill_pos_dirty.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(250));
+        } else if let Some(delay) = self
+            .updater
+            .time_until_initial_auto_check(self.cfg.auto_check_update)
+        {
+            ctx.request_repaint_after(delay);
         }
 
         let mut toast_workspace_rect = egui::Rect::NOTHING;

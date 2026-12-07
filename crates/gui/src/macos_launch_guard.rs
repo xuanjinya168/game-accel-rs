@@ -33,6 +33,17 @@ fn canonical_allowed_root(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+pub(crate) fn find_app_bundle(executable: &Path) -> Option<PathBuf> {
+    let bundle = executable.ancestors().find(|ancestor| {
+        ancestor
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    })?;
+    std::fs::canonicalize(bundle).ok()
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn evaluate_install_location_with_roots(
     executable: &Path,
     home: &Path,
@@ -45,16 +56,7 @@ pub(crate) fn evaluate_install_location_with_roots(
         return LaunchLocation::Translocated;
     }
 
-    let Some(bundle) = executable.ancestors().find(|ancestor| {
-        ancestor
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-    }) else {
-        return LaunchLocation::NotInBundle;
-    };
-
-    let Ok(canonical_bundle) = std::fs::canonicalize(bundle) else {
+    let Some(canonical_bundle) = find_app_bundle(executable) else {
         return LaunchLocation::NotInBundle;
     };
 
@@ -77,7 +79,7 @@ pub(crate) fn evaluate_install_location_with_roots(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn sibling_swap_path(destination: &Path, label: &str) -> PathBuf {
+pub(crate) fn sibling_swap_path(destination: &Path, label: &str) -> PathBuf {
     let name = destination
         .file_name()
         .and_then(|n| n.to_str())
@@ -86,7 +88,7 @@ fn sibling_swap_path(destination: &Path, label: &str) -> PathBuf {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn activate_staged_bundle(
+pub(crate) fn activate_staged_bundle(
     staging: &Path,
     destination: &Path,
     backup: &Path,
@@ -161,7 +163,7 @@ pub(crate) fn enforce_before_initialization() -> LaunchDisposition {
 }
 
 #[cfg(target_os = "macos")]
-fn dir_is_writable(dir: &Path) -> bool {
+pub(crate) fn dir_is_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".game-accel-probe-{}", std::process::id()));
     match std::fs::OpenOptions::new()
         .write(true)
@@ -178,7 +180,7 @@ fn dir_is_writable(dir: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn remove_existing_target(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_existing_target(path: &Path) -> std::io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || metadata.is_file() {
         std::fs::remove_file(path)

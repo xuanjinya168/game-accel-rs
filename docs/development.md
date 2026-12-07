@@ -247,7 +247,7 @@ GUI 只调度和画界面。
 | `autostart.rs` | 开机自启。Windows 计划任务或 HKCU Run；macOS 用户态 LaunchAgent `local.game-accel.gui`，和系统级网络助手不是同一个 plist |
 | `single_instance.rs` | 第二次启动只唤醒已有窗口。Windows 用会话互斥量加回环 TCP；macOS 用配置目录里的 Unix socket |
 | `macos_launch_guard.rs` | DMG、下载目录、App Translocation |
-| `updater.rs` | Windows 校验并启动安装包。macOS 只打开 Release 页面，因为 DMG 是 ad hoc 签名，不能静默安装 |
+| `updater.rs` | 应用内更新。Windows 下载并校验 Inno Setup 安装包后静默启动；macOS（Apple Silicon）下载并校验 DMG，等待网络接管释放后挂载提取 `GameAccel.app` 校验签名并原子替换重启（无目录写权限时提权替换，非应用程序目录运行时打开 DMG） |
 | `theme.rs` | 颜色和字体。中文字体与等宽字体必须有多个候选路径；加载前先经 `epaint` 校验解析、必需字形与有效墨水轮廓，并按当前系统字体度量自动校准 `y_offset_factor`（比例、等宽及等宽中文回退），加载失败要打日志 |
 
 配置和日志：

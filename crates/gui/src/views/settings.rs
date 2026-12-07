@@ -558,6 +558,9 @@ impl GameAccelApp {
                         UpdateStatus::Ready { info, .. } => {
                             (format!("v{} 已下载就绪", info.version), p.success_text)
                         }
+                        UpdateStatus::Installing(info) => {
+                            (format!("正在安装 v{}…", info.version), p.text_muted)
+                        }
                         UpdateStatus::Failed(msg) => (msg.clone(), p.danger_text),
                     };
                     if !status_line.is_empty() {
@@ -571,13 +574,7 @@ impl GameAccelApp {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         match &status {
                             UpdateStatus::Available(info) => {
-                                // macOS 分发的是 DMG，且为 ad hoc 签名，没有可静默执行的安装器；
-                                // 这里只引导到 Release 页面手动下载安装。
-                                if cfg!(target_os = "macos") {
-                                    if primary_btn(ui, "前往下载", p).clicked() {
-                                        open_url(&info.html_url);
-                                    }
-                                } else {
+                                if info.can_download() {
                                     if primary_btn(ui, "下载更新", p).clicked() {
                                         let rt = self.rt.clone();
                                         self.updater.download(&rt, ctx, info.clone());
@@ -587,18 +584,24 @@ impl GameAccelApp {
                                     {
                                         open_url(&info.html_url);
                                     }
+                                } else if primary_btn(ui, "前往下载", p).clicked() {
+                                    open_url(&info.html_url);
                                 }
                             }
                             UpdateStatus::Ready { info, installer } => {
                                 if primary_btn(ui, "安装并重启", p).clicked() {
+                                    let info = info.clone();
                                     let installer = installer.clone();
-                                    self.install_update(&installer);
+                                    self.install_update(ctx, &info, &installer);
                                 }
                                 if !info.html_url.is_empty()
                                     && soft_btn(ui, "更新说明", p).clicked()
                                 {
                                     open_url(&info.html_url);
                                 }
+                            }
+                            UpdateStatus::Installing(_) => {
+                                ui.add_enabled_ui(false, |ui| soft_btn(ui, "正在安装…", p));
                             }
                             UpdateStatus::Checking | UpdateStatus::Downloading { .. } => {
                                 ui.add_enabled_ui(false, |ui| soft_btn(ui, "请稍候…", p));
@@ -626,14 +629,13 @@ impl GameAccelApp {
                             .strong()
                             .color(p.text_primary),
                     );
-                    // 安装位置提示只对 Windows 的 Program Files 判定有意义。
-                    #[cfg(not(target_os = "macos"))]
                     if !crate::updater::is_installed_copy() {
-                        ui.label(
-                            RichText::new("非安装版升级时将安装至系统目录")
-                                .size(FONT_SM)
-                                .color(p.text_muted),
-                        );
+                        let hint = if cfg!(target_os = "macos") {
+                            "非应用程序目录运行时将打开安装镜像"
+                        } else {
+                            "非安装版升级时将安装至系统目录"
+                        };
+                        ui.label(RichText::new(hint).size(FONT_SM).color(p.text_muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icons::pill_toggle(ui, &mut self.cfg.auto_check_update, p).changed() {

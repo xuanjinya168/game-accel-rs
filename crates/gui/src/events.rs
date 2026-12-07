@@ -345,6 +345,74 @@ impl GameAccelApp {
                     self.resident_service = crate::ResidentServiceUi::Unknown;
                     self.request_resident_status(ctx);
                 }
+                #[cfg(target_os = "macos")]
+                AsyncEvent::MacosUpdateInstalled {
+                    info,
+                    installer,
+                    result,
+                } => match result {
+                    Ok(crate::updater::MacosUpdateOutcome::ReadyToRelaunch {
+                        app_path,
+                        backup_path,
+                        dmg_path,
+                    }) => {
+                        // 先释放单实例套接字，再启动新版本，避免新进程误唤醒正在退出的旧进程。
+                        self.single_instance.take();
+                        match crate::updater::relaunch_macos_app(&app_path) {
+                            Ok(()) => {
+                                crate::updater::cleanup_macos_update_artifacts(
+                                    backup_path.as_deref(),
+                                    &dmg_path,
+                                );
+                                crate::logger::log_line(
+                                    "INFO",
+                                    &format!(
+                                        "macOS 更新：v{} 已安装并启动，退出当前版本",
+                                        info.version
+                                    ),
+                                );
+                                self.really_quit = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                std::thread::spawn(|| {
+                                    std::thread::sleep(Duration::from_millis(600));
+                                    crate::hard_exit(0);
+                                });
+                            }
+                            Err(e) => {
+                                if let Some(backup) = backup_path.as_deref() {
+                                    crate::updater::rollback_macos_backup(&app_path, backup);
+                                }
+                                self.updater.set_status(
+                                    ctx,
+                                    crate::updater::UpdateStatus::Ready { info, installer },
+                                );
+                                let msg = format!(
+                                    "自动启动新版本失败：{e:#}，请从「应用程序」手动打开 GameAccel"
+                                );
+                                self.push_log(msg.clone());
+                                self.show_toast(msg);
+                            }
+                        }
+                    }
+                    Ok(crate::updater::MacosUpdateOutcome::OpenedDmg) => {
+                        self.updater.set_status(
+                            ctx,
+                            crate::updater::UpdateStatus::Ready { info, installer },
+                        );
+                        let msg = "已打开安装镜像，请将 GameAccel.app 拖入「应用程序」完成更新";
+                        self.push_log(msg);
+                        self.show_toast(msg);
+                    }
+                    Err(err) => {
+                        self.updater.set_status(
+                            ctx,
+                            crate::updater::UpdateStatus::Ready { info, installer },
+                        );
+                        let msg = format!("安装更新失败：{err}");
+                        self.push_log(msg.clone());
+                        self.show_toast(msg);
+                    }
+                },
                 AsyncEvent::Admin(aev) => self.handle_admin_event(aev),
             }
         }

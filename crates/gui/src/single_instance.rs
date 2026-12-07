@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", unix, test))]
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,8 +117,8 @@ impl Drop for InstanceGuard {
 }
 
 /// 取得单实例锁，或唤醒已经在跑的实例。
-/// `replace_existing` 为 `true` 时（Windows UAC 重启交接用），短暂等待即将退出的实例放开锁，
-/// 而不是去唤醒那个正在死掉的进程。
+/// `replace_existing` 为 `true` 时（Windows UAC 重启、macOS 应用内更新交接用），
+/// 短暂等待即将退出的实例放开锁，而不是去唤醒那个正在死掉的进程。
 pub(crate) fn acquire(command: WakeCommand, replace_existing: bool) -> AcquireOutcome {
     #[cfg(target_os = "windows")]
     {
@@ -126,8 +126,7 @@ pub(crate) fn acquire(command: WakeCommand, replace_existing: bool) -> AcquireOu
     }
     #[cfg(unix)]
     {
-        let _ = replace_existing;
-        unix_impl::acquire(command)
+        unix_impl::acquire(command, replace_existing)
     }
     #[cfg(not(any(target_os = "windows", unix)))]
     {
@@ -453,17 +452,30 @@ mod unix_impl {
         Ok(listener)
     }
 
-    pub(super) fn acquire(command: WakeCommand) -> AcquireOutcome {
-        let path = socket_path();
-        if try_notify(&path, command) {
+    pub(super) fn acquire(command: WakeCommand, replace_existing: bool) -> AcquireOutcome {
+        acquire_at(socket_path(), command, replace_existing)
+    }
+
+    pub(super) fn acquire_at(
+        path: PathBuf,
+        command: WakeCommand,
+        replace_existing: bool,
+    ) -> AcquireOutcome {
+        if replace_existing {
+            // 等待即将退出的旧实例释放单实例套接字，避免把旧实例唤醒后新进程直接退出。
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while UnixStream::connect(&path).is_ok() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else if try_notify(&path, command) {
             return AcquireOutcome::NotifiedExisting;
         }
 
         let listener = match bind_fresh_listener(&path) {
             Ok(listener) => listener,
             Err(_) => {
-                // 并发启动的竞争：试着通知赢的那一个一次。
-                if try_notify(&path, command) {
+                // 并发启动的竞争：非替换模式下试着通知赢的那一个一次。
+                if !replace_existing && try_notify(&path, command) {
                     return AcquireOutcome::NotifiedExisting;
                 }
                 logger::log_line("WARN", "单实例套接字绑定失败，继续启动");
@@ -670,5 +682,42 @@ mod tests {
             *received.lock().unwrap(),
             vec![WakeCommand::Show, WakeCommand::ShowAndConnect]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_replace_existing_waits_for_old_instance_and_takes_over() {
+        let dir =
+            std::env::temp_dir().join(format!("game-accel-si-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("instance.sock");
+
+        let AcquireOutcome::Primary(old_guard) =
+            unix_impl::acquire_at(sock.clone(), WakeCommand::Show, false)
+        else {
+            panic!("first acquire should become primary");
+        };
+        let old_wakes = Arc::new(Mutex::new(Vec::new()));
+        let wakes_cb = Arc::clone(&old_wakes);
+        old_guard.attach(move |cmd| {
+            wakes_cb.lock().unwrap().push(cmd);
+        });
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(old_guard);
+        });
+
+        let outcome = unix_impl::acquire_at(sock.clone(), WakeCommand::Show, true);
+        releaser.join().unwrap();
+
+        assert!(matches!(outcome, AcquireOutcome::Primary(_)));
+        assert!(
+            old_wakes.lock().unwrap().is_empty(),
+            "replace_existing must not wake the exiting instance"
+        );
+        drop(outcome);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
