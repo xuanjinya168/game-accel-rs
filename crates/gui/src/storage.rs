@@ -275,36 +275,14 @@ pub fn load_config() -> AppConfig {
         } else {
             ProxyMode::Manual
         };
-        let default_srv = AdminServerProfile::default_tunnel();
-        let active_admin_server_id = default_srv.id.clone();
         let migrated = AppConfig {
             active_node_id: node.id.clone(),
             nodes: vec![node],
-            subscriptions: Vec::new(),
             proxy_mode,
             listen_addr: old.listen_addr,
             theme_mode: old.theme_mode,
             show_admin_menu: false,
-            admin_servers: vec![default_srv],
-            active_admin_server_id,
-            route_mode: RouteMode::default(),
-            domestic_node_id: None,
-            custom_rules: Vec::new(),
-            #[cfg(target_os = "macos")]
-            tray_style: TrayStyle::Menu,
-            #[cfg(not(target_os = "macos"))]
-            tray_style: TrayStyle::default(),
-            show_floating_pill: false,
-            floating_pill_light: PillLightStyle::default(),
-            floating_pill_pos: None,
-            floating_pill_always_on_top: true,
-            floating_pill_hide_fullscreen: true,
-            floating_pill_edge_hide: false,
-            floating_pill_locked: false,
-            auto_check_update: true,
-            auto_launch: false,
-            auto_connect_on_start: false,
-            proxy_guard: false,
+            ..AppConfig::default()
         };
         save_config(&migrated);
         return migrated;

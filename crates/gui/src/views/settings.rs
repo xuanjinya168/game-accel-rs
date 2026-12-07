@@ -369,52 +369,29 @@ impl GameAccelApp {
             });
 
             if self.cfg.show_floating_pill {
-                aligned_row(ui, 32.0, |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add_space(6.0);
-                    // Crisp vector L-branch connector aligned optically to sub-label centerline
-                    let (br, _) =
-                        ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
-                    let s = egui::Stroke::new(1.25_f32, p.border_strong);
-                    let x0 = br.left() + 2.0;
-                    let cy = br.center().y;
-                    ui.painter().line_segment(
-                        [egui::Pos2::new(x0, br.top() + 1.0), egui::Pos2::new(x0, cy)],
-                        s,
-                    );
-                    ui.painter().line_segment(
-                        [egui::Pos2::new(x0, cy), egui::Pos2::new(br.right(), cy)],
-                        s,
-                    );
-                    ui.label(
-                        RichText::new("悬浮窗呼吸灯效")
-                            .size(FONT_SM)
-                            .color(p.text_secondary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(style) = segmented_control(
-                            ui,
-                            "set_light_seg",
-                            self.cfg.floating_pill_light,
-                            &[
-                                (
-                                    PillLightStyle::Off,
-                                    "关闭",
-                                    Some("隐藏悬浮窗左侧呼吸灯，并降低后台刷新频率"),
-                                ),
-                                (PillLightStyle::Glow, "柔光", None),
-                                (PillLightStyle::Ripple, "波纹", None),
-                                (PillLightStyle::Orbit, "星轨", None),
-                                (PillLightStyle::Bars, "律动", None),
-                            ],
-                            Vec2::new(284.0, 27.0),
-                            FONT_XS,
-                            p,
-                        ) {
-                            self.cfg.floating_pill_light = style;
-                            save_config(&self.cfg);
-                        }
-                    });
+                sub_option_row(ui, "悬浮窗呼吸灯效", p, |ui| {
+                    if let Some(style) = segmented_control(
+                        ui,
+                        "set_light_seg",
+                        self.cfg.floating_pill_light,
+                        &[
+                            (
+                                PillLightStyle::Off,
+                                "关闭",
+                                Some("隐藏悬浮窗左侧呼吸灯，并降低后台刷新频率"),
+                            ),
+                            (PillLightStyle::Glow, "柔光", None),
+                            (PillLightStyle::Ripple, "波纹", None),
+                            (PillLightStyle::Orbit, "星轨", None),
+                            (PillLightStyle::Bars, "律动", None),
+                        ],
+                        Vec2::new(284.0, 27.0),
+                        FONT_XS,
+                        p,
+                    ) {
+                        self.cfg.floating_pill_light = style;
+                        save_config(&self.cfg);
+                    }
                 });
             }
 
@@ -451,38 +428,15 @@ impl GameAccelApp {
             });
 
             if self.cfg.auto_launch {
-                aligned_row(ui, 32.0, |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add_space(6.0);
-                    let (br, _) =
-                        ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
-                    let s = egui::Stroke::new(1.25_f32, p.border_strong);
-                    let x0 = br.left() + 2.0;
-                    let cy = br.center().y;
-                    ui.painter().line_segment(
-                        [egui::Pos2::new(x0, br.top() + 1.0), egui::Pos2::new(x0, cy)],
-                        s,
-                    );
-                    ui.painter().line_segment(
-                        [egui::Pos2::new(x0, cy), egui::Pos2::new(br.right(), cy)],
-                        s,
-                    );
-                    ui.label(
-                        RichText::new("自启时自动开启加速")
-                            .size(FONT_SM)
-                            .color(p.text_secondary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::pill_toggle(ui, &mut self.cfg.auto_connect_on_start, p).changed()
-                        {
-                            save_config(&self.cfg);
-                            self.show_toast(if self.cfg.auto_connect_on_start {
-                                "开机自启后将自动开启加速"
-                            } else {
-                                "已关闭自启后自动加速"
-                            });
-                        }
-                    });
+                sub_option_row(ui, "自启时自动开启加速", p, |ui| {
+                    if icons::pill_toggle(ui, &mut self.cfg.auto_connect_on_start, p).changed() {
+                        save_config(&self.cfg);
+                        self.show_toast(if self.cfg.auto_connect_on_start {
+                            "开机自启后将自动开启加速"
+                        } else {
+                            "已关闭自启后自动加速"
+                        });
+                    }
                 });
             }
 
@@ -709,6 +663,33 @@ impl GameAccelApp {
                 });
             });
     }
+}
+
+fn sub_option_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    p: ThemePalette,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    aligned_row(ui, 32.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_space(6.0);
+        // Crisp vector L-branch connector aligned optically to sub-label centerline
+        let (br, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
+        let s = egui::Stroke::new(1.25_f32, p.border_strong);
+        let x0 = br.left() + 2.0;
+        let cy = br.center().y;
+        ui.painter().line_segment(
+            [egui::Pos2::new(x0, br.top() + 1.0), egui::Pos2::new(x0, cy)],
+            s,
+        );
+        ui.painter().line_segment(
+            [egui::Pos2::new(x0, cy), egui::Pos2::new(br.right(), cy)],
+            s,
+        );
+        ui.label(RichText::new(label).size(FONT_SM).color(p.text_secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    });
 }
 
 fn listen_reachable_from_lan(addr: &str) -> bool {

@@ -5,6 +5,7 @@ mod admin;
 mod admin_actions;
 mod admin_view;
 mod autostart;
+mod events;
 mod icons;
 mod logger;
 #[cfg(any(target_os = "macos", test))]
