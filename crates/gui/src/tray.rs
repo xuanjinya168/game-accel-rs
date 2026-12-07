@@ -19,6 +19,7 @@ pub enum TrayCmd {
 
 pub struct TrayHandle {
     tray: TrayIcon,
+    #[cfg(not(target_os = "macos"))]
     use_panel: Arc<AtomicBool>,
     icon_idle: Icon,
     icon_connecting: Icon,
@@ -27,6 +28,7 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     /// Switch between floating popover panel and native OS tray menu without restarting.
+    #[cfg(not(target_os = "macos"))]
     pub fn set_style(&self, style: TrayStyle) {
         let is_panel = style == TrayStyle::Panel;
         self.use_panel.store(is_panel, Ordering::Relaxed);
@@ -90,6 +92,13 @@ pub(crate) enum PopupStage {
     VisibleArmed,
 }
 
+#[cfg_attr(
+    not(windows),
+    expect(
+        dead_code,
+        reason = "Only Win32 consumes the popup's physical pixel bounds"
+    )
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PopupRect {
     pub x: i32,
@@ -119,138 +128,132 @@ pub(crate) struct PopupRect {
 /// Idempotent and cheap: `GWL_STYLE`/`GWL_EXSTYLE` are read on every call and
 /// `SetWindowLongPtrW` + `SWP_FRAMECHANGED` are only issued when something actually
 /// differs, so this is safe to run once per frame.
+#[cfg(target_os = "windows")]
 pub(crate) fn strip_native_chrome(hwnd: isize) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::c_void;
+    use std::ffi::c_void;
 
-        if hwnd == 0 {
-            return;
-        }
-
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
-            fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
-            fn SetWindowPos(
-                hwnd: isize,
-                insert_after: isize,
-                x: i32,
-                y: i32,
-                cx: i32,
-                cy: i32,
-                flags: u32,
-            ) -> i32;
-        }
-        #[link(name = "dwmapi")]
-        unsafe extern "system" {
-            fn DwmSetWindowAttribute(
-                hwnd: *mut c_void,
-                dw_attribute: u32,
-                pv_attribute: *const c_void,
-                cb_attribute: u32,
-            ) -> i32;
-        }
-
-        const GWL_STYLE: i32 = -16;
-        const GWL_EXSTYLE: i32 = -20;
-
-        // `u32 as isize` zero-extends on 64-bit, matching what `GetWindowLongPtrW` returns
-        // (0x9600_0000, not 0xFFFF_FFFF_9600_0000). A sign-extended constant made the style
-        // never compare equal, so `SWP_FRAMECHANGED` fired every frame and the window flickered.
-        const WS_POPUP: isize = 0x8000_0000u32 as isize;
-        const WS_CLIPCHILDREN: isize = 0x0200_0000;
-        const WS_CLIPSIBLINGS: isize = 0x0400_0000;
-        const WS_CAPTION: isize = 0x00C0_0000;
-        const WS_BORDER: isize = 0x0080_0000;
-        const WS_SYSMENU: isize = 0x0008_0000;
-        const WS_THICKFRAME: isize = 0x0004_0000;
-        const WS_MINIMIZEBOX: isize = 0x0002_0000;
-        const WS_MAXIMIZEBOX: isize = 0x0001_0000;
-
-        const WS_EX_DLGMODALFRAME: isize = 0x0000_0001;
-        const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
-        const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
-        const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
-        const WS_EX_STATICEDGE: isize = 0x0002_0000;
-        const WS_EX_APPWINDOW: isize = 0x0004_0000;
-
-        const SWP_NOSIZE: u32 = 0x0001;
-        const SWP_NOMOVE: u32 = 0x0002;
-        const SWP_NOZORDER: u32 = 0x0004;
-        const SWP_NOACTIVATE: u32 = 0x0010;
-        const SWP_FRAMECHANGED: u32 = 0x0020;
-
-        const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
-
-        unsafe {
-            let mut changed = false;
-
-            let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let new_style = (cur_style
-                & !(WS_CAPTION
-                    | WS_BORDER
-                    | WS_SYSMENU
-                    | WS_THICKFRAME
-                    | WS_MINIMIZEBOX
-                    | WS_MAXIMIZEBOX))
-                | WS_POPUP
-                | WS_CLIPCHILDREN
-                | WS_CLIPSIBLINGS;
-            if new_style != cur_style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
-                changed = true;
-            }
-
-            // Keep whatever extended bits the caller already relies on (TOPMOST, LAYERED…),
-            // only normalise the frame-ish ones that can draw a border or a taskbar entry.
-            let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex = (cur_ex
-                & !(WS_EX_DLGMODALFRAME
-                    | WS_EX_WINDOWEDGE
-                    | WS_EX_CLIENTEDGE
-                    | WS_EX_STATICEDGE
-                    | WS_EX_APPWINDOW))
-                | WS_EX_TOOLWINDOW;
-            if new_ex != cur_ex {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
-                changed = true;
-            }
-
-            if changed {
-                // NOTE: do NOT set `DWMWA_NCRENDERING_POLICY = DISABLED` — that makes
-                // `DefWindowProc` fall back to painting a classic caption (title text + — □ ×)
-                // straight over the client area on every activation change.
-                let no_transitions: i32 = 1;
-                let _ = DwmSetWindowAttribute(
-                    hwnd as *mut c_void,
-                    DWMWA_TRANSITIONS_FORCEDISABLED,
-                    (&no_transitions as *const i32).cast::<c_void>(),
-                    std::mem::size_of::<i32>() as u32,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                crate::logger::log_line(
-                    "INFO",
-                    &format!(
-                        "已剥离窗口原生边框 (hwnd=0x{hwnd:X}, style 0x{cur_style:X} -> 0x{new_style:X})"
-                    ),
-                );
-            }
-        }
-        install_chromeless_subclass(hwnd);
+    if hwnd == 0 {
+        return;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = hwnd;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
     }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+
+    // `u32 as isize` zero-extends on 64-bit, matching what `GetWindowLongPtrW` returns
+    // (0x9600_0000, not 0xFFFF_FFFF_9600_0000). A sign-extended constant made the style
+    // never compare equal, so `SWP_FRAMECHANGED` fired every frame and the window flickered.
+    const WS_POPUP: isize = 0x8000_0000u32 as isize;
+    const WS_CLIPCHILDREN: isize = 0x0200_0000;
+    const WS_CLIPSIBLINGS: isize = 0x0400_0000;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_BORDER: isize = 0x0080_0000;
+    const WS_SYSMENU: isize = 0x0008_0000;
+    const WS_THICKFRAME: isize = 0x0004_0000;
+    const WS_MINIMIZEBOX: isize = 0x0002_0000;
+    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+
+    const WS_EX_DLGMODALFRAME: isize = 0x0000_0001;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
+    const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
+    const WS_EX_STATICEDGE: isize = 0x0002_0000;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+
+    unsafe {
+        let mut changed = false;
+
+        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let new_style = (cur_style
+            & !(WS_CAPTION
+                | WS_BORDER
+                | WS_SYSMENU
+                | WS_THICKFRAME
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX))
+            | WS_POPUP
+            | WS_CLIPCHILDREN
+            | WS_CLIPSIBLINGS;
+        if new_style != cur_style {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+            changed = true;
+        }
+
+        // Keep whatever extended bits the caller already relies on (TOPMOST, LAYERED…),
+        // only normalise the frame-ish ones that can draw a border or a taskbar entry.
+        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_ex = (cur_ex
+            & !(WS_EX_DLGMODALFRAME
+                | WS_EX_WINDOWEDGE
+                | WS_EX_CLIENTEDGE
+                | WS_EX_STATICEDGE
+                | WS_EX_APPWINDOW))
+            | WS_EX_TOOLWINDOW;
+        if new_ex != cur_ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+            changed = true;
+        }
+
+        if changed {
+            // NOTE: do NOT set `DWMWA_NCRENDERING_POLICY = DISABLED` — that makes
+            // `DefWindowProc` fall back to painting a classic caption (title text + — □ ×)
+            // straight over the client area on every activation change.
+            let no_transitions: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd as *mut c_void,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&no_transitions as *const i32).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            crate::logger::log_line(
+                "INFO",
+                &format!(
+                    "已剥离窗口原生边框 (hwnd=0x{hwnd:X}, style 0x{cur_style:X} -> 0x{new_style:X})"
+                ),
+            );
+        }
+    }
+    install_chromeless_subclass(hwnd);
 }
 
 /// Original window procedures of subclassed chromeless windows, keyed by HWND.
@@ -314,36 +317,30 @@ unsafe extern "system" fn chromeless_wndproc(
 }
 
 /// Install [`chromeless_wndproc`] on `hwnd` once (idempotent; must run on the owning thread).
+#[cfg(target_os = "windows")]
 fn install_chromeless_subclass(hwnd: isize) {
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
-            fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
-        }
-        const GWLP_WNDPROC: i32 = -4;
-        if hwnd == 0 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+    }
+    const GWLP_WNDPROC: i32 = -4;
+    if hwnd == 0 {
+        return;
+    }
+    let ours = chromeless_wndproc as *const () as isize;
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if cur == 0 || cur == ours {
             return;
         }
-        let ours = chromeless_wndproc as *const () as isize;
-        unsafe {
-            let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-            if cur == 0 || cur == ours {
+        {
+            let Ok(mut g) = CHROMELESS_ORIG_PROCS.lock() else {
                 return;
-            }
-            {
-                let Ok(mut g) = CHROMELESS_ORIG_PROCS.lock() else {
-                    return;
-                };
-                g.get_or_insert_with(Default::default).insert(hwnd, cur);
-            }
-            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ours);
+            };
+            g.get_or_insert_with(Default::default).insert(hwnd, cur);
         }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = hwnd;
+        let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ours);
     }
 }
 
@@ -676,44 +673,37 @@ pub(crate) fn find_own_window(title: &str) -> isize {
 
 /// Request Windows 11 native GPU anti-aliased rounded corners (`DWMWCP_ROUND`, 8px radius)
 /// or square corners (`DWMWCP_DONOTROUND`). Returns `true` on Windows 11 (`S_OK`), and
-/// `false` on Windows 10 or non-Windows platforms where callers should fall back.
+/// `false` on Windows 10 where callers should fall back.
+#[cfg(target_os = "windows")]
 pub(crate) fn apply_win11_rounded_corners_to(hwnd: isize, round: bool) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::c_void;
-        if hwnd == 0 {
-            return false;
-        }
-        #[link(name = "dwmapi")]
-        unsafe extern "system" {
-            fn DwmSetWindowAttribute(
-                hwnd: *mut c_void,
-                dw_attribute: u32,
-                pv_attribute: *const c_void,
-                cb_attribute: u32,
-            ) -> i32;
-        }
-        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-        const DWMWCP_DONOTROUND: u32 = 1;
-        const DWMWCP_ROUND: u32 = 2;
-        let pref: u32 = if round {
-            DWMWCP_ROUND
-        } else {
-            DWMWCP_DONOTROUND
-        };
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd as *mut c_void,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&pref as *const u32).cast::<c_void>(),
-                std::mem::size_of::<u32>() as u32,
-            ) == 0
-        }
+    use std::ffi::c_void;
+    if hwnd == 0 {
+        return false;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd, round);
-        false
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWCP_ROUND: u32 = 2;
+    let pref: u32 = if round {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as *mut c_void,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
     }
 }
 
@@ -1207,7 +1197,10 @@ where
     };
 
     let cleanup = Arc::new(force_quit_cleanup);
+    #[cfg(not(target_os = "macos"))]
     let panel_flag = use_panel.clone();
+    #[cfg(target_os = "macos")]
+    let panel_flag = use_panel;
 
     std::thread::spawn(move || {
         let menu_rx = MenuEvent::receiver();
@@ -1275,6 +1268,7 @@ where
 
     Some(TrayHandle {
         tray,
+        #[cfg(not(target_os = "macos"))]
         use_panel,
         icon_idle,
         icon_connecting,

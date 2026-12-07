@@ -38,15 +38,10 @@ pub fn is_recoverable_recv_error(err: &io::Error) -> bool {
         // WSAENETUNREACH, WSAEHOSTUNREACH, WSAETIMEDOUT (ICMP-driven, per-datagram).
         #[cfg(windows)]
         Some(10040 | 10052 | 10054 | 10061 | 10051 | 10065 | 10060) => true,
-        // `EHOSTUNREACH` / `ENETUNREACH` / `EMSGSIZE` arrive as per-datagram ICMP signals but have
-        // no stable `ErrorKind`, and their numbers are not portable: Linux uses 113/101/90 while
-        // the macOS (BSD) values are 65/51/40. Matching the Linux numbers on macOS made every such
-        // error abort the receive loop on the first occurrence.
-        // `ECONNREFUSED` is intentionally absent: it already maps to `ErrorKind::ConnectionRefused`.
-        #[cfg(target_os = "macos")]
-        Some(code) => matches!(code, 65 | 51 | 40),
-        #[cfg(all(unix, not(target_os = "macos")))]
-        Some(code) => matches!(code, 113 | 101 | 90),
+        // Unix: ECONNREFUSED / EHOSTUNREACH / ENETUNREACH / EMSGSIZE from `IP_RECVERR`-style
+        // ICMP error reporting are per-datagram too (errno values differ between Linux and macOS).
+        #[cfg(unix)]
+        Some(libc::ECONNREFUSED | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::EMSGSIZE) => true,
         _ => false,
     }
 }
@@ -289,18 +284,17 @@ mod tests {
                 10040
             )));
         }
-        // macOS (BSD) errno values, which differ from Linux and must stay recoverable.
-        #[cfg(target_os = "macos")]
-        for code in [65, 51, 40] {
-            assert!(
-                is_recoverable_recv_error(&io::Error::from_raw_os_error(code)),
-                "{code}"
-            );
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        for code in [113, 101, 90] {
-            assert!(
-                is_recoverable_recv_error(&io::Error::from_raw_os_error(code)),
+        // Unix per-datagram ICMP errnos (differ between Linux and macOS/BSD) must stay recoverable.
+        #[cfg(unix)]
+        for code in [
+            libc::ECONNREFUSED,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::EMSGSIZE,
+        ] {
+            assert_eq!(
+                RecvErrorTracker::new().on_err(&io::Error::from_raw_os_error(code)),
+                RecvErrorAction::Continue,
                 "{code}"
             );
         }

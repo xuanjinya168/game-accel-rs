@@ -64,7 +64,7 @@ pub(super) fn primary_service() -> Result<String> {
         // This key is a SystemConfiguration dictionary of network service attributes.
         let dictionary = unsafe { Dictionary::wrap_under_create_rule(value.cast()) };
         if let Some(service) = dictionary
-            .find(&CFString::new("PrimaryService"))
+            .find(CFString::new("PrimaryService"))
             .and_then(|service| service.downcast::<CFString>())
         {
             return Ok(service.to_string());
@@ -213,7 +213,7 @@ const PROXY_BYPASS_LIST: [&str; 8] = [
 fn merged_exceptions(before: &Dictionary) -> CFArray<CFString> {
     let mut entries: Vec<String> = Vec::new();
     if let Some(existing) = before
-        .find(&CFString::new("ExceptionsList"))
+        .find(CFString::new("ExceptionsList"))
         .and_then(|value| value.downcast::<CFArray>())
     {
         for ptr in existing.iter() {
@@ -394,12 +394,12 @@ impl State {
             Dictionary::wrap_under_get_rule(untyped.as_concrete_TypeRef())
         };
         let service = journal
-            .find(&CFString::new("service"))
+            .find(CFString::new("service"))
             .and_then(|value| value.downcast::<CFString>())
             .context("代理恢复记录缺少网络服务")?;
         let dictionary = |key: &str| -> Result<Dictionary> {
             let value = journal
-                .find(&CFString::new(key))
+                .find(CFString::new(key))
                 .and_then(|value| value.downcast::<CFDictionary>())
                 .context("代理恢复记录缺少设置")?;
             Ok(unsafe { Dictionary::wrap_under_get_rule(value.as_concrete_TypeRef()) })
@@ -472,7 +472,7 @@ mod tests {
         let applied = proxy_settings("127.0.0.1:1080".parse().unwrap(), &old);
         let installed = merge_proxy(&old, &old, &applied, false);
         let installed_list = installed
-            .find(&CFString::new("ExceptionsList"))
+            .find(CFString::new("ExceptionsList"))
             .and_then(|v| v.downcast::<CFArray>())
             .unwrap();
         let strings: Vec<String> = installed_list

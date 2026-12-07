@@ -1,5 +1,9 @@
-use anyhow::{Context, Result};
+#[cfg(target_os = "windows")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(target_os = "windows")]
 use std::process::Command;
+#[cfg(target_os = "windows")]
 use std::sync::{LazyLock, Mutex};
 
 #[cfg(target_os = "windows")]
@@ -8,11 +12,14 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(target_os = "windows")]
 const REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 /// Local/LAN destinations the OS should never send to the proxy. Covers all of
 /// 172.16.0.0/12 (172.16–172.31), not just 172.16.x.x.
+#[cfg(target_os = "windows")]
 const BYPASS_LIST: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;169.254.*;<local>";
 
+#[cfg(target_os = "windows")]
 #[derive(Debug, Clone)]
 struct PrevSysProxy {
     enabled: bool,
@@ -20,6 +27,7 @@ struct PrevSysProxy {
     override_list: Option<String>,
 }
 
+#[cfg(target_os = "windows")]
 static SAVED_PROXY: LazyLock<Mutex<Option<PrevSysProxy>>> = LazyLock::new(|| Mutex::new(None));
 
 #[cfg(target_os = "windows")]

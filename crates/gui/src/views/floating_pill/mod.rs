@@ -173,7 +173,11 @@ impl GameAccelApp {
         let viewport = egui::ViewportBuilder::default()
             .with_title(FLOATING_CARD_TITLE)
             .with_decorations(false)
-            .with_always_on_top()
+            .with_window_level(if !always_on_top || fs_hidden {
+                egui::WindowLevel::Normal
+            } else {
+                egui::WindowLevel::AlwaysOnTop
+            })
             .with_taskbar(false)
             .with_resizable(false)
             .with_inner_size([card_w, CARD_H])
@@ -358,7 +362,7 @@ impl GameAccelApp {
         // before the move and is stale (e.g. still the tucked position), so don't persist it.
         let mut moved_this_frame = false;
         if !fs_hidden {
-            if self.cfg.floating_pill_edge_hide {
+            if cfg!(target_os = "windows") && self.cfg.floating_pill_edge_hide {
                 let want_tuck = !is_hovered
                     && !is_dragging
                     && !self.floating_menu_open

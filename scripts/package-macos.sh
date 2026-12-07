@@ -125,6 +125,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>GameAccel</string>
     <key>CFBundleIdentifier</key><string>local.game-accel.GameAccel</string>
     <key>CFBundleExecutable</key><string>game-accel</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$marketing_version</string>
     <key>CFBundleVersion</key><string>$build_version</string>

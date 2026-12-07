@@ -36,6 +36,7 @@ struct Args {
     #[arg(long, default_value_t = true)]
     game_dup: bool,
 
+    /// Enable TUN mode. On macOS, start TUN from the GameAccel app to authorize it.
     #[arg(long, default_value_t = false)]
     tun: bool,
 

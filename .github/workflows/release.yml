@@ -83,7 +83,7 @@ jobs:
         run: |
           command -v shellcheck >/dev/null \
             || sudo apt-get install -y --no-install-recommends shellcheck
-          shellcheck scripts/install.sh scripts/gacl scripts/smoke-test.sh
+          shellcheck scripts/install.sh scripts/gacl scripts/smoke-test.sh scripts/package-macos.sh scripts/verify-macos-network.sh
 
   lint-windows:
     name: "Lint (clippy: client, GUI)"
@@ -239,11 +239,21 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: macos-arm64-release
-      - name: Test client and GUI
-        run: cargo test --locked --release -p client -p game-accel-gui
+      - name: Clippy on macOS
+        run: cargo clippy --locked --release --all-targets -p protocol -p client -p game-accel-gui -- -D warnings
+      - name: Test protocol and GUI
+        run: cargo test --locked --release -p protocol -p game-accel-gui
+      - name: Test client
+        run: |
+          # Two client tests have intermittently failed alongside other tests on macOS.
+          # Keep parallel coverage on main and PRs, isolate libtest cases when packaging.
+          if [[ "$IS_RELEASE" == true ]]; then export RUST_TEST_THREADS=1; fi
+          cargo test --locked --release -p client
       - name: Package and verify disk image
         if: env.IS_RELEASE == 'true'
         run: bash scripts/package-macos.sh

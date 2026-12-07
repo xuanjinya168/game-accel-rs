@@ -38,11 +38,8 @@ const TUN_NAME: &str = "GameAccel";
 const TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 2);
 #[cfg(target_os = "windows")]
 const TUN_GW: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 1);
-// Broadcast address of the TUN subnet, dropped as non-unicast. The macOS utun is
-// `198.18.1.1/30` (broadcast `.3`); reusing the Windows `10.0.88.255` there would drop a
-// legitimate LAN host while letting the real utun broadcast through.
-#[cfg(target_os = "macos")]
-const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(198, 18, 1, 3);
+// Broadcast address of the TUN subnet, dropped as non-unicast. On macOS this comes from
+// `macos_network::TUN_BROADCAST` (`198.18.1.1/30` -> `.3`).
 #[cfg(not(target_os = "macos"))]
 const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 255);
 #[cfg(not(target_os = "macos"))]
@@ -652,7 +649,11 @@ pub(crate) async fn run_tun_mode(
     let dev_in = dev.clone();
     let mut tun_to_stack = Some(tokio::spawn(async move {
         let mut buf = vec![0u8; 65_535];
-        let mut parser = TunIngressParser::new(TUN_BROADCAST);
+        #[cfg(target_os = "macos")]
+        let broadcast = crate::macos_network::TUN_BROADCAST;
+        #[cfg(not(target_os = "macos"))]
+        let broadcast = TUN_BROADCAST;
+        let mut parser = TunIngressParser::new(broadcast);
         let mut udp_dropped: u64 = 0;
         loop {
             match dev_in.recv(&mut buf).await {
