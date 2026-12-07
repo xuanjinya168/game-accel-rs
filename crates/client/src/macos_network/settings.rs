@@ -156,12 +156,12 @@ impl Preferences {
         Ok(Self(preferences))
     }
 
-    fn proxy_for_service(&self, service: &str) -> Result<Option<CFType>> {
-        let id = CFString::new(service);
+    fn proxy_for_service(&self, service_id: &str) -> Result<Option<CFType>> {
+        let id = CFString::new(service_id);
         let service = unsafe { SCNetworkServiceCopy(self.0.as_CFTypeRef(), id.as_CFTypeRef()) };
         if service.is_null() {
             tracing::debug!(
-                service,
+                service = service_id,
                 "macOS 系统代理：SCNetworkServiceCopy 未找到该网络服务"
             );
             return Ok(None);
@@ -171,7 +171,10 @@ impl Preferences {
         let protocol =
             unsafe { SCNetworkServiceCopyProtocol(service.as_CFTypeRef(), proxy.as_CFTypeRef()) };
         if protocol.is_null() {
-            tracing::debug!(service, "macOS 系统代理：该网络服务没有 Proxies 协议");
+            tracing::debug!(
+                service = service_id,
+                "macOS 系统代理：该网络服务没有 Proxies 协议"
+            );
             return Ok(None);
         }
         Ok(Some(owned(protocol, "当前 macOS 网络服务不支持系统代理")?))
