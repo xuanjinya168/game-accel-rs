@@ -165,7 +165,7 @@ flowchart TD
   domestic -->|Dual 且国内节点在线| secondary["Route::Secondary"]
 ```
 
-直连套接字在 `direct.rs`。TUN 的半默认路由会把所有流量吸进虚拟网卡，所以直连必须钉在物理网卡上：Windows 用 `IP_UNICAST_IF`，macOS 用 `IP_BOUND_IF` / `IPV6_BOUND_IF`。钉的是接口索引，不是事后再加一条条主机路由。节点服务器自己的地址要在装半默认路由之前钉到物理网关，否则节点流量会绕回 TUN。
+直连套接字在 `direct.rs`。TUN 的半默认路由会把所有流量吸进虚拟网卡，所以直连必须钉在物理网卡上：Windows 用 `IP_UNICAST_IF`，macOS 用 `IP_BOUND_IF` / `IPV6_BOUND_IF`。钉的是接口索引，不是事后再加一条条主机路由。节点服务器自己的地址要在装半默认路由之前钉到物理网关，否则节点流量会绕回 TUN。此外，TUN 活动期间 `tun_mode.rs` 会通过 `direct.rs` 登记进程级当前物理出口网卡索引（回环地址自动豁免），供 `probe_node_rtt` 延迟探测以及 TUN 态切模式/重拨时的 QUIC / Hysteria2 / AnyTLS 上游建连复用，避免绕回 TUN。
 
 ## 失败怎么分类
 
@@ -248,7 +248,7 @@ GUI 只调度和画界面。
 | `single_instance.rs` | 第二次启动只唤醒已有窗口。Windows 用会话互斥量加回环 TCP；macOS 用配置目录里的 Unix socket |
 | `macos_launch_guard.rs` | DMG、下载目录、App Translocation |
 | `updater.rs` | Windows 校验并启动安装包。macOS 只打开 Release 页面，因为 DMG 是 ad hoc 签名，不能静默安装 |
-| `theme.rs` | 颜色和字体。中文字体必须有多个候选路径，加载失败要打日志。egui 自带字体没有中文 |
+| `theme.rs` | 颜色和字体。中文字体与等宽字体必须有多个候选路径；加载前先经 `epaint` 校验解析、必需字形与有效墨水轮廓，并按当前系统字体度量自动校准 `y_offset_factor`（比例、等宽及等宽中文回退），加载失败要打日志 |
 
 配置和日志：
 
@@ -375,7 +375,7 @@ GUI 在画出窗口之前处理这些参数，它们不会打开界面：`--maco
 
 不要让 LaunchDaemon 直接执行用户目录里的 `.app`。升级后摘要不一致时要走安装/升级，而不是继续信任旧副本。
 
-无边框主窗口使用透明帧缓冲和透明清屏，圆角才生效。macOS 取消桌面悬浮窗和自定义托盘弹层，改为屏幕顶部原生菜单栏图标（`NSStatusItem`）加可选实时网速标题与原生下拉菜单（状态、连接开关、接管模式、分流模式、切换节点、显示主窗口、退出），避免自定义无边框弹窗丢失视口外点击或遮挡系统菜单栏。
+无边框主窗口使用透明帧缓冲和透明清屏，圆角才生效。macOS 取消桌面悬浮窗和自定义托盘弹层，改为屏幕顶部原生菜单栏图标（`NSStatusItem`）加可选实时网速标题与原生下拉菜单（状态、连接开关、接管模式、分流模式、切换节点、双节点模式下的国内出口、显示主窗口、退出），避免自定义无边框弹窗丢失视口外点击或遮挡系统菜单栏。
 
 从 DMG、下载目录或 AppTranslocation 临时路径启动时，`macos_launch_guard.rs` 会要求先移到 `/Applications`。这是 Gatekeeper 的隔离，不是网络故障。
 
