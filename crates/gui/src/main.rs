@@ -455,6 +455,7 @@ impl GameAccelApp {
             self.cfg.proxy_mode,
             self.cfg.route_mode,
             &self.cfg.active_node_id,
+            self.cfg.domestic_node_id.as_deref(),
             &self.cfg.nodes,
         );
         #[cfg(target_os = "macos")]

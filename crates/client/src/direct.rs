@@ -20,7 +20,71 @@ fn configure_direct_tcp(tcp: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&ka);
 }
 
-async fn connect_tcp_with_interface(
+static ACTIVE_TUN_PHYS_IF4: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "macos")]
+static ACTIVE_TUN_PHYS_IF6: AtomicU32 = AtomicU32::new(0);
+
+/// 记录当前活动 TUN 会话底层的物理出口网卡索引，供测速与切节点重拨绕开 TUN。
+pub(crate) fn set_active_tun_physical_interfaces(
+    v4: Option<u32>,
+    #[cfg(target_os = "macos")] v6: Option<u32>,
+) {
+    ACTIVE_TUN_PHYS_IF4.store(v4.unwrap_or(0), Ordering::Release);
+    #[cfg(target_os = "macos")]
+    ACTIVE_TUN_PHYS_IF6.store(v6.unwrap_or(0), Ordering::Release);
+}
+
+/// 清除当前活动 TUN 会话的物理出口网卡记录（TUN 路由撤销后调用）。
+pub(crate) fn clear_active_tun_physical_interfaces() {
+    ACTIVE_TUN_PHYS_IF4.store(0, Ordering::Release);
+    #[cfg(target_os = "macos")]
+    ACTIVE_TUN_PHYS_IF6.store(0, Ordering::Release);
+}
+
+/// 返回应绑定的活动物理出口网卡索引；回环地址或 TUN 未启用时返回 `None`。
+pub(crate) fn active_tun_physical_interface(addr: SocketAddr) -> Option<u32> {
+    if addr.ip().is_loopback() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if addr.is_ipv6() {
+        let idx = ACTIVE_TUN_PHYS_IF6.load(Ordering::Acquire);
+        if idx != 0 {
+            return Some(idx);
+        }
+    }
+    match ACTIVE_TUN_PHYS_IF4.load(Ordering::Acquire) {
+        0 => None,
+        idx => Some(idx),
+    }
+}
+
+/// 若当前存在活动 TUN，则将出站 UDP 套接字钉在物理网卡上，避免 QUIC 测速或重拨撞进低 MTU 的 TUN。
+pub(crate) fn pin_udp_socket_to_active_physical_if(
+    sock: &std::net::UdpSocket,
+    destination: SocketAddr,
+) {
+    let Some(idx) = active_tun_physical_interface(destination) else {
+        return;
+    };
+    let result = if destination.is_ipv4() {
+        pin_v4(sock, idx)
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            macos_pin(sock, true, idx)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+    };
+    if let Err(error) = result {
+        tracing::debug!(%destination, idx, %error, "绑定出站 UDP 到物理出口网卡失败");
+    }
+}
+
+async fn connect_tcp_raw_with_interface(
     addr: SocketAddr,
     interface: Option<u32>,
 ) -> io::Result<TcpStream> {
@@ -42,7 +106,19 @@ async fn connect_tcp_with_interface(
     {
         macos_pin(&sock, true, idx)?;
     }
-    let stream = sock.connect(addr).await?;
+    sock.connect(addr).await
+}
+
+/// 连接上游节点 TCP（用于 AnyTLS 建连与测速）：TUN 开启期间自动绕过虚拟网卡走物理出口。
+pub(crate) async fn connect_tcp_bypassing_tun(addr: SocketAddr) -> io::Result<TcpStream> {
+    connect_tcp_raw_with_interface(addr, active_tun_physical_interface(addr)).await
+}
+
+async fn connect_tcp_with_interface(
+    addr: SocketAddr,
+    interface: Option<u32>,
+) -> io::Result<TcpStream> {
+    let stream = connect_tcp_raw_with_interface(addr, interface).await?;
     configure_direct_tcp(&stream);
     Ok(stream)
 }
@@ -283,5 +359,31 @@ mod tests {
             .await
             .unwrap();
         assert!(s.nodelay().unwrap());
+    }
+
+    #[test]
+    fn active_tun_physical_interface_skips_loopback_and_clears_cleanly() {
+        set_active_tun_physical_interfaces(
+            Some(28),
+            #[cfg(target_os = "macos")]
+            Some(29),
+        );
+        assert_eq!(
+            active_tun_physical_interface("1.1.1.1:443".parse().unwrap()),
+            Some(28)
+        );
+        assert_eq!(
+            active_tun_physical_interface("127.0.0.1:443".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            active_tun_physical_interface("[::1]:443".parse().unwrap()),
+            None
+        );
+        clear_active_tun_physical_interfaces();
+        assert_eq!(
+            active_tun_physical_interface("1.1.1.1:443".parse().unwrap()),
+            None
+        );
     }
 }

@@ -26,6 +26,7 @@ pub enum TrayCmd {
     SwitchProxyMode(ProxyMode),
     SwitchRouteMode(RouteMode),
     SwitchNode(String),
+    SwitchDomesticNode(String),
     Quit,
 }
 
@@ -35,6 +36,7 @@ struct TrayMenuSnapshot {
     proxy_mode: ProxyMode,
     route_mode: RouteMode,
     active_node_id: String,
+    domestic_node_id: Option<String>,
     nodes: Vec<(String, String)>,
 }
 
@@ -45,12 +47,14 @@ impl TrayMenuSnapshot {
         proxy_mode: ProxyMode,
         route_mode: RouteMode,
         active_node_id: &str,
+        domestic_node_id: Option<&str>,
         nodes: &[NodeProfile],
     ) -> bool {
         self.state == state
             && self.proxy_mode == proxy_mode
             && self.route_mode == route_mode
             && self.active_node_id == active_node_id
+            && self.domestic_node_id.as_deref() == domestic_node_id
             && self.nodes.len() == nodes.len()
             && self
                 .nodes
@@ -64,6 +68,7 @@ impl TrayMenuSnapshot {
         proxy_mode: ProxyMode,
         route_mode: RouteMode,
         active_node_id: &str,
+        domestic_node_id: Option<&str>,
         nodes: &[NodeProfile],
     ) -> Self {
         Self {
@@ -71,6 +76,7 @@ impl TrayMenuSnapshot {
             proxy_mode,
             route_mode,
             active_node_id: active_node_id.to_string(),
+            domestic_node_id: domestic_node_id.map(ToOwned::to_owned),
             nodes: nodes
                 .iter()
                 .map(|n| (n.id.clone(), n.name.clone()))
@@ -140,17 +146,29 @@ impl TrayHandle {
         proxy_mode: ProxyMode,
         route_mode: RouteMode,
         active_node_id: &str,
+        domestic_node_id: Option<&str>,
         nodes: &[NodeProfile],
     ) {
-        if self
-            .last_menu
-            .as_ref()
-            .is_some_and(|prev| prev.matches(state, proxy_mode, route_mode, active_node_id, nodes))
-        {
+        if self.last_menu.as_ref().is_some_and(|prev| {
+            prev.matches(
+                state,
+                proxy_mode,
+                route_mode,
+                active_node_id,
+                domestic_node_id,
+                nodes,
+            )
+        }) {
             return;
         }
-        let snap =
-            TrayMenuSnapshot::from_state(state, proxy_mode, route_mode, active_node_id, nodes);
+        let snap = TrayMenuSnapshot::from_state(
+            state,
+            proxy_mode,
+            route_mode,
+            active_node_id,
+            domestic_node_id,
+            nodes,
+        );
         #[cfg(not(target_os = "macos"))]
         let apply_native = !self.use_panel.load(Ordering::Relaxed);
         #[cfg(target_os = "macos")]
@@ -211,7 +229,13 @@ fn parse_tray_menu_action(id: &str) -> Option<TrayCmd> {
         other => other
             .strip_prefix("node:")
             .filter(|node_id| !node_id.is_empty())
-            .map(|node_id| TrayCmd::SwitchNode(node_id.to_string())),
+            .map(|node_id| TrayCmd::SwitchNode(node_id.to_string()))
+            .or_else(|| {
+                other
+                    .strip_prefix("domestic:")
+                    .filter(|node_id| !node_id.is_empty())
+                    .map(|node_id| TrayCmd::SwitchDomesticNode(node_id.to_string()))
+            }),
     }
 }
 
@@ -291,6 +315,25 @@ fn build_native_menu(snapshot: Option<&TrayMenuSnapshot>) -> Menu {
             }
         }
         let _ = menu.append(&nodes_sub);
+
+        if snap.route_mode == RouteMode::Dual {
+            let domestic_sub = Submenu::new("国内出口", true);
+            if snap.nodes.is_empty() {
+                let _ = domestic_sub.append(&MenuItem::new("暂无节点", false, None));
+            } else {
+                for (id, name) in &snap.nodes {
+                    let _ = domestic_sub.append(&CheckMenuItem::with_id(
+                        format!("domestic:{id}"),
+                        name,
+                        true,
+                        snap.domestic_node_id.as_deref() == Some(id.as_str()),
+                        None,
+                    ));
+                }
+            }
+            let _ = menu.append(&domestic_sub);
+        }
+
         let _ = menu.append(&PredefinedMenuItem::separator());
     } else {
         let _ = menu.append(&MenuItem::with_id("toggle", "连接 / 断开加速", true, None));
@@ -664,6 +707,7 @@ mod tests {
             proxy_mode: ProxyMode::Tun,
             route_mode: RouteMode::Rule,
             active_node_id: "stale-id".to_string(),
+            domestic_node_id: None,
             nodes: vec![
                 ("hk-01".to_string(), "香港 01".to_string()),
                 ("jp-01".to_string(), "日本 01".to_string()),
@@ -671,6 +715,14 @@ mod tests {
         };
         assert_eq!(snap.effective_active_node_id(), Some("hk-01"));
         assert_eq!(snap.active_node_name(), Some("香港 01"));
+        assert!(!snap.matches(
+            ConnState::Connected,
+            ProxyMode::Tun,
+            RouteMode::Rule,
+            "stale-id",
+            Some("jp-01"),
+            &[],
+        ));
     }
 
     #[test]
@@ -692,7 +744,12 @@ mod tests {
             parse_tray_menu_action("node:hk-01"),
             Some(TrayCmd::SwitchNode("hk-01".to_string()))
         );
+        assert_eq!(
+            parse_tray_menu_action("domestic:cn-01"),
+            Some(TrayCmd::SwitchDomesticNode("cn-01".to_string()))
+        );
         assert_eq!(parse_tray_menu_action("node:"), None);
+        assert_eq!(parse_tray_menu_action("domestic:"), None);
         assert_eq!(parse_tray_menu_action("unknown"), None);
     }
 

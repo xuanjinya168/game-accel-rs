@@ -243,6 +243,9 @@ impl GameAccelApp {
                     TrayCmd::SwitchNode(node_id) => {
                         self.switch_active_node(node_id);
                     }
+                    TrayCmd::SwitchDomesticNode(node_id) => {
+                        self.switch_domestic_node(node_id);
+                    }
                     TrayCmd::Quit => {
                         self.stop_connect();
                         self.really_quit = true;

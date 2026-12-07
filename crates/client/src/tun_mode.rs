@@ -457,6 +457,7 @@ impl Drop for DialerIfGuard {
         self.0.dialer.set_interface(None);
         #[cfg(target_os = "macos")]
         self.0.dialer.set_ipv6_interface(None);
+        crate::direct::clear_active_tun_physical_interfaces();
     }
 }
 
@@ -593,7 +594,7 @@ pub(crate) async fn run_tun_mode(
     #[cfg(not(target_os = "macos"))]
     let phys_if = crate::direct::detect_physical_interface_v4().filter(|&idx| idx != if_index);
     #[cfg(target_os = "macos")]
-    let (dev, tun_mtu, phys_if, tun_name) = {
+    let (dev, tun_mtu, phys_if, phys_if6, tun_name) = {
         use std::os::fd::IntoRawFd;
         let prepared = prepared.context("macOS 网络助手未提供 TUN 设备")?;
         let dev = unsafe { tun_rs::AsyncDevice::from_fd(prepared.device.into_raw_fd()) }
@@ -607,9 +608,20 @@ pub(crate) async fn run_tun_mode(
             "macOS TUN：已接管网络助手提供的 utun 设备"
         );
         router.dialer.set_ipv6_interface(prepared.ipv6);
-        (dev, tun_mtu, Some(prepared.ipv4), prepared.name)
+        (
+            dev,
+            tun_mtu,
+            Some(prepared.ipv4),
+            prepared.ipv6,
+            prepared.name,
+        )
     };
     router.dialer.set_interface(phys_if);
+    crate::direct::set_active_tun_physical_interfaces(
+        phys_if,
+        #[cfg(target_os = "macos")]
+        phys_if6,
+    );
     let _dialer_guard = DialerIfGuard(router.clone());
 
     #[cfg(not(target_os = "macos"))]

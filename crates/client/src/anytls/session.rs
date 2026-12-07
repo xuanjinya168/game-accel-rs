@@ -234,10 +234,13 @@ impl AnyTlsSession {
         tls_timeout: Duration,
         auth_timeout: Duration,
     ) -> Result<Arc<Self>> {
-        let tcp = tokio::time::timeout(tcp_timeout, TcpStream::connect(server_addr))
-            .await
-            .with_context(|| format!("TCP 连接 {server_addr} 超时"))?
-            .with_context(|| format!("TCP 连接 {server_addr} 失败"))?;
+        let tcp = tokio::time::timeout(
+            tcp_timeout,
+            crate::direct::connect_tcp_bypassing_tun(server_addr),
+        )
+        .await
+        .with_context(|| format!("TCP 连接 {server_addr} 超时"))?
+        .with_context(|| format!("TCP 连接 {server_addr} 失败"))?;
         let _ = tcp.set_nodelay(true);
         configure_tcp_keepalive(&tcp);
 

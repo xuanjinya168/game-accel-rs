@@ -1062,11 +1062,14 @@ async fn exercise_udp_lanes(paced: bool) {
         let chunk = [0x5Au8; 1000];
         let mut sent = 0;
         let start = Instant::now();
-        let mut tick = tokio::time::interval(Duration::from_millis(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for i in 0..4000 {
             if paced && i % 8 == 0 {
-                tick.tick().await;
+                // 按墙钟目标时间节拍（约 4 MB/s，总时长 1 秒），
+                // 避免 Windows 默认 15.6ms 时钟粒度把 2ms interval 放大成 7.8 秒导致超时。
+                let target = start + Duration::from_millis((i as u64 / 8) * 2);
+                if let Some(wait) = target.checked_duration_since(Instant::now()) {
+                    tokio::time::sleep(wait).await;
+                }
             }
             assert_eq!(h3_srv.send_to(&chunk, peer).await.unwrap(), chunk.len());
             sent += 1;

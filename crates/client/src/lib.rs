@@ -831,17 +831,21 @@ async fn connect_upstream(
     // 只有故障转移到另一地址族的候选时才重建。
     let make_endpoints = |server: SocketAddr| -> Result<(Endpoint, Endpoint)> {
         let bind_addr = unspecified_bind_for(server);
+        let tcp_sock = bind_tuned_udp_socket(bind_addr, 8 * 1024 * 1024)?;
+        crate::direct::pin_udp_socket_to_active_physical_if(&tcp_sock, server);
         let mut tcp_ep = Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
-            bind_tuned_udp_socket(bind_addr, 8 * 1024 * 1024)?,
+            tcp_sock,
             Arc::new(quinn::TokioRuntime),
         )?;
         tcp_ep.set_default_client_config(tcp_config.clone());
+        let udp_sock = bind_tuned_udp_socket(bind_addr, 2 * 1024 * 1024)?;
+        crate::direct::pin_udp_socket_to_active_physical_if(&udp_sock, server);
         let mut udp_ep = Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
-            bind_tuned_udp_socket(bind_addr, 2 * 1024 * 1024)?,
+            udp_sock,
             Arc::new(quinn::TokioRuntime),
         )?;
         udp_ep.set_default_client_config(udp_config.clone());
@@ -1261,7 +1265,14 @@ pub async fn probe_node_rtt(
     race_candidates_within(&candidates, remaining, |server_addr| {
         let client_config = client_config.clone();
         async move {
-            let mut endpoint = Endpoint::client(unspecified_bind_for(server_addr))?;
+            let sock = std::net::UdpSocket::bind(unspecified_bind_for(server_addr))?;
+            crate::direct::pin_udp_socket_to_active_physical_if(&sock, server_addr);
+            let mut endpoint = Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                sock,
+                Arc::new(quinn::TokioRuntime),
+            )?;
             endpoint.set_default_client_config(client_config);
             let ep_guard = EndpointGuard(endpoint);
             let authed =

@@ -70,7 +70,7 @@ jobs:
       # Static guard for the two Win32 pitfalls recorded in
       # docs/troubleshooting/windows-popup-caption-flash.md. Pure Node, no dependencies.
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 24
 
