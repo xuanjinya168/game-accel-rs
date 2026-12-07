@@ -25,6 +25,17 @@ fn rotate_if_oversized(path: &std::path::Path) {
     }
 }
 
+fn open_log_append(path: &std::path::Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 fn append_formatted_line(level: &str, msg: &str) {
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = log_file_path();
@@ -32,7 +43,7 @@ fn append_formatted_line(level: &str, msg: &str) {
         let _ = fs::create_dir_all(parent);
     }
     rotate_if_oversized(&path);
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut file) = open_log_append(&path) {
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let _ = writeln!(file, "[{ts}] [{level}] {msg}");
         let _ = file.flush();
@@ -126,4 +137,30 @@ pub fn init_logger() {
 
 pub fn log_line(level: &str, msg: &str) {
     append_formatted_line(level, msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_if_oversized_moves_large_log_to_single_backup() {
+        let dir = std::env::temp_dir().join(format!("ga-gui-log-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        let old = dir.join("app.log.old");
+
+        fs::write(&path, vec![b'a'; 1024]).unwrap();
+        rotate_if_oversized(&path);
+        assert!(path.exists());
+        assert!(!old.exists());
+
+        fs::write(&path, vec![b'b'; (APP_LOG_ROTATE_BYTES + 1) as usize]).unwrap();
+        rotate_if_oversized(&path);
+        assert!(!path.exists());
+        assert_eq!(fs::metadata(&old).unwrap().len(), APP_LOG_ROTATE_BYTES + 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

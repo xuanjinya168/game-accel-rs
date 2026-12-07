@@ -227,6 +227,7 @@ CLI（`client/src/main.rs`）自己有一套退避：稳定跑满 60 秒就清�
 | `tun_mode.rs` / `tun_pkt.rs` | 虚拟网卡读写，IP/UDP 编解码 |
 | `netwatch.rs` | 源地址指纹和休眠检测 |
 | `macos_network/` | 见下文 |
+| `macos_helper_log.rs` | macOS 特权助手文件日志（写进 `/private/var/db/gameaccel-network/helper.log` 并按大小轮转与脱敏） |
 | `error.rs` | `ConnectError` |
 
 `server` 的 `main.rs` 只做 clap。监听、认证、NAT 和面板在 `lib.rs` 的 `run_server`。持久化在 `store.rs`，Full-Cone UDP 在 `nat.rs`，DNS 单飞在 `dns.rs`，未认证探测的伪装站在 `masquerade.rs`。管理面板的隧道内名字是 `panel.gacl.local`，TUN 侧地址 `198.18.0.1`。数据文件在 Unix 上收成 `0600`，里面有明文 token。
@@ -374,7 +375,7 @@ GUI 在画出窗口之前处理这些参数，它们不会打开界面：`--maco
 
 不要让 LaunchDaemon 直接执行用户目录里的 `.app`。升级后摘要不一致时要走安装/升级，而不是继续信任旧副本。
 
-无边框窗口（主窗口、托盘面板、悬浮球、右键菜单）使用透明帧缓冲和透明清屏，圆角才生效。macOS 托盘在屏幕顶部，弹窗要放在菜单栏下面，不要按 Windows 任务栏的方式从光标上方弹出。
+无边框主窗口使用透明帧缓冲和透明清屏，圆角才生效。macOS 取消桌面悬浮窗和自定义托盘弹层，改为屏幕顶部原生菜单栏图标（`NSStatusItem`）加可选实时网速标题与原生下拉菜单（状态、连接开关、接管模式、分流模式、切换节点、显示主窗口、退出），避免自定义无边框弹窗丢失视口外点击或遮挡系统菜单栏。
 
 从 DMG、下载目录或 AppTranslocation 临时路径启动时，`macos_launch_guard.rs` 会要求先移到 `/Applications`。这是 Gatekeeper 的隔离，不是网络故障。
 

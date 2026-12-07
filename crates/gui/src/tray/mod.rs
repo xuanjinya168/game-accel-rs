@@ -21,6 +21,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 pub enum TrayCmd {
     Show,
     ToggleConnect,
+    #[cfg(not(target_os = "macos"))]
     TogglePopover(f64, f64),
     SwitchProxyMode(ProxyMode),
     SwitchRouteMode(RouteMode),
@@ -75,6 +76,14 @@ impl TrayMenuSnapshot {
                 .map(|n| (n.id.clone(), n.name.clone()))
                 .collect(),
         }
+    }
+
+    fn effective_active_node_id(&self) -> Option<&str> {
+        self.nodes
+            .iter()
+            .find(|(id, _)| id == &self.active_node_id)
+            .or_else(|| self.nodes.first())
+            .map(|(id, _)| id.as_str())
     }
 
     fn active_node_name(&self) -> Option<&str> {
@@ -167,7 +176,7 @@ impl TrayHandle {
 
 #[cfg(any(target_os = "macos", test))]
 fn compact_rate(bps: f64) -> String {
-    let bps = bps.max(0.0);
+    let bps = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     if bps < KB {
@@ -218,13 +227,19 @@ fn build_native_menu(snapshot: Option<&TrayMenuSnapshot>) -> Menu {
                 None => "状态：已连接".to_string(),
             },
         };
-        let toggle_label = match snap.state {
-            ConnState::Disconnected => "开启加速",
-            ConnState::Connecting => "取消连接",
-            ConnState::Connected => "断开加速",
+        let (toggle_label, toggle_enabled) = match snap.state {
+            ConnState::Disconnected if snap.nodes.is_empty() => ("开启加速（请先添加节点）", false),
+            ConnState::Disconnected => ("开启加速", true),
+            ConnState::Connecting => ("取消连接", true),
+            ConnState::Connected => ("断开加速", true),
         };
         let _ = menu.append(&MenuItem::new(status_label, false, None));
-        let _ = menu.append(&MenuItem::with_id("toggle", toggle_label, true, None));
+        let _ = menu.append(&MenuItem::with_id(
+            "toggle",
+            toggle_label,
+            toggle_enabled,
+            None,
+        ));
         let _ = menu.append(&PredefinedMenuItem::separator());
 
         let proxy_sub = Submenu::new("接管模式", true);
@@ -244,15 +259,15 @@ fn build_native_menu(snapshot: Option<&TrayMenuSnapshot>) -> Menu {
         let _ = menu.append(&proxy_sub);
 
         let route_sub = Submenu::new("分流模式", true);
-        for (id, label, mode) in [
-            ("route:rule", "智能分流", RouteMode::Rule),
-            ("route:dual", "双节点分流", RouteMode::Dual),
-            ("route:global", "全局代理", RouteMode::Global),
-            ("route:direct", "全部直连", RouteMode::Direct),
+        for (id, mode) in [
+            ("route:rule", RouteMode::Rule),
+            ("route:dual", RouteMode::Dual),
+            ("route:global", RouteMode::Global),
+            ("route:direct", RouteMode::Direct),
         ] {
             let _ = route_sub.append(&CheckMenuItem::with_id(
                 id,
-                label,
+                mode.label(),
                 true,
                 snap.route_mode == mode,
                 None,
@@ -264,12 +279,13 @@ fn build_native_menu(snapshot: Option<&TrayMenuSnapshot>) -> Menu {
         if snap.nodes.is_empty() {
             let _ = nodes_sub.append(&MenuItem::new("暂无节点", false, None));
         } else {
+            let active_id = snap.effective_active_node_id();
             for (id, name) in &snap.nodes {
                 let _ = nodes_sub.append(&CheckMenuItem::with_id(
                     format!("node:{id}"),
                     name,
                     true,
-                    *id == snap.active_node_id,
+                    active_id == Some(id.as_str()),
                     None,
                 ));
             }
@@ -413,7 +429,7 @@ pub fn wake_window(ctx: &egui::Context) {
     ctx.request_repaint_of(ViewportId::ROOT);
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn clamp_top_bar_popover(
     cursor_x: f32,
     cursor_y: f32,
@@ -441,7 +457,8 @@ fn clamp_top_bar_popover(
 }
 
 /// 把物理光标坐标 `(px, py)` 转成逻辑坐标，并夹在当前显示器的工作区里，
-/// 这样弹层不会溢出屏幕。
+/// 这样弹层不会溢出屏幕（macOS 使用原生顶部菜单栏，不打开自定义托盘弹层）。
+#[cfg(not(target_os = "macos"))]
 pub fn clamp_popover_position(
     px: f64,
     py: f64,
@@ -450,31 +467,22 @@ pub fn clamp_popover_position(
     ppp: f32,
     monitor_size: Option<egui::Vec2>,
 ) -> Pos2 {
+    let _ = monitor_size;
     let ppp = ppp.max(1.0);
     let cursor_x = px as f32 / ppp;
     let cursor_y = py as f32 / ppp;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "windows")]
+    if let Some(pos) =
+        win32::clamp_popover_to_monitor(px, py, cursor_x, cursor_y, pop_w, pop_h, ppp)
     {
-        clamp_top_bar_popover(cursor_x, cursor_y, pop_w, pop_h, monitor_size)
+        return pos;
     }
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = monitor_size;
-
-        #[cfg(target_os = "windows")]
-        if let Some(pos) =
-            win32::clamp_popover_to_monitor(px, py, cursor_x, cursor_y, pop_w, pop_h, ppp)
-        {
-            return pos;
-        }
-
-        Pos2::new(
-            (cursor_x - pop_w * 0.5).max(12.0),
-            (cursor_y - pop_h - 10.0).max(12.0),
-        )
-    }
+    Pos2::new(
+        (cursor_x - pop_w * 0.5).max(12.0),
+        (cursor_y - pop_h - 10.0).max(12.0),
+    )
 }
 
 pub fn init_tray<F, Q>(
@@ -507,6 +515,7 @@ where
     let _ = initial_style;
     #[cfg(target_os = "macos")]
     let builder = TrayIconBuilder::new()
+        .with_autosave_name("local.game-accel.status-item")
         .with_tooltip("GameAccel - 待机就绪")
         .with_icon(icon_idle.clone())
         .with_menu(Box::new(build_native_menu(None)))
@@ -628,14 +637,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        ProxyMode, RouteMode, TrayCmd, clamp_top_bar_popover, format_menubar_speed,
-        parse_tray_menu_action,
+        ConnState, ProxyMode, RouteMode, TrayCmd, TrayMenuSnapshot, clamp_top_bar_popover,
+        format_menubar_speed, parse_tray_menu_action,
     };
     use eframe::egui::Vec2;
 
     #[test]
     fn formats_compact_menubar_speed() {
         assert_eq!(format_menubar_speed(0.0, 512.0), "↑0K ↓0K");
+        assert_eq!(format_menubar_speed(-50.0, f64::NAN), "↑0K ↓0K");
+        assert_eq!(format_menubar_speed(f64::INFINITY, 1024.0), "↑0K ↓1K");
         assert_eq!(
             format_menubar_speed(12.0 * 1024.0, 1.45 * 1024.0 * 1024.0),
             "↑12K ↓1.4M"
@@ -644,6 +655,22 @@ mod tests {
             format_menubar_speed(15.2 * 1024.0 * 1024.0, 128.0 * 1024.0 * 1024.0),
             "↑15M ↓128M"
         );
+    }
+
+    #[test]
+    fn tray_menu_snapshot_falls_back_to_first_node_when_active_id_missing() {
+        let snap = TrayMenuSnapshot {
+            state: ConnState::Connected,
+            proxy_mode: ProxyMode::Tun,
+            route_mode: RouteMode::Rule,
+            active_node_id: "stale-id".to_string(),
+            nodes: vec![
+                ("hk-01".to_string(), "香港 01".to_string()),
+                ("jp-01".to_string(), "日本 01".to_string()),
+            ],
+        };
+        assert_eq!(snap.effective_active_node_id(), Some("hk-01"));
+        assert_eq!(snap.active_node_name(), Some("香港 01"));
     }
 
     #[test]

@@ -211,6 +211,7 @@ impl GameAccelApp {
                         ConnState::Disconnected => self.start_connect(),
                         ConnState::Connecting | ConnState::Connected => self.stop_connect(),
                     },
+                    #[cfg(not(target_os = "macos"))]
                     TrayCmd::TogglePopover(px, py) => {
                         if self.tray_popover_open {
                             self.close_tray_popover();
