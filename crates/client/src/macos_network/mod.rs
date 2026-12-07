@@ -793,22 +793,21 @@ impl Tun {
             {
                 continue;
             }
-            if let Some(gateway) = get_field(&info, "gateway:") {
-                if gateway
+            if let Some(gateway) = get_field(&info, "gateway:")
+                && gateway
                     .split('%')
                     .next()
                     .is_some_and(|ip| ip.parse::<IpAddr>().is_ok())
-                {
-                    nodes.add(
-                        &mut pinned,
-                        PinnedRoute {
-                            destination: server,
-                            gateway: gateway.to_owned(),
-                            interface: interface.to_owned(),
-                            scoped_half: false,
-                        },
-                    )?;
-                }
+            {
+                nodes.add(
+                    &mut pinned,
+                    PinnedRoute {
+                        destination: server,
+                        gateway: gateway.to_owned(),
+                        interface: interface.to_owned(),
+                        scoped_half: false,
+                    },
+                )?;
             }
         }
         let device = tun_rs::DeviceBuilder::new()

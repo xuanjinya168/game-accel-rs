@@ -30,7 +30,7 @@ pub(super) fn default_card_pos(ppp: f32, card_w: f32) -> Pos2 {
 
 /// Pure geometry: place a `(menu_w, menu_h)` popup strictly outside `card` `(x, y, w, h)`
 /// with `gap` spacing, clamped inside `work` `(left, top, right, bottom)` inset by `margin`.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn place_menu_outside_card(
     card: [i32; 4],
     menu_size: [i32; 2],
@@ -90,6 +90,7 @@ pub(super) fn compute_card_menu_pos(
     card_vppp: f32,
     card_w: f32,
     fallback_outer: Option<egui::Rect>,
+    zoom: f32,
 ) -> (Pos2, Option<[i32; 2]>) {
     let ppp = card_vppp.max(1.0);
     #[cfg(not(target_os = "windows"))]
@@ -112,6 +113,31 @@ pub(super) fn compute_card_menu_pos(
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    let _ = zoom;
+    #[cfg(target_os = "macos")]
+    if let Some(outer) = fallback_outer
+        && let Some((work, _)) = crate::tray::macos_work_area(zoom, None)
+    {
+        let [x, y] = place_menu_outside_card(
+            [
+                outer.left() as i32,
+                outer.top() as i32,
+                outer.width() as i32,
+                outer.height() as i32,
+            ],
+            [MENU_W as i32, MENU_H as i32],
+            [
+                work.left() as i32,
+                work.top() as i32,
+                work.right() as i32,
+                work.bottom() as i32,
+            ],
+            8,
+            8,
+        );
+        return (Pos2::new(x as f32, y as f32), None);
+    }
     if let Some(outer) = fallback_outer {
         let x = (outer.center().x - MENU_W * 0.5).max(12.0);
         let y = if outer.top() > MENU_H + 20.0 {

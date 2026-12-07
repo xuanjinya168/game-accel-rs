@@ -25,7 +25,12 @@ const CARD_H: f32 = 44.0;
 const CARD_RADIUS: f32 = 8.0;
 
 const MENU_W: f32 = 166.0;
-const MENU_H: f32 = 236.0;
+// Windows has two additional 28-point auto-hide rows with 2-point spacing.
+const MENU_H: f32 = if cfg!(target_os = "windows") {
+    236.0
+} else {
+    176.0
+};
 const MENU_RADIUS: f32 = 8.0;
 
 /// Repaint interval for the floating card's breathing LED animation (~20fps).
@@ -420,7 +425,8 @@ impl GameAccelApp {
         }
 
         if let Some((card_vppp, card_outer)) = open_menu {
-            let (logical_pos, phys_pos) = compute_card_menu_pos(card_vppp, card_w, card_outer);
+            let (logical_pos, phys_pos) =
+                compute_card_menu_pos(card_vppp, card_w, card_outer, ctx.zoom_factor());
             self.floating_menu_pos = logical_pos;
             self.floating_menu_phys_pos = phys_pos;
             self.floating_menu_ever_focused = false;
