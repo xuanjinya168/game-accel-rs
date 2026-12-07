@@ -213,7 +213,7 @@ const PROXY_BYPASS_LIST: [&str; 8] = [
 fn merged_exceptions(before: &Dictionary) -> CFArray<CFString> {
     let mut entries: Vec<String> = Vec::new();
     if let Some(existing) = before
-        .find(&CFString::new("ExceptionsList"))
+        .find(CFString::new("ExceptionsList"))
         .and_then(|value| value.downcast::<CFArray>())
     {
         for ptr in existing.iter() {
