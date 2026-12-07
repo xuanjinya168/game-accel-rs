@@ -32,7 +32,7 @@ impl NodeProtocol {
         }
     }
 
-    /// Whether this protocol uses a TCP-based outer transport rather than QUIC/UDP.
+    /// 这个协议的外层传输是不是基于 TCP，而不是 QUIC/UDP。
     pub fn is_tcp(self) -> bool {
         matches!(self, Self::AnyTls)
     }
@@ -51,7 +51,7 @@ pub struct NodeProfile {
     pub game_dup: bool,
     #[serde(default)]
     pub insecure: bool,
-    /// Optional Brutal congestion-control rate cap in Mbps for the TCP lane (0 = BBR default).
+    /// TCP 车道可选的 Brutal 拥塞控制速率上限，单位 Mbps（0 表示默认 BBR）。
     #[serde(default)]
     pub brutal_mbps: u32,
     #[serde(default)]
@@ -75,7 +75,7 @@ pub struct SubscriptionPayload {
 }
 
 impl NodeProfile {
-    /// Encode node into a shareable `gacl://`, `hysteria2://`, or `anytls://` URI.
+    /// 把节点编成可分享的 `gacl://`、`hysteria2://` 或 `anytls://` URI。
     pub fn to_share_uri(&self) -> String {
         let insecure = if self.insecure { "1" } else { "0" };
         let name_enc = percent_encode(&self.name);
@@ -109,7 +109,7 @@ impl NodeProfile {
         }
     }
 
-    /// Parse a `gacl://`, `hysteria2://`, `hy2://`, or `anytls://` share URI into a `NodeProfile`.
+    /// 把 `gacl://`、`hysteria2://`、`hy2://` 或 `anytls://` 分享 URI 解析成 `NodeProfile`。
     pub fn from_share_uri(raw: &str) -> Result<Self> {
         let s = raw.trim();
         let (protocol, rest) = if let Some(r) = strip_scheme_ci(s, SHARE_SCHEME) {
@@ -133,9 +133,9 @@ impl NodeProfile {
             Some((a, b)) => (a, Some(b)),
             None => (before_hash, None),
         };
-        // Standard Hysteria2 / AnyTLS URIs often include a trailing '/' before '?':
-        // `hysteria2://pass@host:443/?sni=example.com&insecure=0#Name`
-        // `anytls://pass@host:443/?sni=example.com&insecure=0#Name`
+        // 标准 Hysteria2 / AnyTLS URI 常在 `?` 前带一个结尾的 `/`，例如：
+        // 例：`hysteria2://pass@host:443/?sni=example.com&insecure=0#Name`
+        // 例：`anytls://pass@host:443/?sni=example.com&insecure=0#Name`
         let authority = authority_raw.trim_end_matches('/');
 
         let (token_raw, server_raw) = authority
@@ -147,7 +147,7 @@ impl NodeProfile {
         if token.is_empty() || server.is_empty() {
             bail!("链接中的 token 或服务器地址无效");
         }
-        // Default Hysteria2 / AnyTLS port to 443 when omitted (e.g. `anytls://pw@example.com?sni=...`)
+        // 省略端口时，Hysteria2 / AnyTLS 默认用 443（例如 `anytls://pw@example.com?sni=...`）
         let has_port = if server.starts_with('[') {
             server.contains("]:")
         } else {
@@ -249,8 +249,8 @@ fn is_supported_share_line(line: &str) -> bool {
         || strip_scheme_ci(line, ANYTLS_SCHEME).is_some()
 }
 
-/// Parse one or more `gacl://` / `hysteria2://` / `hy2://` / `anytls://` links (newline-separated)
-/// OR a JSON `SubscriptionPayload` / `Vec<NodeProfile>`.
+/// 解析一条或多条 `gacl://` / `hysteria2://` / `hy2://` / `anytls://` 链接（换行分隔），
+/// 或者一份 JSON 的 `SubscriptionPayload` / `Vec<NodeProfile>`。
 pub fn parse_import_text(text: &str) -> Result<Vec<NodeProfile>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -379,14 +379,14 @@ mod tests {
         let reparsed = NodeProfile::from_share_uri(&exported).unwrap();
         assert_eq!(reparsed, parsed);
 
-        // Short hy2:// scheme with default port 443
+        // 短的 hy2:// 方案，默认端口 443
         let short = NodeProfile::from_share_uri("hy2://pw@example.com?insecure=1#Short").unwrap();
         assert_eq!(short.protocol, NodeProtocol::Hysteria2);
         assert_eq!(short.server, "example.com:443");
         assert_eq!(short.sni, "example.com");
         assert!(short.insecure);
 
-        // Mixed import text
+        // 混合导入文本
         let mixed = format!("{hy2_uri}\ngacl://tok@1.2.3.4:443?sni=a.com&dup=1#GACL\n");
         let list = parse_import_text(&mixed).unwrap();
         assert_eq!(list.len(), 2);
@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(list[1].protocol, NodeProtocol::Gacl);
         assert_ne!(list[0].id, list[1].id);
 
-        // Unsupported obfs parameter returns a clear error
+        // 不支持的 obfs 参数要返回明确错误
         assert!(
             NodeProfile::from_share_uri(
                 "hysteria2://pw@example.com:443/?obfs=salamander&obfs-password=abc"
@@ -423,7 +423,7 @@ mod tests {
         assert!(!exported.contains("dup="));
         assert_eq!(NodeProfile::from_share_uri(&exported).unwrap(), parsed);
 
-        // Default port 443 + Shadowrocket/Clash aliases (`allow-insecure`, `fp`)
+        // 默认端口 443，外加 Shadowrocket/Clash 别名（`allow-insecure`、`fp`）
         let compat = NodeProfile::from_share_uri(
             "anytls://pw@example.com?sni=real.example.com&allow-insecure=1&fp=chrome#Compat",
         )
@@ -433,7 +433,7 @@ mod tests {
         assert_eq!(compat.sni, "real.example.com");
         assert!(compat.insecure);
 
-        // Mixed import across all 3 protocols produces distinct IDs
+        // 三种协议混在一次导入里，各自得到不同的 ID
         let mixed = format!(
             "{uri}\nhysteria2://secret-pw@edge.example.com:443/?sni=edge.example.com#HY2\ngacl://secret-pw@edge.example.com:443?sni=edge.example.com#GACL\n"
         );

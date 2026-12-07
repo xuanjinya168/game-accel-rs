@@ -12,63 +12,63 @@ use tracing::warn;
     about = "All-in-one QUIC/UDP + AnyTLS/TCP game accelerator & built-in Web Admin Panel"
 )]
 struct Args {
-    /// QUIC UDP listen address
+    /// QUIC UDP 监听地址
     #[arg(short, long, default_value = "0.0.0.0:8443")]
     listen: SocketAddr,
 
-    /// Optional AnyTLS TCP/TLS listen address (e.g. "0.0.0.0:443" or "0.0.0.0:8444"; "none" to disable)
+    /// 可选的 AnyTLS TCP/TLS 监听地址（例如 "0.0.0.0:443" 或 "0.0.0.0:8444"；"none" 表示关闭）
     #[arg(long, default_value = "none")]
     tcp_listen: String,
 
-    /// Optional L7 TCP fallback backend (e.g. "127.0.0.1:8080" for local Nginx) for non-AnyTLS HTTPS requests
+    /// 可选的七层 TCP 回退后端（例如本地 Nginx 的 "127.0.0.1:8080"），给非 AnyTLS 的 HTTPS 请求用
     #[arg(long)]
     tcp_fallback: Option<SocketAddr>,
 
-    /// Built-in Web Admin Panel TCP listen address (default loopback-only; use "none" to disable)
+    /// 内置 Web 管理面板的 TCP 监听地址（默认只听回环；"none" 表示关闭）
     #[arg(long, default_value = "127.0.0.1:9090")]
     panel_listen: String,
 
-    /// Persistent panel & multi-link state JSON file
+    /// 持久化面板和多链接状态的 JSON 文件
     #[arg(long, default_value = "/etc/game-accel/data.json")]
     data_file: PathBuf,
 
-    /// Initial link token, only used when data-file does not exist yet (random if omitted).
-    /// Prefer the `GACL_TOKEN` env var (e.g. via a 0600 systemd `EnvironmentFile`):
-    /// command-line arguments are visible to every local user through `ps`.
+    /// 初始链接令牌，只在数据文件还不存在时使用（省略则随机）。
+    /// 优先用 `GACL_TOKEN` 环境变量（例如通过 0600 的 systemd `EnvironmentFile`）：
+    /// 命令行参数对每个本地用户都能通过 `ps` 看见。
     #[arg(short, long, env = "GACL_TOKEN", hide_env_values = true)]
     token: Option<String>,
 
-    /// Initial Web Panel admin password, only used when data-file does not exist yet
-    /// (random if omitted). Prefer the `GACL_PANEL_PASS` env var for the same reason.
+    /// 初始 Web 面板管理员密码，只在数据文件还不存在时使用
+    /// （省略则随机）。出于同样的原因，优先用 `GACL_PANEL_PASS` 环境变量。
     #[arg(long, env = "GACL_PANEL_PASS", hide_env_values = true)]
     panel_pass: Option<String>,
 
-    /// Public IP or domain embedded into generated gacl:// links
+    /// 写进生成的 gacl:// 链接里的公网 IP 或域名
     #[arg(long, default_value = "127.0.0.1")]
     public_host: String,
 
-    /// TLS SNI domain embedded into generated gacl:// links
+    /// 写进生成的 gacl:// 链接里的 TLS SNI 域名
     #[arg(long, default_value = "localhost")]
     sni: String,
 
-    /// Path to PEM certificate chain (fullchain.pem)
+    /// PEM 证书链路径（fullchain.pem）
     #[arg(long)]
     cert: Option<PathBuf>,
 
-    /// Path to PEM private key (privkey.pem)
+    /// PEM 私钥路径（privkey.pem）
     #[arg(long)]
     key: Option<PathBuf>,
 
-    /// Self-signed cert SAN domain when --cert/--key are omitted
+    /// 省略 --cert 和 --key 时，自签证书的 SAN 域名
     #[arg(long, default_value = "localhost")]
     dev_domain: String,
 
-    /// Optional static web root directory served over HTTP/3 to unauthenticated probes/browsers
+    /// 可选的静态网站根目录，经 HTTP/3 提供给未认证的探测和浏览器
     #[arg(long)]
     masquerade_dir: Option<PathBuf>,
 
-    /// Optional Brutal congestion-control target rate in Mbps for dedicated TCP QUIC lanes (0 = BBR default).
-    /// Any datagram-capable UDP lane (game UDP + proxied HTTP/3) is permanently pinned to BBR.
+    /// 专用 TCP QUIC 车道可选的 Brutal 拥塞控制目标速率，单位 Mbps（0 表示默认 BBR）。
+    /// 任何能发数据报的 UDP 车道（游戏 UDP 加被代理的 HTTP/3）都永久钉在 BBR 上。
     #[arg(long, default_value_t = 0)]
     brutal_mbps: u32,
 }

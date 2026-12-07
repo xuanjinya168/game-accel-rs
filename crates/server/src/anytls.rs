@@ -1,9 +1,7 @@
-//! Native AnyTLS v2 server listener sharing the same TLS certificate, user tokens,
-//! traffic counters, quota/expiry kicks, access logs, and tunnel-only Web Admin Panel
-//! as the QUIC (`gacl://` + `hysteria2://`) listener.
-//!
-//! Non-AnyTLS connections (browsers, active probes) are seamlessly forwarded to
-//! `--tcp-fallback` (e.g., local Nginx static blog) or served directly from `--masquerade-dir`.
+//! 原生 AnyTLS v2 服务端监听。和 QUIC（`gacl://` 加 `hysteria2://`）监听共用同一份
+//! TLS 证书、用户令牌、流量计数、配额和到期踢人、访问日志，以及只走隧道的 Web 管理面板。
+//! 非 AnyTLS 连接（浏览器、主动探测）会无缝转到 `--tcp-fallback`
+//!（例如本地 Nginx 静态博客），或直接由 `--masquerade-dir` 提供。
 
 use crate::dns;
 use crate::masquerade::serve_masquerade_h1;
@@ -49,23 +47,22 @@ const SERVER_TX_QUEUE: usize = 256;
 const SERVER_WRITE_BATCH_BYTES: usize = 64 * 1024;
 const SERVER_WRITE_BATCH_MAX_CMDS: usize = 32;
 const STREAM_RX_QUEUE: usize = 128;
-/// Total head-of-line budget ONE datagram (UoT) stream may cost the shared session reader
-/// while its queue stays saturated, so a UoT flow stuck on DNS / UDP (or a consumer that
-/// frees a slot just before each timeout) never keeps delaying the other game flows or
-/// heartbeat frames multiplexed on the same TLS session.
+/// 一条数据报（UoT）流在队列持续饱和时，最多能让共享会话读端付出的队头预算。
+/// 这样卡在 DNS 或 UDP 上的 UoT 流（或每次超时前刚好腾出一个槽的消费者）
+/// 不会一直拖住同一条 TLS 会话上复用的其他游戏流或心跳帧。
 const SLOW_UOT_STREAM_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Per-stream registry entry of a server AnyTLS session.
+/// 服务端 AnyTLS 会话里，按流登记的一项。
 #[derive(Clone)]
 struct ServerStreamSlot {
     tx: mpsc::Sender<Bytes>,
-    /// Set once the stream turns out to be UoT (datagram semantics): such a stream is evicted
-    /// instead of applying head-of-line backpressure to the whole session. Plain TCP streams
-    /// keep classic backpressure (dropping bytes there would corrupt the byte stream).
+    /// 一旦确认这条流是 UoT（数据报语义）就置上：这种流会被踢掉，
+    /// 而不是对整个会话施加队头反压。普通 TCP 流保持原来的反压
+    /// （在那里丢字节会破坏字节流）。
     datagram: Arc<AtomicBool>,
-    /// When this stream's queue was first found full in the current saturation episode.
-    /// Cleared only when a frame is accepted WITHOUT waiting, so the stall budget is
-    /// cumulative across waits instead of restarting on every frame.
+    /// 当前这次饱和里，这条流的队列第一次被发现是满的时刻。
+    /// 只有一帧不用等待就被收下时才清掉，这样停顿预算在多次等待之间是累计的，
+    /// 而不是每一帧都重新开始。
     congested_since: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
@@ -81,8 +78,8 @@ impl ServerStreamSlot {
 
 type StreamMap = Arc<DashMap<u32, ServerStreamSlot>>;
 
-/// Enqueue `cmdFIN` without ever losing it: fast path `try_send`; if the write queue is full,
-/// a tiny task waits for room (it ends by itself when the session writer goes away).
+/// 入队 `cmdFIN` 且绝不丢掉：快路径用 `try_send`；写队列满了就起一个很小的任务等空位
+/// （会话写端消失后它自己会结束）。
 fn send_fin_reliably(write_tx: &mpsc::Sender<ServerWriteCmd>, stream_id: u32) {
     let cmd = ServerWriteCmd::Frame {
         cmd: CMD_FIN,
@@ -97,7 +94,7 @@ fn send_fin_reliably(write_tx: &mpsc::Sender<ServerWriteCmd>, stream_id: u32) {
     }
 }
 
-/// Deliver one inbound `cmdPSH` payload from the shared session reader to its stream.
+/// 把共享会话读端收到的一帧入站 `cmdPSH` 载荷交给对应的流。
 async fn dispatch_psh(
     streams: &StreamMap,
     write_tx: &mpsc::Sender<ServerWriteCmd>,
@@ -278,8 +275,8 @@ pub(crate) async fn handle_anytls_tcp_conn(
         .context("AnyTLS TLS handshake timeout")?
         .context("AnyTLS TLS handshake failed")?;
 
-    // Read initial auth header (32B SHA-256 + 2B padding0 len).
-    // Stop early and fall back immediately if we see a clear HTTP request or EOF/timeout.
+    // 读初始认证头（32 字节 SHA-256 加 2 字节的 padding0 长度）。
+    // 一看到明确的 HTTP 请求，或遇到 EOF、超时，就提前停并立刻回退。
     let mut initial = Vec::with_capacity(256);
     let mut tmp = [0u8; 1024];
     let deadline = Instant::now() + AUTH_READ_TIMEOUT;
@@ -373,9 +370,9 @@ pub(crate) async fn handle_anytls_tcp_conn(
     run_anytls_session(tls, leftover, kick_rx, ctx, padding).await
 }
 
-/// Briefly drain pipelined client bytes after `tls.shutdown()` before dropping `TcpStream` so
-/// the OS TCP stack does not replace our outgoing `CMD_ALERT` / HTTP 404 response with an
-/// abortive `RST` (`WSAECONNABORTED` / `ECONNRESET`) when `SO_RCVBUF` is non-empty.
+/// `tls.shutdown()` 之后、丢掉 `TcpStream` 之前，短暂排空客户端已经排好的字节，
+/// 这样 `SO_RCVBUF` 非空时，操作系统 TCP 栈不会把我们发出的 `CMD_ALERT` 或 HTTP 404
+/// 换成中止性的 `RST`（`WSAECONNABORTED` / `ECONNRESET`）。
 async fn lingering_drain_tls(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) {
     let deadline = Instant::now() + Duration::from_millis(100);
     let mut drained = 0usize;
@@ -599,7 +596,7 @@ async fn run_anytls_session(
                 }
             }
             CMD_FIN => {
-                // Removing the sender closes `s_rx` cleanly; per spec v0.0.10 do NOT echo `cmdFIN`.
+                // 拿掉发送端会干净地关掉 `s_rx`；按 v0.0.10 规范，不要回显 `cmdFIN`。
                 streams.remove(&hdr.stream_id);
             }
             CMD_WASTE | CMD_HEART_RESPONSE => {}
@@ -636,8 +633,7 @@ impl ServerStreamGuard {
         if self.fin_sent.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Only send `cmdFIN` if the remote peer did not already close this stream and the
-        // session itself is still alive.
+        // 只有远端还没关掉这条流、而且会话本身还活着时，才发送 `cmdFIN`。
         let was_present = self.streams.remove(&self.stream_id).is_some();
         if was_present && !self.session_closed.load(Ordering::Acquire) {
             send_fin_reliably(&self.write_tx, self.stream_id);
@@ -734,8 +730,8 @@ impl AsyncWrite for AnyTlsServerSend {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        // Server outbound `s2c` reached EOF: enqueue `cmdFIN` behind all queued `cmdPSH`
-        // frames and remove the stream so `c2s` exits promptly without deadlocking.
+        // 服务端出站 `s2c` 遇到 EOF：把 `cmdFIN` 排在所有已排队的 `cmdPSH` 后面，
+        // 并拿掉这条流，让 `c2s` 及时退出，不会死锁。
         self.guard.close_stream();
         Poll::Ready(Ok(()))
     }
@@ -982,8 +978,8 @@ async fn handle_anytls_uot_stream(
                 break;
             }
         }
-        // Unregister the logical stream and emit `cmdFIN` right away so the client stops
-        // sending into a half-dead UoT stream and opens a fresh one on the next packet.
+        // 立刻注销这条逻辑流并发出 `cmdFIN`，让客户端停止往半死的 UoT 流里发送，
+        // 下一个包再开一条新的。
         send.guard.close_stream();
     });
 
@@ -1022,8 +1018,8 @@ async fn handle_anytls_uot_stream(
             }
             other => other,
         };
-        // Non-blocking: a full socket buffer drops this datagram rather than stalling the
-        // stream (and, through its full queue, the shared session reader).
+        // 不阻塞：套接字缓冲满了就丢掉这个数据报，而不是堵住这条流
+        // （再通过它满的队列堵住共享会话读端）。
         if let protocol::udp::TrySend::Sent(sent) =
             protocol::udp::try_send_to(&udp_sock, &payload, send_addr)
         {
@@ -1066,9 +1062,9 @@ mod tests {
         )
     }
 
-    /// A UoT consumer that frees one slot just before each per-wait timeout must NOT keep
-    /// stalling the shared reader: the stall budget is cumulative, so the stream is evicted
-    /// after ~`timeout` of total saturation and the fast stream's waits stay bounded.
+    /// UoT 消费者若在每次单次等待超时前刚好腾出一个槽，不得继续拖住共享读端：
+    /// 停顿预算是累计的，所以这条流会在总饱和大约达到 `timeout` 后被踢掉，
+    /// 快流的等待仍然有界。
     #[tokio::test]
     async fn persistently_slow_uot_reader_is_evicted_by_cumulative_budget() {
         let streams: StreamMap = Arc::new(DashMap::new());
@@ -1079,8 +1075,8 @@ mod tests {
         streams.insert(2, fast);
 
         let timeout = Duration::from_millis(300);
-        // Slow consumer: one item every 250ms (< per-wait timeout, so the old logic never
-        // evicted it and every slow frame stalled the reader ~250ms).
+        // 慢消费者：每 250 毫秒一项（短于单次等待超时，所以旧逻辑永远不会踢它，
+        // 每一帧慢数据都会让读端停大约 250 毫秒）。
         let slow_reader = tokio::spawn(async move {
             while slow_rx.recv().await.is_some() {
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1102,7 +1098,7 @@ mod tests {
             "persistently slow UoT stream must be evicted"
         );
         assert!(streams.contains_key(&2));
-        // Old behaviour: ~36 stalls x 250ms = ~9s. Now bounded by ~one stall budget.
+        // 旧行为：大约 36 次停顿乘 250 毫秒，约 9 秒。现在被大约一次停顿预算限制住。
         assert!(
             total < Duration::from_millis(900),
             "reader stalled {total:?} in total behind the slow stream"
@@ -1124,8 +1120,7 @@ mod tests {
         slow_reader.abort();
     }
 
-    /// A briefly bursty UoT consumer that catches up is not evicted: a frame accepted without
-    /// waiting resets the saturation episode.
+    /// 短暂突发、随后跟上的 UoT 消费者不会被踢掉：有一帧不用等待就被收下，就会重置这次饱和。
     #[tokio::test]
     async fn bursty_uot_reader_that_catches_up_is_kept() {
         let streams: StreamMap = Arc::new(DashMap::new());
@@ -1134,7 +1129,7 @@ mod tests {
         streams.insert(5, s);
         let timeout = Duration::from_millis(200);
         for _ in 0..10 {
-            // Fill, overflow once (short wait while the reader drains), then fully drain.
+            // 先填满，溢出一次（读端排空时短等），然后再全部排空。
             let drain = async {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 while rx.try_recv().is_ok() {}
@@ -1155,8 +1150,8 @@ mod tests {
         );
     }
 
-    /// Upstream regression: a UoT stream whose consumer is stuck (DNS / UDP send) must not
-    /// stall the shared reader; it is evicted with a cmdFIN while other streams keep flowing.
+    /// 上游回归：消费者卡住的 UoT 流（DNS 或 UDP 发送）不得拖住共享读端；
+    /// 它会被踢掉并带上 cmdFIN，其他流继续走。
     #[tokio::test]
     async fn slow_uot_stream_does_not_block_other_upstream_streams() {
         let streams: StreamMap = Arc::new(DashMap::new());
@@ -1168,7 +1163,7 @@ mod tests {
 
         let timeout = Duration::from_millis(100);
         let started = Instant::now();
-        // Way more frames than the slow stream's queue holds, interleaved with fast frames.
+        // 帧数远多于慢流队列能装下的，并且和快流的帧交错。
         for i in 0..(STREAM_RX_QUEUE * 3) {
             dispatch_psh(&streams, &write_tx, 1, Bytes::from_static(b"slow"), timeout).await;
             if i % 16 == 0 {
@@ -1195,7 +1190,7 @@ mod tests {
         }
     }
 
-    /// Plain TCP streams keep backpressure (never evicted / never lose bytes).
+    /// 普通 TCP 流保持反压（从不被踢，也从不丢字节）。
     #[tokio::test]
     async fn tcp_stream_keeps_backpressure() {
         let streams: StreamMap = Arc::new(DashMap::new());
@@ -1229,7 +1224,7 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap(), Bytes::from_static(b"a"));
     }
 
-    /// cmdFIN is never lost even when the session write queue is momentarily full.
+    /// 即使会话写队列暂时满了，cmdFIN 也绝不会丢。
     #[tokio::test]
     async fn fin_is_delivered_when_write_queue_is_full() {
         let (write_tx, mut write_rx) = mpsc::channel::<ServerWriteCmd>(1);
@@ -1252,9 +1247,9 @@ mod tests {
         }
     }
 
-    /// When a UoT UDP receive task exits on sustained consecutive errors (`AbortSession`),
-    /// the outer upstream loop must NOT keep reading/sending into a deaf socket: it must exit
-    /// promptly, remove `stream_id` from `streams`, and emit `cmdFIN` so the client rebuilds.
+    /// UoT 的 UDP 接收任务因持续连续错误退出（`AbortSession`）时，
+    /// 外层上游循环不得继续对一只听不见的套接字读和发：它必须及时退出，
+    /// 从 `streams` 里拿掉 `stream_id`，并发出 `cmdFIN`，让客户端重建。
     #[tokio::test]
     async fn uot_recv_abort_stops_upstream_loop_and_emits_fin() {
         let data_path = std::env::temp_dir().join(format!(
@@ -1335,7 +1330,7 @@ mod tests {
             .await
         });
 
-        // 1. Normal UoT v2 request + echo packet succeeds.
+        // 1. 正常的 UoT v2 请求加回显包能够成功。
         let req = UotRequest {
             is_connect: false,
             destination: TargetAddr::Ip("0.0.0.0:0".parse().unwrap()),
@@ -1359,7 +1354,7 @@ mod tests {
             Ok(Some(ServerWriteCmd::Data { stream_id: 11, .. }))
         ));
 
-        // 2. Inject sustained recv errors while keeping `stream_tx` open (client has not sent FIN).
+        // 2. 注入持续的接收错误，同时保持 `stream_tx` 开着（客户端还没发 FIN）。
         injected.store(
             protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS,
             Ordering::Release,

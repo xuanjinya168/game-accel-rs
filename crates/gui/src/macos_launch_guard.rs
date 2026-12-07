@@ -1,21 +1,18 @@
-//! macOS launch-location guard against AppTranslocation and running directly from a DMG or
-//! Downloads folder.
-//!
-//! Pure classification and atomic bundle-swap helpers are compiled on all platforms so they are
-//! unit-tested on Windows as well as macOS; the interactive `osascript` / `ditto` / `open`
-//! flow only compiles and runs on macOS.
+//! macOS 启动位置守卫，防止 AppTranslocation，以及直接从 DMG 或下载文件夹运行。
+//! 纯分类和原子的包替换辅助在所有平台都会编译，这样 Windows 和 macOS 都能单测；
+//! 交互的 `osascript` / `ditto` / `open` 流程只在 macOS 上编译和运行。
 
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchLocation {
-    /// Bare executable outside any `.app` bundle (e.g. `cargo run` in development).
+    /// 不在任何 `.app` 包里的裸可执行文件（例如开发时的 `cargo run`）。
     NotInBundle,
-    /// `.app` bundle already lives inside `/Applications` or `~/Applications`.
+    /// `.app` 包已经在 `/Applications` 或 `~/Applications` 里。
     Allowed,
-    /// `.app` bundle is mounted outside the standard Applications folders (DMG, Downloads, etc.).
+    /// `.app` 包挂在标准应用程序文件夹外面（DMG、下载文件夹等）。
     Movable { bundle: PathBuf },
-    /// Gatekeeper relocated the bundle into a read-only `AppTranslocation` path.
+    /// Gatekeeper 把包搬到了只读的 `AppTranslocation` 路径。
     Translocated,
 }
 
@@ -126,21 +123,40 @@ fn escape_osascript(value: &str) -> String {
 #[cfg(target_os = "macos")]
 pub(crate) fn enforce_before_initialization() -> LaunchDisposition {
     let Ok(executable) = std::env::current_exe() else {
+        crate::logger::log_line("WARN", "macOS 启动位置检查：无法读取当前可执行文件路径");
         return LaunchDisposition::Continue;
     };
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        crate::logger::log_line("WARN", "macOS 启动位置检查：无法读取 HOME");
         return LaunchDisposition::Continue;
     };
+    crate::logger::log_line(
+        "DEBUG",
+        &format!("macOS 启动位置检查：executable={}", executable.display()),
+    );
 
     match evaluate_install_location_with_roots(&executable, &home, Path::new("/Applications")) {
         LaunchLocation::NotInBundle | LaunchLocation::Allowed => LaunchDisposition::Continue,
         LaunchLocation::Translocated => {
+            crate::logger::log_line(
+                "WARN",
+                "macOS 启动位置检查：运行在 AppTranslocation 隔离路径",
+            );
             show_message(
                 "GameAccel 当前运行在 macOS 临时隔离路径（AppTranslocation）中。\n\n请先将 GameAccel.app 拖入「应用程序（/Applications）」文件夹后再打开。",
             );
             LaunchDisposition::Exit
         }
-        LaunchLocation::Movable { bundle } => prompt_move_and_relaunch(&bundle, &home),
+        LaunchLocation::Movable { bundle } => {
+            crate::logger::log_line(
+                "INFO",
+                &format!(
+                    "macOS 启动位置检查：需要移动到应用程序目录，bundle={}",
+                    bundle.display()
+                ),
+            );
+            prompt_move_and_relaunch(&bundle, &home)
+        }
     }
 }
 
@@ -179,26 +195,37 @@ fn prompt_move_and_relaunch(bundle: &Path, home: &Path) -> LaunchDisposition {
     } else {
         home.join("Applications")
     };
+    crate::logger::log_line(
+        "DEBUG",
+        &format!("macOS 启动位置：目标目录 {}", destination_root.display()),
+    );
     let Some(bundle_name) = bundle.file_name() else {
+        crate::logger::log_line("WARN", "macOS 启动位置：无法读取应用包名称，跳过移动");
         return LaunchDisposition::Continue;
     };
     let destination = destination_root.join(bundle_name);
     let prompt = if destination.exists() {
         format!(
-            "建议将 GameAccel 移至「{}」以保证常驻助手与版本升级正常。\n\n目标位置已有同名应用，是否替换并重新打开？",
+            "建议将 GameAccel 移至「{}」以保证游戏加速与版本升级正常。\n\n目标位置已有同名应用，是否替换并重新打开？",
             destination.display()
         )
     } else {
         format!(
-            "建议将 GameAccel 移至「{}」以保证常驻助手与版本升级正常。\n\n是否现在移入并重新打开？",
+            "建议将 GameAccel 移至「{}」以保证游戏加速与版本升级正常。\n\n是否现在移入并重新打开？",
             destination.display()
         )
     };
     if !confirm_move(&prompt) {
+        crate::logger::log_line("INFO", "macOS 启动位置：用户选择暂不移动");
         return LaunchDisposition::Continue;
     }
+    crate::logger::log_line("INFO", "macOS 启动位置：用户确认移动到应用程序目录");
 
     if let Err(error) = std::fs::create_dir_all(&destination_root) {
+        crate::logger::log_line(
+            "ERROR",
+            &format!("macOS 启动位置：创建应用程序目录失败: {error}"),
+        );
         show_message(&format!("创建应用程序目录失败：{error}"));
         return LaunchDisposition::Continue;
     }
@@ -214,6 +241,7 @@ fn prompt_move_and_relaunch(bundle: &Path, home: &Path) -> LaunchDisposition {
         .status()
         .is_ok_and(|s| s.success());
     if !copied {
+        crate::logger::log_line("ERROR", "macOS 启动位置：ditto 复制应用包失败");
         let _ = remove_existing_target(&staging);
         show_message("复制 GameAccel.app 失败，请手动将其拖入「应用程序」文件夹。");
         return LaunchDisposition::Continue;
@@ -222,6 +250,10 @@ fn prompt_move_and_relaunch(bundle: &Path, home: &Path) -> LaunchDisposition {
     let backup_path = match activate_staged_bundle(&staging, &destination, &backup) {
         Ok(backup_path) => backup_path,
         Err(error) => {
+            crate::logger::log_line(
+                "ERROR",
+                &format!("macOS 启动位置：替换应用程序失败: {error}"),
+            );
             let _ = remove_existing_target(&staging);
             show_message(&format!("替换应用程序失败：{error}"));
             return LaunchDisposition::Continue;
@@ -234,6 +266,7 @@ fn prompt_move_and_relaunch(bundle: &Path, home: &Path) -> LaunchDisposition {
         .status()
         .is_ok_and(|s| s.success());
     if !relaunched {
+        crate::logger::log_line("ERROR", "macOS 启动位置：移动后自动重新打开失败");
         if let Some(backup_path) = backup_path.as_ref() {
             let _ = remove_existing_target(&staging);
             if std::fs::rename(&destination, &staging).is_ok() {
@@ -248,6 +281,7 @@ fn prompt_move_and_relaunch(bundle: &Path, home: &Path) -> LaunchDisposition {
     if let Some(backup_path) = backup_path {
         let _ = remove_existing_target(&backup_path);
     }
+    crate::logger::log_line("INFO", "macOS 启动位置：已移入应用程序目录并重新打开");
     LaunchDisposition::Exit
 }
 
@@ -361,7 +395,7 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("ver")).unwrap(), b"new");
         assert_eq!(std::fs::read(backup.join("ver")).unwrap(), b"old");
 
-        // Reject non-directory staging without touching destination.
+        // 拒绝非目录的暂存，不去碰目标。
         let bad_staging = root.join(".bad-staging");
         std::fs::write(&bad_staging, b"not-a-dir").unwrap();
         assert!(activate_staged_bundle(&bad_staging, &dest, &backup).is_err());

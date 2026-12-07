@@ -18,8 +18,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(target_os = "windows")]
 const REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-/// Local/LAN destinations the OS should never send to the proxy. Covers all of
-/// 172.16.0.0/12 (172.16–172.31), not just 172.16.x.x.
+/// 操作系统绝不该送给代理的本地和局域网目的地。覆盖整个 172.16.0.0/12（172.16 到 172.31），
+/// 不只是 172.16.x.x。
 #[cfg(target_os = "windows")]
 const BYPASS_LIST: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;169.254.*;<local>";
 
@@ -52,8 +52,8 @@ struct ActiveGuard {
 #[cfg(target_os = "windows")]
 static SAVED_PROXY: LazyLock<Mutex<Option<PrevSysProxy>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Serializes all Windows proxy reads/writes with the guard thread so `disable_system_proxy`
-/// can drain the guard before restoring the user's original settings.
+/// 把所有 Windows 代理的读写和守卫线程串起来，这样 `disable_system_proxy`
+/// 能在恢复用户原来的设置之前先把守卫排空。
 #[cfg(target_os = "windows")]
 static PROXY_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -109,7 +109,7 @@ fn query_reg_value(value_name: &str) -> Option<String> {
             let mut parts = trimmed.splitn(3, char::is_whitespace);
             let _name = parts.next()?;
             let rest = parts.next()?.trim_start();
-            // Skip REG_SZ / REG_DWORD token
+            // 跳过 REG_SZ / REG_DWORD 标记
             let val = if let Some(after_type) = rest.split_once(char::is_whitespace) {
                 after_type.1.trim()
             } else {
@@ -205,7 +205,7 @@ fn start_guard(target_addr: String) {
             }
             drop(stopped);
             if let Ok(_io) = PROXY_IO_LOCK.lock() {
-                // Re-check stop flag under the I/O lock before touching the registry.
+                // 碰注册表之前，在 I/O 锁里再查一次停止标志。
                 if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
                     return;
                 }
@@ -222,7 +222,7 @@ fn start_guard(target_addr: String) {
     }
 }
 
-/// Hot-toggle the Windows system-proxy guard while a SystemProxy session is already active.
+/// 系统代理会话已经在跑时，热切换 Windows 系统代理守卫。
 pub fn set_proxy_guard(proxy_addr: &str, enabled: bool) {
     #[cfg(target_os = "windows")]
     {
@@ -238,8 +238,8 @@ pub fn set_proxy_guard(proxy_addr: &str, enabled: bool) {
     }
 }
 
-/// Enable Windows system proxy pointing to our mixed (HTTP + SOCKS5) port.
-/// Saves the pre-existing user proxy settings once so `disable_system_proxy` restores them.
+/// 打开 Windows 系统代理，指向我们的混合端口（HTTP 加 SOCKS5）。
+/// 只保存一次用户原先的代理设置，好让 `disable_system_proxy` 把它们恢复回去。
 pub fn enable_system_proxy(proxy_addr: &str, guard: bool) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -265,11 +265,11 @@ pub fn enable_system_proxy(proxy_addr: &str, guard: bool) -> Result<()> {
     Ok(())
 }
 
-/// Restore the pre-existing Windows system proxy (or disable it if none was active before).
+/// 恢复原先的 Windows 系统代理（之前没有开过就关掉它）。
 pub fn disable_system_proxy() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        // Always drain the guard before restoring so a late guard tick cannot re-enable proxy.
+        // 恢复之前一定先把守卫排空，免得迟到的守卫节拍又把代理打开。
         stop_guard_and_drain();
         let _io = PROXY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = SAVED_PROXY.lock().ok().and_then(|mut g| g.take());

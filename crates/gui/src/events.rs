@@ -1,4 +1,4 @@
-//! Asynchronous event polling, reconnect scheduling, and error-action classification for the GUI.
+//! GUI 的异步事件轮询、重连调度，以及错误动作分类。
 
 use crate::admin::{AdminApiErr, AdminEvent};
 use crate::storage::{SubscriptionEntry, save_config};
@@ -34,9 +34,9 @@ fn decide_conn_error_action(
     if err.is_network_change() {
         return ConnErrorAction::ImmediateNetworkReconnect;
     }
-    // `TunnelLost` means the backend already established the primary tunnel and then lost it:
-    // always schedule auto-reconnect even if both events happened between two UI frames while
-    // `state` was still `Connecting` with `reconnect_in_progress == false`.
+    // `TunnelLost` 表示后端已经建好主隧道然后又丢了：
+    // 即使两件事发生在两帧界面之间，`state` 还是 `Connecting`、
+    // `reconnect_in_progress` 仍是 `false`，也要安排自动重连。
     if err.is_tunnel_lost() {
         if state == ConnState::Connecting && reconnect_waiting {
             return ConnErrorAction::AlreadyScheduled;
@@ -64,21 +64,21 @@ fn decide_conn_error_action(
 }
 
 impl GameAccelApp {
-    /// A retryable connect failure, or a non-retryable one outside a reconnect streak.
+    /// 可重试的连接失败，或不在重连连续失败里的不可重试失败。
     fn fail_connect(&mut self, err: &str) {
         self.push_log(format!("连接异常: {err}"));
         self.stop_connect();
     }
 
-    /// An established tunnel dropped (or a reconnect attempt failed): schedule the next
-    /// attempt with backoff, or give up once the attempt budget is exhausted.
+    /// 已建立的隧道掉了（或一次重连尝试失败了）：按退避安排下一次尝试，
+    /// 尝试预算用完就放弃。
     fn on_tunnel_lost(&mut self, reason: &str) {
         let now = Instant::now();
         if self.reconnect.dropped(now).is_some() {
             let attempt = self.reconnect.attempt();
             let secs = self.reconnect.countdown(now);
             self.push_log(format!("{reason}，{secs} 秒后自动重连（第 {attempt} 次）"));
-            // Keep the system proxy on: the next attempt restores the local listener.
+            // 保持系统代理开着：下一次尝试会把本地监听恢复回来。
             self.state = ConnState::Connecting;
             self.telemetry.clear_instant_rates();
         } else {
@@ -92,9 +92,9 @@ impl GameAccelApp {
         }
     }
 
-    /// While a reconnect is parked in backoff (no session running), watch the default route:
-    /// when the network comes back on a new address or the machine wakes from sleep, fire the
-    /// next attempt immediately and reset the backoff instead of sleeping out up to 30s.
+    /// 重连停在退避里（没有会话在跑）时，监视默认路由：
+    /// 网络以新地址回来，或机器从休眠唤醒时，立刻发起下一次尝试并重置退避，
+    /// 而不是把最多 30 秒睡完。
     fn poll_network_change_while_waiting(&mut self) {
         use client::netwatch::{
             NetChange, NetChangeDetector, POLL_INTERVAL, default_route_fingerprint,
@@ -166,16 +166,15 @@ impl GameAccelApp {
                     ) {
                         ConnErrorAction::Ignore => {}
                         ConnErrorAction::ImmediateNetworkReconnect => {
-                            // Proactive teardown after a NIC switch / wake-from-sleep: reconnect
-                            // right away with a fresh backoff budget instead of continuing the
-                            // previous failure streak.
+                            // 网卡切换或从休眠唤醒之后的主动拆卸：用新的退避预算立刻重连，
+                            // 而不是延续之前的失败连续计数。
                             self.push_log(format!("{msg}（已重置重连退避）"));
                             self.reconnect.network_changed(Instant::now());
                             self.state = ConnState::Connecting;
                             self.telemetry.clear_instant_rates();
                         }
                         ConnErrorAction::AlreadyScheduled => {
-                            // Already scheduled by the stats watcher for this same failure.
+                            // 统计监视已经为同一次失败安排过了。
                             self.push_log(format!("连接中断: {msg}"));
                         }
                         ConnErrorAction::ScheduleReconnect { prefix } => {
@@ -190,8 +189,7 @@ impl GameAccelApp {
                     if sid != self.session_id {
                         continue;
                     }
-                    // Normally the stats watcher below handles the drop. This only matters
-                    // when the session died before this frame ever observed it as connected.
+                    // 通常由下面的统计监视处理掉线。只有会话在这一帧观察到已连接之前就死了，这里才有用。
                     if self.state == ConnState::Connecting && !self.reconnect.is_waiting() {
                         if self.reconnect.in_progress() {
                             self.on_tunnel_lost("重连失败: 连接建立后立即被关闭");
@@ -234,6 +232,15 @@ impl GameAccelApp {
                             self.tray_popover_search.clear();
                             self.tray_popover_open = true;
                         }
+                    }
+                    TrayCmd::SwitchProxyMode(mode) => {
+                        self.switch_proxy_mode(mode);
+                    }
+                    TrayCmd::SwitchRouteMode(mode) => {
+                        self.switch_route_mode(mode);
+                    }
+                    TrayCmd::SwitchNode(node_id) => {
+                        self.switch_active_node(node_id);
                     }
                     TrayCmd::Quit => {
                         self.stop_connect();
@@ -314,22 +321,23 @@ impl GameAccelApp {
                 }
                 #[cfg(target_os = "macos")]
                 AsyncEvent::ResidentStatus(status) => {
+                    crate::logger::log_line("INFO", &format!("macOS 游戏加速状态: {status:?}"));
                     self.resident_service = crate::ResidentServiceUi::Ready(status);
                 }
                 #[cfg(target_os = "macos")]
                 AsyncEvent::ResidentDone { verb, result } => {
                     match result {
                         Ok(()) => {
-                            let msg = format!("常驻网络助手已{verb}");
+                            let msg = format!("游戏加速已{verb}");
                             self.push_log(msg.clone());
                             self.show_toast(msg);
                         }
                         Err(e) => {
-                            self.push_log(format!("常驻网络助手{verb}失败: {e}"));
-                            self.show_toast(format!("常驻网络助手{verb}失败"));
+                            self.push_log(format!("游戏加速{verb}失败: {e}"));
+                            self.show_toast(format!("游戏加速{verb}失败"));
                         }
                     }
-                    // Re-probe either way: a cancelled authorization leaves the previous state.
+                    // 两种结果都重新探测：取消授权会留下之前的状态。
                     self.resident_service = crate::ResidentServiceUi::Unknown;
                     self.request_resident_status(ctx);
                 }
@@ -341,9 +349,9 @@ impl GameAccelApp {
             self.state = ConnState::Connected;
             self.last_error = None;
             self.reconnect.connected(Instant::now());
-            // `acquire` may have installed or upgraded the resident helper during this connect;
-            // invalidate a cached `Ready` probe so Settings re-checks once when viewed, without
-            // disturbing an in-flight probe (`Pending`) or authorization (`Busy`).
+            // 这次连接里 `acquire` 可能安装或升级了游戏加速；
+            // 让缓存的 `Ready` 探测失效，设置页被看到时再查一次，
+            // 但不打扰正在进行的探测（`Pending`）或授权（`Busy`）。
             #[cfg(target_os = "macos")]
             if matches!(self.resident_service, crate::ResidentServiceUi::Ready(_)) {
                 self.resident_service = crate::ResidentServiceUi::Unknown;
@@ -353,8 +361,8 @@ impl GameAccelApp {
             }
         }
 
-        // The tunnel can die without the client returning an error (idle timeout, server
-        // restart, network switch). stats.connected is cleared by the client on exit.
+        // 隧道可能在客户端没有返回错误的情况下死掉（空闲超时、服务端重启、网络切换）。
+        // 客户端退出时会清掉 stats.connected。
         if self.state == ConnState::Connected && !self.stats.connected.load(Ordering::Relaxed) {
             self.on_tunnel_lost("连接已断开");
         }
@@ -588,19 +596,19 @@ mod tests {
         let lost = ConnectError::TunnelLost {
             detail: "主隧道断开".into(),
         };
-        // First connect succeeded + dropped between two UI frames (`Connecting`, not in streak):
+        // 第一次连接在两帧界面之间成功又掉了（`Connecting`，不在连续失败里）：
         assert_eq!(
             decide_conn_error_action(&lost, ConnState::Connecting, false, false),
             ConnErrorAction::ScheduleReconnect {
                 prefix: "连接中断"
             }
         );
-        // Stats watcher already scheduled backoff on the previous frame -> log only:
+        // 统计监视上一帧已经安排了退避，这里只记日志：
         assert_eq!(
             decide_conn_error_action(&lost, ConnState::Connecting, true, true),
             ConnErrorAction::AlreadyScheduled
         );
-        // Plain initial handshake failure (`Other`) still stops without looping:
+        // 普通的初次握手失败（`Other`）仍然停下来，不循环：
         let other = ConnectError::Other("握手超时".into());
         assert_eq!(
             decide_conn_error_action(&other, ConnState::Connecting, false, false),

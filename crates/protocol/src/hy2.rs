@@ -1,6 +1,5 @@
-//! Shared Hysteria2 wire protocol helpers (HTTP/3 + static QPACK + RFC 7541 Huffman,
-//! `0x401` TCP proxy framing, and fragmented UDP datagram codec) used by both
-//! `server` and `client`.
+//! 服务端和客户端共用的 Hysteria2 线上协议辅助：HTTP/3、静态 QPACK、RFC 7541 Huffman、
+//! `0x401` 的 TCP 代理组帧，以及分片 UDP 数据报编解码。
 
 use crate::frame::TargetAddr;
 use anyhow::{Context, Result, bail};
@@ -15,8 +14,8 @@ pub const H3_FRAME_HEADERS: u64 = 0x01;
 pub const H3_FRAME_SETTINGS: u64 = 0x04;
 pub const H3_STREAM_CONTROL: u8 = 0x00;
 
-/// Encode an HTTP/3 unidirectional Control Stream preamble with an empty SETTINGS frame
-/// (QPACK dynamic table capacity = 0). Keep the `SendStream` open for the connection lifetime.
+/// 编码 HTTP/3 单向控制流的前导，带一个空的 SETTINGS 帧
+///（QPACK 动态表容量为 0）。这条 `SendStream` 要在连接存活期间一直开着。
 pub fn encode_h3_control_stream() -> Bytes {
     let mut ctrl = BytesMut::with_capacity(8);
     ctrl.put_u8(H3_STREAM_CONTROL);
@@ -25,7 +24,7 @@ pub fn encode_h3_control_stream() -> Bytes {
     ctrl.freeze()
 }
 
-/// QUIC variable-length integer (RFC 9000 Section 16).
+/// QUIC 变长整数（RFC 9000 第 16 节）。
 pub fn encode_varint(val: u64, out: &mut BytesMut) {
     if val < 64 {
         out.put_u8(val as u8);
@@ -69,12 +68,10 @@ pub async fn write_varint<W: AsyncWrite + Unpin>(w: &mut W, val: u64) -> Result<
     Ok(())
 }
 
-// ============================================================================
-// Hysteria2 TCP Proxy Stream Framing (`0x401`)
-// ============================================================================
+// Hysteria2 TCP 代理流组帧（`0x401`）
 
-/// Write a Hysteria2 TCPRequest header:
-/// `[varint(0x401)] [varint(addr_len)] [addr_utf8] [varint(pad_len)] [padding]`
+/// 写 Hysteria2 的 TCPRequest 头。
+/// 布局：`[varint(0x401)] [varint(addr_len)] [addr_utf8] [varint(pad_len)] [padding]`
 pub async fn write_hy2_tcp_request<W: AsyncWrite + Unpin>(
     w: &mut W,
     target: &TargetAddr,
@@ -94,8 +91,8 @@ pub async fn write_hy2_tcp_request<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read and validate a Hysteria2 TCPResponse header:
-/// `[status: u8 (0=OK, 1=ERR)] [varint(msg_len)] [msg] [varint(pad_len)] [padding]`
+/// 读取并校验 Hysteria2 的 TCPResponse 头。
+/// 布局：`[status: u8（0 为成功，1 为失败）] [varint(msg_len)] [msg] [varint(pad_len)] [padding]`
 pub async fn read_hy2_tcp_response<R: AsyncRead + Unpin>(r: &mut R) -> Result<()> {
     let status = r.read_u8().await.context("read hy2 tcp response status")?;
     let msg_len = read_varint(r).await.context("read hy2 tcp msg len")? as usize;
@@ -121,9 +118,7 @@ pub async fn read_hy2_tcp_response<R: AsyncRead + Unpin>(r: &mut R) -> Result<()
     Ok(())
 }
 
-// ============================================================================
-// Hysteria2 UDP Datagram Codec & Reassembler
-// ============================================================================
+// Hysteria2 UDP 数据报编解码与重组
 
 pub struct Hy2UdpMessage<'a> {
     pub session_id: u32,
@@ -175,8 +170,8 @@ pub fn encode_hy2_udp_datagrams(
     let mut header_base = BytesMut::with_capacity(16 + addr_bytes.len());
     header_base.put_u32(session_id);
     header_base.put_u16(packet_id);
-    header_base.put_u8(0); // frag_id placeholder
-    header_base.put_u8(1); // frag_count placeholder
+    header_base.put_u8(0); // 分片编号占位
+    header_base.put_u8(1); // 分片总数占位
     encode_varint(addr_bytes.len() as u64, &mut header_base);
     header_base.put_slice(addr_bytes);
 
@@ -238,15 +233,15 @@ struct FragState {
     received: u8,
 }
 
-/// Per-connection Hysteria2 UDP fragment reassembler (bounded to 512 active partial sessions).
+/// 按连接的 Hysteria2 UDP 分片重组器（最多 512 个未完成会话）。
 #[derive(Default)]
 pub struct Hy2UdpReassembler {
     sessions: HashMap<u32, FragState>,
 }
 
 impl Hy2UdpReassembler {
-    /// Feed a decoded Hysteria2 UDP message. Returns `Some((session_id, packet_id, addr, payload))`
-    /// once all fragments of the packet have arrived.
+    /// 喂入一条解码后的 Hysteria2 UDP 消息。全部分片到齐后，
+    /// 返回 `Some((session_id, packet_id, addr, payload))`。
     pub fn push(&mut self, msg: Hy2UdpMessage<'_>) -> Option<(u32, u16, String, Bytes)> {
         if msg.frag_count == 0 || msg.frag_id >= msg.frag_count {
             return None;
@@ -305,9 +300,7 @@ impl Hy2UdpReassembler {
     }
 }
 
-// ============================================================================
-// Minimal RFC 9114 HTTP/3 + RFC 9204 Static-Table QPACK + RFC 7541 Huffman
-// ============================================================================
+// 精简实现：RFC 9114 的 HTTP/3、RFC 9204 的静态表 QPACK、RFC 7541 的 Huffman
 
 pub fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
@@ -316,8 +309,8 @@ pub fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a
         .map(|(_, v)| v.as_str())
 }
 
-/// Read an HTTP/3 HEADERS frame (skipping any GREASE / non-HEADERS frames) and decode
-/// its static-table QPACK header block. Works for both requests and responses.
+/// 读一个 HTTP/3 HEADERS 帧（跳过 GREASE 和非 HEADERS 帧），并解码
+/// 其中的静态表 QPACK 头块。请求和响应都适用。
 pub async fn read_h3_headers<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<(String, String)>> {
     for _ in 0..8 {
         let frame_type = read_varint(r).await?;
@@ -334,19 +327,19 @@ pub async fn read_h3_headers<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<(Str
     bail!("no HTTP/3 HEADERS frame found")
 }
 
-/// Write an HTTP/3 HEADERS frame for a Hysteria2 `POST /auth` request.
+/// 为 Hysteria2 的 `POST /auth` 请求写一个 HTTP/3 HEADERS 帧。
 pub async fn write_h3_auth_request<W: AsyncWrite + Unpin>(
     w: &mut W,
     token: &str,
     padding: &str,
 ) -> Result<()> {
     let mut block = BytesMut::with_capacity(128 + token.len() + padding.len());
-    // QPACK prefix: Required Insert Count = 0, Delta Base = 0
+    // QPACK 前缀：需要插入的条数为 0，基准增量为 0
     block.put_u8(0x00);
     block.put_u8(0x00);
-    // Indexed static 20 (:method POST) => 0xC0 | 20
+    // 静态表索引 20（方法 POST）编码为 0xC0 | 20
     block.put_u8(0xC0 | 20);
-    // Indexed static 23 (:scheme https) => 0xC0 | 23
+    // 静态表索引 23（方案 https）编码为 0xC0 | 23
     block.put_u8(0xC0 | 23);
     encode_qpack_literal(&mut block, ":authority", "hysteria");
     encode_qpack_literal(&mut block, ":path", "/auth");
@@ -364,7 +357,7 @@ pub async fn write_h3_auth_request<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Write an HTTP/3 HEADERS response frame, optionally followed by a DATA frame when `body` is non-empty.
+/// 写 HTTP/3 HEADERS 响应帧；`body` 非空时再跟一个 DATA 帧。
 pub async fn write_h3_response_with_body<W: AsyncWrite + Unpin>(
     w: &mut W,
     status: &str,
@@ -382,14 +375,14 @@ pub async fn write_h3_response_with_body<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Write an HTTP/3 HEADERS response frame.
+/// 写 HTTP/3 HEADERS 响应帧。
 pub async fn write_h3_response<W: AsyncWrite + Unpin>(
     w: &mut W,
     status: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<()> {
     let mut block = BytesMut::with_capacity(128);
-    // QPACK prefix: Required Insert Count = 0, Delta Base = 0
+    // QPACK 前缀：需要插入的条数为 0，基准增量为 0
     block.put_u8(0x00);
     block.put_u8(0x00);
     encode_qpack_literal(&mut block, ":status", status);
@@ -406,10 +399,10 @@ pub async fn write_h3_response<W: AsyncWrite + Unpin>(
 }
 
 fn encode_qpack_literal(out: &mut BytesMut, name: &str, val: &str) {
-    // RFC 9204 §4.5.6: Literal Field Line with Literal Name (001 N Hxxx, 3-bit prefix)
+    // RFC 9204 §4.5.6：字面名字的字面字段行（001 N Hxxx，3 位前缀）
     encode_qpack_prefixed_int(out, 0x20, 3, name.len() as u64);
     out.put_slice(name.as_bytes());
-    // Value string (H=0, 7-bit prefix)
+    // 值字符串（H 为 0，7 位前缀）
     encode_qpack_prefixed_int(out, 0x00, 7, val.len() as u64);
     out.put_slice(val.as_bytes());
 }
@@ -495,14 +488,14 @@ pub fn decode_qpack_static_block(buf: &[u8]) -> Result<Vec<(String, String)>> {
     while pos < buf.len() {
         let b = buf[pos];
         if b & 0x80 != 0 {
-            // Indexed Field Line (1 T xxxxxx)
+            // 索引字段行（1 T xxxxxx）
             let is_static = (b & 0x40) != 0;
             let idx = decode_qpack_prefixed_int(buf, &mut pos, 6)? as usize;
             if is_static && let Some((k, v)) = qpack_static_entry(idx) {
                 headers.push((k.to_string(), v.to_string()));
             }
         } else if b & 0xC0 == 0x40 {
-            // Literal Field Line with Name Reference (01 N T xxxx)
+            // 带名字引用的字面字段行（01 N T xxxx）
             let is_static = (b & 0x10) != 0;
             let idx = decode_qpack_prefixed_int(buf, &mut pos, 4)? as usize;
             let val = decode_qpack_string(buf, &mut pos, 7)?;
@@ -510,7 +503,7 @@ pub fn decode_qpack_static_block(buf: &[u8]) -> Result<Vec<(String, String)>> {
                 headers.push((k.to_string(), val));
             }
         } else if b & 0xE0 == 0x20 {
-            // Literal Field Line with Literal Name (001 N H xxx)
+            // 带字面名字的字面字段行（001 N H xxx）
             let name = decode_qpack_string(buf, &mut pos, 3)?;
             let val = decode_qpack_string(buf, &mut pos, 7)?;
             headers.push((name, val));
@@ -521,7 +514,7 @@ pub fn decode_qpack_static_block(buf: &[u8]) -> Result<Vec<(String, String)>> {
     Ok(headers)
 }
 
-/// Subset of RFC 9204 Appendix A QPACK Static Table relevant to HTTP/3 requests & responses.
+/// RFC 9204 附录 A 里、和 HTTP/3 请求与响应相关的 QPACK 静态表子集。
 fn qpack_static_entry(idx: usize) -> Option<(&'static str, &'static str)> {
     Some(match idx {
         0 => (":authority", ""),
@@ -558,7 +551,7 @@ fn qpack_static_entry(idx: usize) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// RFC 7541 Appendix B Huffman table: `(code, bit_len)` for byte values `0..=255`.
+/// RFC 7541 附录 B 的 Huffman 表：字节 `0..=255` 对应 `(code, bit_len)`。
 const HUFFMAN_CODES: [(u32, u8); 256] = [
     (0x1ff8, 13),
     (0x7fffd8, 23),

@@ -80,7 +80,7 @@ pub(crate) enum ProbeState {
 enum AsyncEvent {
     Log(String),
     ConnError(u64, ConnectError),
-    /// The client session ended without an error (tunnel dropped or user stop).
+    /// 客户端会话结束，没有错误（隧道掉了，或用户停止）。
     ConnEnded(u64),
     Tray(TrayCmd),
     SingleInstanceWake {
@@ -100,10 +100,10 @@ enum AsyncEvent {
         result: Result<Vec<NodeProfile>, String>,
     },
     Admin(AdminEvent),
-    /// Result of probing the macOS resident network helper.
+    /// 探测 macOS 游戏加速的结果。
     #[cfg(target_os = "macos")]
     ResidentStatus(client::macos_network::ResidentServiceStatus),
-    /// Result of installing, upgrading, or removing the macOS resident network helper.
+    /// 安装、升级或移除 macOS 游戏加速的结果。
     #[cfg(target_os = "macos")]
     ResidentDone {
         verb: &'static str,
@@ -111,17 +111,17 @@ enum AsyncEvent {
     },
 }
 
-/// Install state of the macOS resident privileged helper, shown in Settings.
+/// macOS 常驻特权助手的安装状态，显示在设置里。
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResidentServiceUi {
-    /// Not probed yet this session.
+    /// 这次会话还没探测过。
     Unknown,
-    /// A probe is in flight.
+    /// 正在探测。
     Pending,
-    /// Probe finished.
+    /// 探测已结束。
     Ready(client::macos_network::ResidentServiceStatus),
-    /// An install, upgrade, or uninstall authorization is in progress.
+    /// 正在做安装、升级或卸载的授权。
     Busy,
 }
 
@@ -185,30 +185,30 @@ pub(crate) struct GameAccelApp {
     pub(crate) log_search: String,
     pub(crate) is_admin: bool,
     pub(crate) auto_launch_busy: bool,
-    /// macOS resident privileged-helper state for the settings row.
+    /// 设置行用的 macOS 常驻特权助手状态。
     #[cfg(target_os = "macos")]
     pub(crate) resident_service: ResidentServiceUi,
     pub(crate) last_error: Option<String>,
     pub(crate) toast: Option<(String, Instant)>,
     pub(crate) reconnect: ReconnectPolicy,
-    /// Default-route watcher active only while a reconnect waits in backoff.
+    /// 只在重连处于退避等待时才开着的默认路由监视。
     pub(crate) net_watch: Option<(Instant, client::netwatch::NetChangeDetector)>,
     pub(crate) pending_mode_reconnect: Option<Instant>,
     pub(crate) session_id: u64,
-    /// Live split-routing mode shared with the running session (no reconnect needed).
+    /// 和正在跑的会话实时共享的分流模式（不用重连）。
     pub(crate) route_mode_cell: Arc<client::rules::RouteModeCell>,
-    /// Live highest-priority custom split-routing rules shared with the running session.
+    /// 和正在跑的会话实时共享的、最高优先级自定义分流规则。
     pub(crate) custom_rules_cell: Arc<client::rules::CustomRulesCell>,
-    /// Custom split-routing rules editor modal state.
+    /// 自定义分流规则编辑弹层的状态。
     pub(crate) custom_rules_modal: Option<views::custom_rules::CustomRulesModalState>,
-    /// Which domestic node ID was actually dialled for the current session (None if not in Dual or same as primary).
+    /// 当前会话实际拨了哪个国内节点（不在双节点模式，或和主节点相同，则为 None）。
     pub(crate) session_secondary_node_id: Option<String>,
 
-    // Telemetry series (bounded 60s throughput & RTT ring buffer)
+    // 遥测序列（有界的 60 秒吞吐和 RTT 环形缓冲）
     pub(crate) telemetry: TelemetrySeries,
     pub(crate) chart_mode: ChartMode,
 
-    // Nodes & Import UI state
+    // 节点和导入界面的状态
     pub(crate) probes: HashMap<String, ProbeState>,
     pub(crate) node_editor: Option<NodeEditorState>,
     pub(crate) import_panel_open: bool,
@@ -217,10 +217,10 @@ pub(crate) struct GameAccelApp {
     pub(crate) sub_url_input: String,
     pub(crate) sub_loading: bool,
 
-    // Server Admin UI state (in-memory session; passwords are never persisted)
+    // 服务端管理界面的状态（只在内存里；密码从不落盘）
     pub(crate) admin: AdminState,
 
-    // System tray & floating popover
+    // 系统托盘和浮动弹层
     pub(crate) tray: Option<TrayHandle>,
     pub(crate) single_instance: Option<single_instance::InstanceGuard>,
     pub(crate) window_hidden_to_tray: bool,
@@ -240,31 +240,31 @@ pub(crate) struct GameAccelApp {
     pub(crate) floating_pill_last_fs_check: Instant,
     pub(crate) floating_pill_edge_tucked: bool,
     pub(crate) floating_pill_last_hover: Instant,
-    /// Position handed to the floating card's `ViewportBuilder`. Kept constant for the
-    /// lifetime of the window: egui turns any change into an `OuterPosition` command,
-    /// which would fight with OS drags / edge-tuck moves and make the card flicker.
+    /// 交给浮动卡片 `ViewportBuilder` 的位置。窗口存活期间保持不变：
+    /// egui 会把任何变化变成 `OuterPosition` 命令，
+    /// 那会和系统拖动、贴边移动打架，让卡片闪烁。
     pub(crate) floating_pill_spawn_pos: Option<Pos2>,
-    /// Speed-reactive LED state: smoothed activity (0..=1), breathing / ripple phases and
-    /// the timestamp of the last advance.
+    /// 随速度变化的指示灯状态：平滑后的活跃度（0 到 1）、呼吸和波纹相位，
+    /// 以及上次推进的时间戳。
     pub(crate) floating_pill_led_k: f32,
     pub(crate) floating_pill_led_phase: f64,
     pub(crate) floating_pill_led_last: f64,
-    /// Brand lightning mark hollow-to-solid transition state (`0.0` idle wireframe .. `1.0` solid).
+    /// 品牌闪电图标从镂空到实心的过渡（`0.0` 为空闲线框，`1.0` 为实心）。
     pub(crate) brand_logo_fill_t: f32,
     pub(crate) brand_logo_pulse: f32,
     pub(crate) brand_logo_last_state: ConnState,
     pub(crate) brand_logo_last_time: f64,
-    /// GitHub Releases based auto-updater.
+    /// 基于 GitHub Releases 的自动更新。
     pub(crate) updater: updater::Updater,
-    /// Version we've already toasted about, so the "new version" toast shows once.
+    /// 已经提示过的版本，这样「有新版本」的提示只出现一次。
     pub(crate) update_notified: Option<String>,
     pub(crate) tun_admin_prompt: Option<TunAdminPrompt>,
     pub(crate) really_quit: bool,
-    /// Process start, used to force the first frames to paint.
+    /// 进程启动时刻，用来强迫最初几帧画出来。
     pub(crate) launched_at: Instant,
-    /// Previous frame's focus state, so regaining focus repaints once.
+    /// 上一帧的焦点状态，重新获得焦点时补画一帧。
     pub(crate) was_focused: bool,
-    /// First-frame diagnostics are logged once.
+    /// 首帧诊断只记一次日志。
     pub(crate) logged_startup: bool,
 }
 
@@ -414,8 +414,8 @@ impl GameAccelApp {
         } else {
             "客户端已就绪，点击「开启加速」启动加速通道"
         });
-        // Started by `restart_as_admin(auto_connect = true)`: bring TUN up once the previous
-        // instance has finished releasing the listener / system proxy.
+        // 由 `restart_as_admin(auto_connect = true)` 拉起：等上一个实例
+        // 放开监听和系统代理之后，再把 TUN 拉起来。
         let launched_via_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
         if is_admin
             && app.cfg.proxy_mode == storage::ProxyMode::Tun
@@ -444,6 +444,30 @@ impl GameAccelApp {
             });
         }
         app
+    }
+
+    fn sync_tray_status(&mut self) {
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
+        tray.sync_menu_if_changed(
+            self.state,
+            self.cfg.proxy_mode,
+            self.cfg.route_mode,
+            &self.cfg.active_node_id,
+            &self.cfg.nodes,
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let title =
+                (self.cfg.macos_menubar_speed && self.state == ConnState::Connected).then(|| {
+                    tray::format_menubar_speed(
+                        self.telemetry.tx_speed_bps,
+                        self.telemetry.rx_speed_bps,
+                    )
+                });
+            tray.sync_menubar_title(title.as_deref());
+        }
     }
 
     fn step_brand_logo_anim(&mut self, ctx: &egui::Context, visible: bool) {
@@ -638,10 +662,10 @@ impl eframe::App for GameAccelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let focused = ctx.input(|i| i.focused);
         let reported_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        // macOS never parks the main window off-screen (`hide_window_to_tray` is Windows-only),
-        // and winit's minimized report is not trustworthy enough here to suppress drawing: a
-        // false "invisible" reading leaves a blank window with nothing to trigger a repaint.
-        // Keep painting and let the OS decide what is actually visible.
+        // macOS 从不把主窗口停到屏幕外（`hide_window_to_tray` 只在 Windows 上），
+        // 而且这里 winit 报的最小化不够可信，不能据此停画：一次错误的「不可见」
+        // 会留下空白窗口，再也没有东西触发重绘。
+        // 继续画，让系统自己决定实际可见的是什么。
         #[cfg(target_os = "macos")]
         let is_minimized = false;
         #[cfg(not(target_os = "macos"))]
@@ -650,8 +674,8 @@ impl eframe::App for GameAccelApp {
             self.window_hidden_to_tray = false;
         }
         let is_background = self.window_hidden_to_tray || is_minimized;
-        // Paint the first frames, and repaint once whenever the window regains focus, so a
-        // window that started blank (or came back without a paint) recovers on its own.
+        // 画出最初几帧，并且窗口重新获得焦点时再补画一次，这样一开始是空白的
+        //（或回来时没画上）窗口能自己恢复。
         let startup_paint = self.launched_at.elapsed() < Duration::from_secs(3);
         if startup_paint || (focused && !self.was_focused) {
             ctx.request_repaint();
@@ -667,7 +691,8 @@ impl eframe::App for GameAccelApp {
                 ),
             );
         }
-        let pill_animating = self.cfg.show_floating_pill
+        let pill_animating = !cfg!(target_os = "macos")
+            && self.cfg.show_floating_pill
             && !self.floating_pill_fs_hidden
             && self.state != ConnState::Disconnected
             && self.cfg.floating_pill_light != PillLightStyle::Off;
@@ -676,8 +701,9 @@ impl eframe::App for GameAccelApp {
         }
 
         self.poll_async(ctx);
-        // A press delivered to this viewport landed on the main window, not the popup.
-        // AppKit dismisses a native status-item menu on that click; these custom viewports do not.
+        self.sync_tray_status();
+        // 发到这个视口的一次按下落在主窗口上，不是弹层。
+        // AppKit 会在那次点击时收起原生状态栏菜单；这些自定义视口不会。
         #[cfg(target_os = "macos")]
         if (self.tray_popover_open || self.floating_menu_open)
             && ctx.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed())
@@ -727,7 +753,7 @@ impl eframe::App for GameAccelApp {
             || self.toast.is_some()
             || self.tray_popover_open
             || self.floating_menu_open
-            || self.cfg.show_floating_pill
+            || (!cfg!(target_os = "macos") && self.cfg.show_floating_pill)
             || self.floating_pill_pos_dirty.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -735,12 +761,11 @@ impl eframe::App for GameAccelApp {
 
         let mut toast_workspace_rect = egui::Rect::NOTHING;
 
-        // While hidden to tray (parked off-screen) / minimized the main window is invisible, but
-        // the floating card's animation keeps driving root frames. Skip the (expensive) main UI.
-        // Use the real window position rather than `window_hidden_to_tray`: the tray thread
-        // restores the window before that flag is cleared, which would show one empty frame.
-        // The off-screen probe only exists for Windows' parked-to-tray window; on macOS the
-        // window is never parked, so a bogus `outer_rect` must not hide the UI.
+        // 收到托盘（停在屏幕外）或最小化时主窗口看不见，但浮动卡片的动画还在推动根帧。
+        // 跳过（很贵的）主界面。用窗口的真实位置，而不是 `window_hidden_to_tray`：
+        // 托盘线程会在那个标志清掉之前先把窗口恢复回来，否则会露出一帧空白。
+        // 屏幕外探测只给 Windows 停到托盘的窗口用；macOS 上窗口从不停到屏幕外，
+        // 所以一个不可靠的 `outer_rect` 不能把界面藏起来。
         #[cfg(target_os = "macos")]
         let main_offscreen = false;
         #[cfg(not(target_os = "macos"))]
@@ -752,7 +777,7 @@ impl eframe::App for GameAccelApp {
         let main_visible = !(is_minimized || main_offscreen);
         self.step_brand_logo_anim(ctx, main_visible || self.tray_popover_open);
         if main_visible {
-            // Frameless rounded window container with single crisp 1px outer border (zero double-stroke)
+            // 无边框圆角窗口容器，只有一条清晰的 1 像素外框（不画双线）
             egui::CentralPanel::default()
                 .frame(Frame::NONE)
                 .show(ctx, |ui| {
@@ -767,8 +792,8 @@ impl eframe::App for GameAccelApp {
                         MAIN_WINDOW_RADIUS
                     };
 
-                    // Prefer Windows 11 native DWM 8px anti-aliased rounding + soft shadow;
-                    // only fall back to GDI region + egui outer stroke on Windows 10 / others.
+                    // 优先用 Windows 11 原生 DWM 的 8 像素抗锯齿圆角和软阴影；
+                    // 只在 Windows 10 或其他系统上回退到 GDI 区域加 egui 外描边。
                     let native_dwm_round = tray::ensure_main_window_region(
                         is_maximized,
                         radius as f32,
@@ -778,10 +803,10 @@ impl eframe::App for GameAccelApp {
                     );
                     let paint_radius = if native_dwm_round { 0u8 } else { radius };
 
-                    // winit 0.30's `drag_resize_window` is unsupported on macOS (it only logs
-                    // `NotSupported`). Clash Verge keeps the native title bar there so AppKit
-                    // resizes the window; this frameless shell cannot, so the dead resize
-                    // gesture is omitted instead of showing a cursor that does nothing.
+                    // winit 0.30 的 `drag_resize_window` 在 macOS 上不支持（它只会记一条
+                    // `NotSupported`）。Clash Verge 在那边保留原生标题栏，让 AppKit
+                    // 去改窗口大小；这个无边框外壳做不到，所以干脆不提供这个无效的缩放手势，
+                    // 而不是显示一个点了没反应的光标。
                     #[cfg(not(target_os = "macos"))]
                     if !is_maximized {
                         handle_frameless_resize(ctx, total_rect);
@@ -790,7 +815,7 @@ impl eframe::App for GameAccelApp {
                     let sidebar_w = 68.0;
                     let split_x = total_rect.min.x + sidebar_w;
 
-                    // Paint 68px icon rail & right studio stage as two non-overlapping halves
+                    // 把 68 像素图标栏和右侧工作室舞台画成两块互不重叠的半边
                     let sidebar_rect = egui::Rect::from_min_max(
                         total_rect.min,
                         Pos2::new(split_x, total_rect.max.y),
@@ -828,7 +853,7 @@ impl eframe::App for GameAccelApp {
                         Stroke::new(1.0_f32, p.border_subtle),
                     );
 
-                    // Split into 68px icon rail + right Bento stage
+                    // 分成 68 像素图标栏和右侧便当舞台
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
 
@@ -864,8 +889,8 @@ impl eframe::App for GameAccelApp {
                         );
                     });
 
-                    // Single crisp 1px outer border on top (skipped when maximized or when
-                    // Windows 11 DWM already renders the native 1px rounded border).
+                    // 最上面一条清晰的 1 像素外框（最大化时跳过，Windows 11 的 DWM
+                    // 已经画了原生 1 像素圆角边时也跳过）。
                     if !is_maximized && !native_dwm_round {
                         ui.painter().rect_stroke(
                             total_rect,
@@ -889,10 +914,10 @@ impl eframe::App for GameAccelApp {
     }
 }
 
-/// 8-direction edge & corner drag resizing for the frameless window.
+/// 无边框窗口的八个方向：边和角都可以拖动改大小。
 #[cfg(not(target_os = "macos"))]
-/// Grab zones sit strictly inside the outer margins (`6px` edges, `12px` corners) so
-/// they never steal clicks from any inner button or control.
+/// 抓取区严格落在外缘内侧（边 6 像素，角 12 像素），
+/// 这样不会抢走里面按钮或控件的点击。
 fn handle_frameless_resize(ctx: &egui::Context, rect: egui::Rect) {
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
         return;
@@ -952,11 +977,9 @@ fn handle_frameless_resize(ctx: &egui::Context, rect: egui::Rect) {
     }
 }
 
-/// Relaunch this exe elevated through the UAC prompt.
-///
-/// Returns `Ok` once the elevated process has been created; the caller is responsible for
-/// cleaning up and exiting. Returns `Err` (and keeps this instance running) if the user
-/// declines the UAC prompt or the launch fails.
+/// 通过 UAC 提示，以提升权限重新启动这个可执行文件。
+/// 提升后的进程创建成功就返回 `Ok`；调用方负责清理并退出。
+/// 用户拒绝 UAC 提示或启动失败时返回 `Err`，当前实例继续跑。
 pub(crate) fn relaunch_as_admin(args: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -978,7 +1001,7 @@ pub(crate) fn relaunch_as_admin(args: &str) -> Result<(), String> {
         let file = wide(exe.as_os_str());
         let params = wide(args.as_ref());
         const SW_SHOWNORMAL: i32 = 1;
-        // Blocks until the UAC prompt is answered.
+        // 会一直堵住，直到 UAC 提示得到答复。
         let rc = unsafe {
             ShellExecuteW(
                 0,
@@ -1002,11 +1025,11 @@ pub(crate) fn relaunch_as_admin(args: &str) -> Result<(), String> {
     }
 }
 
-/// Pending "TUN needs admin, restart elevated?" confirmation dialog.
+/// 待确认的对话框：「TUN 需要管理员，是否以提升权限重启？」
 pub(crate) struct TunAdminPrompt {
-    /// Start the TUN connection automatically after the elevated restart.
+    /// 提升权限重启之后自动开始 TUN 连接。
     pub(crate) auto_connect: bool,
-    /// Bring the main window up first (the request may come from the tray popover).
+    /// 先把主窗口拉起来（请求可能来自托盘弹层）。
     pub(crate) wake: bool,
 }
 
@@ -1024,7 +1047,7 @@ fn main() -> eframe::Result<()> {
             })()),
             Some("--macos-network-service") => Some((|| {
                 use anyhow::Context;
-                let path = args.next().context("缺少常驻网络服务套接字")?;
+                let path = args.next().context("缺少游戏加速套接字")?;
                 client::macos_network::run_resident(std::path::Path::new(&path))
             })()),
             Some("--macos-network-restore") => Some(client::macos_network::run_restore()),
@@ -1046,10 +1069,12 @@ fn main() -> eframe::Result<()> {
     }
     logger::init_logger();
     #[cfg(target_os = "macos")]
-    if macos_launch_guard::enforce_before_initialization()
-        == macos_launch_guard::LaunchDisposition::Exit
     {
-        return Ok(());
+        let disposition = macos_launch_guard::enforce_before_initialization();
+        logger::log_line("INFO", &format!("macOS 启动位置检查: {disposition:?}"));
+        if disposition == macos_launch_guard::LaunchDisposition::Exit {
+            return Ok(());
+        }
     }
     let cli_connect = std::env::args().any(|a| a == "--connect");
     let replace_instance = std::env::args().any(|a| a == "--replace-instance");
@@ -1085,8 +1110,8 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([780.0, 508.0]);
     #[cfg(target_os = "macos")]
     {
-        // Borderless NSWindow on macOS has sharp corners unless the GL framebuffer itself
-        // is transparent and we paint the rounded shell against a transparent clear color.
+        // macOS 上无边框的 NSWindow 是尖角，除非 GL 帧缓冲本身透明，
+        // 并且我们在透明清屏色上画圆角外壳。
         viewport = viewport
             .with_transparent(true)
             .with_icon(Arc::new(egui::IconData::default()));
@@ -1119,21 +1144,23 @@ fn main() -> eframe::Result<()> {
     if let Err(e) = &res {
         logger::log_line("ERROR", &format!("eframe 异常退出: {e}"));
     }
-    // Give async teardown (TUN routes, sockets) a moment to finish, then terminate.
+    // 给异步拆卸（TUN 路由、套接字）一点时间收尾，然后终止进程。
     #[cfg(not(target_os = "macos"))]
     std::thread::sleep(Duration::from_millis(300));
     #[cfg(target_os = "macos")]
-    shutdown_runtime.block_on(client::wait_for_macos_network_cleanup());
+    {
+        logger::log_line("INFO", "退出清理：等待 macOS 网络接管释放");
+        shutdown_runtime.block_on(client::wait_for_macos_network_cleanup());
+        logger::log_line("INFO", "退出清理：macOS 网络接管已释放");
+    }
     logger::log_line("INFO", "========== GameAccel 正常退出 ==========");
     hard_exit(if res.is_ok() { 0 } else { 1 })
 }
 
-/// Terminate the process immediately, skipping CRT/DLL teardown.
-///
-/// A normal `ExitProcess` runs every DLL's detach handler under the loader lock (GL driver,
-/// wintun, tray, tokio worker threads still alive...), and this was observed to leave the
-/// process hung forever after "彻底退出". All real cleanup (system proxy, routes, config) is
-/// done explicitly before we get here.
+/// 立刻终止进程，跳过 CRT 和 DLL 的拆卸。
+/// 普通的 `ExitProcess` 会在加载器锁里跑每个 DLL 的卸载处理（GL 驱动、
+/// wintun、托盘、还活着的 tokio 工作线程……），曾经因此在「彻底退出」之后
+/// 把进程永远挂住。真正的清理（系统代理、路由、配置）在到这里之前已经显式做完。
 pub(crate) fn hard_exit(code: u32) -> ! {
     #[cfg(target_os = "windows")]
     {

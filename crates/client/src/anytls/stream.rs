@@ -34,10 +34,9 @@ impl StreamGuard {
         if self.fin_sent.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Only send `cmdFIN` if the stream is still registered (not already closed by remote
-        // `cmdFIN` or by slow-stream eviction, which sends its own FIN) and the session itself
-        // is still alive (spec v0.0.10). Removing it here claims the FIN exactly once, and the
-        // reliable path never drops it on a momentarily full write queue.
+        // 只有这条流还登记着（没有被远端 `cmdFIN` 或慢流踢掉关掉，那两种会自己发 FIN），
+        // 而且会话本身还活着（规范 v0.0.10）时，才发送 `cmdFIN`。在这里拿掉它，FIN 正好只发一次，
+        // 可靠路径在写队列暂时满时也不会丢掉它。
         if self.session.streams.remove(&self.stream_id).is_some() {
             self.session.send_fin_reliably(self.stream_id);
         }
@@ -94,8 +93,8 @@ impl AnyTlsSendHalf {
         }
     }
 
-    /// AnyTLS has no half-close command (`cmdFIN` terminates the entire stream), so half-close
-    /// is intentionally a no-op here; `StreamGuard::drop` emits `cmdFIN` once both halves end.
+    /// AnyTLS 没有半关闭命令（`cmdFIN` 会结束整条流），所以这里的半关闭故意是空操作；
+    /// 两半都结束时由 `StreamGuard::drop` 发出 `cmdFIN`。
     pub fn finish(&mut self) {}
 }
 

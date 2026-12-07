@@ -2,18 +2,39 @@
 
 这份文件给在 `game-accel-rs` 仓库中协作的 coding agent 使用。先读完再动手。目标是正确、所有权清晰、跨平台安全、改动面最小，而不是展示技巧。
 
+人类开发者从 [docs/development.md](docs/development.md) 进入；本文件是协作时的硬性约定。
+
 若任务涉及 CI、平台兼容或历史故障细节，以 `.github/workflows/release.yml`、`scripts/` 和 `docs/` 中的具体说明为准；发现冲突时先指出再改代码。
 
 ## 仓库架构
 
-Cargo workspace（`edition = "2024"`，提交 `Cargo.lock`），包含 4 个内部 crate：
+Cargo workspace（`edition = "2024"`，提交 `Cargo.lock`）。四个 crate：`protocol`（无 GUI）、`client`（数据面）、`server`（Linux 服务端）、`gui`（包名 `game-accel-gui`，二进制 `game-accel`，只做界面和调度）。可复用的网络和协议逻辑放进 `protocol` 或 `client`，不要堆在 GUI 里。
 
-- `crates/protocol`：协议与共享网络原语（GACL / Hysteria2 / AnyTLS 帧与认证、UDP 去重窗口、双发 pacer、Happy Eyeballs、半关闭流拼接、UDP 缓冲调优与可恢复错误判定、分享链接解析）。跨平台，无 GUI 依赖。
-- `crates/client`：客户端数据面（QUIC 双通道 TCP/UDP、AnyTLS 连接池、本地混合 HTTP/SOCKS5 代理、分流与自定义规则、TUN 模式、`direct` 物理网卡防回环、`netwatch` 网络切换检测、`macos_network` 特权网络助手与系统配置）。
-- `crates/server`：Linux/通用服务端（QUIC/HY2/AnyTLS 监听、Full-Cone UDP NAT、DNS 单飞与缓存、伪装站点、管理后台与访问日志）。
-- `crates/gui`（包名 `game-accel-gui`，二进制 `game-accel`）：基于 `eframe 0.31` (`glow`) 的桌面客户端，只负责界面、状态机调度、系统托盘、悬浮球与系统代理/权限交互。可复用的网络和协议逻辑下沉到 `protocol` 或 `client`，不要堆在 GUI 里。
-- `scripts/`：部署、打包与静态守卫脚本（`install.sh`、`gacl`、`smoke-test.sh`、`package-windows.ps1`、`package-macos.sh`、`check-win32-guards.mjs`）。
-- `docs/releases/`：按 tag 命名的发布说明（`vX.Y.Z.md`），CI 发布时自动作为 GitHub Release 正文读取。
+代码地图如下。会话路径和流程图见 [docs/development.md](docs/development.md)。发版说明是 `docs/releases/vX.Y.Z.md`。
+
+### 代码地图
+
+| crate | 文件 | 改什么 |
+| --- | --- | --- |
+| `protocol` | `frame.rs`，`auth.rs` | GACL 帧和认证 |
+| `protocol` | `hy2.rs`，`anytls.rs` | Hysteria2、AnyTLS |
+| `protocol` | `udp.rs` | 可恢复 UDP 错误。Unix 用 `libc::` 常量，不要写死 Linux errno |
+| `protocol` | `pacer.rs`，`brutal.rs` | UDP 双发。Brutal 只用于 TCP 车道 |
+| `protocol` | `happy_eyeballs.rs`，`share.rs` | 多地址拨号、分享链接 |
+| `protocol` | `dedup.rs`，`sniff.rs`，`io.rs` | 去重、首包嗅探、TCP 半关闭 |
+| `client` | `lib.rs`，`error.rs` | 会话生命周期、`ConnectError` |
+| `client` | `quic.rs`，`tunnel.rs`，`anytls/` | 建连和协议无关收发 |
+| `client` | `relay.rs`，`socks5.rs`，`http_proxy.rs` | flow id、本地混合代理 |
+| `client` | `rules.rs` | 分流。名单在 `crates/client/data/` |
+| `client` | `direct.rs`，`tun_mode.rs`，`tun_pkt.rs` | 物理网卡直连、虚拟网卡 |
+| `client` | `netwatch.rs` | 切网和休眠 |
+| `client` | `macos_network/` | 路由 `route.rs`，系统配置 `settings.rs`，传 fd `ipc.rs`，plist `resident.rs`，握手 `mod.rs` |
+| `server` | `lib.rs`，`main.rs` | `run_server` 编排；`main.rs` 只做 clap |
+| `server` | `store.rs`，`nat.rs`，`dns.rs`，`masquerade.rs` | 持久化、UDP NAT、DNS、伪装站 |
+| `gui` | `main.rs`，`actions.rs`，`events.rs` | 窗口入口、用户操作、重连分类 |
+| `gui` | `views/`，`tray/`，`theme.rs` | 页面、托盘、颜色和字体 |
+| `gui` | `sys_proxy.rs`，`autostart.rs`，`single_instance.rs` | Windows 系统代理、开机自启、单实例 |
+| `gui` | `macos_launch_guard.rs`，`updater.rs`，`storage.rs` | 安装位置、更新、`config.json` |
 
 ## 快速命令
 
@@ -40,7 +61,7 @@ cargo check --workspace --all-targets
 node scripts/check-win32-guards.mjs
 
 # Linux 服务端脚本检查（改 scripts/*.sh 或 scripts/gacl 必跑，CI 硬门禁）
-shellcheck scripts/install.sh scripts/gacl scripts/smoke-test.sh
+shellcheck scripts/install.sh scripts/gacl scripts/smoke-test.sh scripts/package-macos.sh scripts/verify-macos-network.sh
 ```
 
 改完后至少在本地通过：`cargo fmt --all -- --check`、`cargo clippy ... -- -D warnings`、受影响 crate 的 `cargo test`，以及对应的守卫脚本。不要为了让检查变绿而删测试、加 `#[ignore]` 或大范围 `#[allow(...)]`。
@@ -56,7 +77,7 @@ shellcheck scripts/install.sh scripts/gacl scripts/smoke-test.sh
   - 平台专属 FFI / crate API 签名（`core-foundation`、`libc`、`tray-icon`、Win32 API）必须核实后再写。
 - **平台实现严格隔离，改一端不破坏另一端**：
   - Windows GUI：Win11 DWM 圆角 / Win10 `SetWindowRgn`、Wintun、`WS_EX_LAYERED` 弹窗、注册表系统代理；严禁触发 `check-win32-guards.mjs` 拦截的 `DWMNCRP_DISABLED` 或 `as i32 as isize` 符号扩展陷阱。
-  - macOS GUI / 客户端：无边框窗口走透明帧缓冲 + 透明 `clear_color`；TUN 与系统代理通过 `crates/client/src/macos_network` 的 `osascript` 特权 helper、`utun` 与 `SystemConfiguration` 管理，断开与异常路径必须保证路由和代理可恢复。
+  - macOS GUI / 客户端：无边框窗口走透明帧缓冲和透明清屏。TUN 与系统代理只通过 `crates/client/src/macos_network` 修改；断开和异常路径必须能恢复路由和代理。细节见 [docs/development.md](docs/development.md)。
   - Linux 服务端：保持与 `scripts/install.sh`、`scripts/gacl` 的参数与行为一致。
 
 ## 代码风格、依赖与错误处理
@@ -91,6 +112,6 @@ shellcheck scripts/install.sh scripts/gacl scripts/smoke-test.sh
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` 通过
 - [ ] 受影响 crate 的 `cargo test` 通过
 - [ ] 修改 `crates/gui` 时已跑通 `node scripts/check-win32-guards.mjs`
-- [ ] 修改 `scripts/install.sh` / `scripts/gacl` / `scripts/smoke-test.sh` 时已过 `shellcheck`
+- [ ] 修改 `scripts/install.sh`、`scripts/gacl`、`scripts/smoke-test.sh`、`scripts/package-macos.sh` 或 `scripts/verify-macos-network.sh` 时已过 `shellcheck`
 - [ ] 跨平台 `#[cfg]` 分支已人工核对无编译/lint 隐患
 - [ ] 无多余依赖、无多余 `pub`/`unsafe`、无调试输出、无敏感信息或无关改动

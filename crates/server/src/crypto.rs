@@ -16,7 +16,7 @@ pub fn generate_random_str(len: usize) -> String {
         .collect()
 }
 
-/// Constant-time 32-byte digest comparison without short-circuiting.
+/// 常数时间比较 32 字节摘要，不提前返回。
 pub(crate) fn constant_time_eq_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
@@ -25,8 +25,8 @@ pub(crate) fn constant_time_eq_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Constant-time digest comparison: hashes both inputs with SHA-256 and folds all 32 bytes
-/// without short-circuiting so byte-by-byte content differences do not leak via early exit.
+/// 常数时间的摘要比较：两边都用 SHA-256 哈希，再把全部 32 字节折起来，
+/// 不提前返回，这样逐字节的内容差异不会从提前退出泄漏出去。
 pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     let da = digest::digest(&digest::SHA256, a.as_bytes());
     let db = digest::digest(&digest::SHA256, b.as_bytes());
@@ -61,8 +61,8 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Hash a panel password with random 16-byte salt and PBKDF2-HMAC-SHA256.
-/// Format: `pbkdf2$<iters>$<salt_hex>$<dk_hex>`.
+/// 用随机 16 字节盐和 PBKDF2-HMAC-SHA256 哈希面板密码。
+/// 格式：`pbkdf2$<迭代次数>$<盐的十六进制>$<派生密钥的十六进制>`。
 pub fn hash_password(plain: &str) -> String {
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
@@ -81,7 +81,7 @@ pub fn hash_password(plain: &str) -> String {
     )
 }
 
-/// Verify a candidate password against a stored PBKDF2 hash (or legacy plaintext fallback).
+/// 用存下来的 PBKDF2 哈希核对候选密码（或旧的明文回退）。
 pub fn verify_password(candidate: &str, stored: &str) -> bool {
     if let Some(rest) = stored.strip_prefix(PBKDF2_PREFIX) {
         let mut parts = rest.split('$');

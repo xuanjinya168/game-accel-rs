@@ -1,9 +1,7 @@
-//! Process-wide DNS cache (positive + negative + singleflight) and RFC 8305
-//! Happy Eyeballs outbound TCP dialer.
-//!
-//! glibc `getaddrinfo` does not cache, so without this every proxied TCP connection
-//! and every domain-targeted UDP packet paid a full DNS round trip (often 10–50 ms,
-//! more on a cold resolver) before the target was even dialed.
+//! 进程级 DNS 缓存（正向、负向、单飞）和 RFC 8305 Happy Eyeballs 出站 TCP 拨号。
+//! glibc 的 `getaddrinfo` 不缓存，没有这个的话每条被代理的 TCP 连接、
+//! 每个以域名为目标的 UDP 包，都要在拨目标之前付一整次 DNS 往返
+//! （常常 10 到 50 毫秒，解析器冷的时候更久）。
 
 use dashmap::DashMap;
 use protocol::frame::TargetAddr;
@@ -16,14 +14,14 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-/// Positive cache lifetime. `getaddrinfo` exposes no TTL; 2 minutes is short enough
-/// to follow CDN/DNS changes and long enough to cover a page load and its subresources.
+/// 正向缓存的寿命。`getaddrinfo` 不暴露 TTL；2 分钟短到能跟上 CDN 和 DNS 变化，
+/// 又长到能盖住一次页面加载和它的子资源。
 const CACHE_TTL: Duration = Duration::from_secs(120);
-/// Short negative cache lifetime for definitive failures (e.g. NXDOMAIN) so typos and
-/// blocked ad/tracker domains do not hammer the resolver on every reconnect.
+/// 确定性失败（例如 NXDOMAIN）的短负向缓存寿命，这样拼写错误和被拦的广告或跟踪域名
+/// 不会在每次重连时都打解析器。
 const NEG_CACHE_TTL: Duration = Duration::from_secs(20);
 const CACHE_MAX_ENTRIES: usize = 8192;
-/// Upper bound for a single spawned OS `lookup_host` call inside singleflight.
+/// 单飞里一次拉起的操作系统 `lookup_host` 调用的上限。
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
@@ -86,8 +84,8 @@ where
         };
     }
 
-    // Singleflight: coalesce concurrent cold lookups for the same domain into one spawned task.
-    // Spawning isolates the lookup from any individual caller's cancellation/timeout.
+    // 单飞：同一个域名并发的冷查询合并成一个拉起的任务。
+    // 拉起之后，查询和任何一个调用方的取消或超时都隔开。
     let mut rx = match inflight.entry(key.clone()) {
         dashmap::mapref::entry::Entry::Occupied(e) => e.get().clone(),
         dashmap::mapref::entry::Entry::Vacant(v) => {
@@ -152,8 +150,7 @@ where
     }
 }
 
-/// Resolve `host:port`, serving fresh answers from the positive/negative cache and
-/// coalescing concurrent cold lookups via singleflight.
+/// 解析 `host:port`。新鲜答案从正向或负向缓存给，并发的冷查询用单飞合并。
 pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let host = host.trim().trim_end_matches('.');
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -172,7 +169,7 @@ pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     .await
 }
 
-/// Drop a cached answer (e.g. every resolved address refused the connection).
+/// 丢掉一条缓存的答案（例如解析出的每个地址都拒绝了连接）。
 pub fn invalidate(host: &str) {
     CACHE.remove(&host.trim().trim_end_matches('.').to_ascii_lowercase());
 }
@@ -186,8 +183,8 @@ fn configure_outbound_tcp(tcp: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&ka);
 }
 
-/// Dial `target` within `total` (DNS included) using RFC 8305 Happy Eyeballs
-/// address racing and unified outbound `TCP_NODELAY` + `TCP_KEEPALIVE` tuning.
+/// 在 `total` 内拨 `target`（含 DNS），用 RFC 8305 Happy Eyeballs 做地址竞速，
+/// 并统一调出站的 `TCP_NODELAY` 和 `TCP_KEEPALIVE`。
 pub async fn connect_tcp(target: &TargetAddr, total: Duration) -> io::Result<TcpStream> {
     let deadline = Instant::now() + total;
     let addrs = match target {
@@ -234,7 +231,7 @@ mod tests {
         let first = resolve("localhost", 8080).await.unwrap();
         assert!(!first.is_empty() && first.iter().all(|a| a.port() == 8080));
         assert!(CACHE.contains_key("localhost"));
-        // Cached entry is port-independent
+        // 缓存项和端口无关
         let second = resolve("LOCALHOST.", 9090).await.unwrap();
         assert!(second.iter().all(|a| a.port() == 9090));
         assert_eq!(first.len(), second.len());
@@ -284,7 +281,7 @@ mod tests {
         static TEST_CACHE: LazyLock<DnsCache> = LazyLock::new(DashMap::new);
         static TEST_INFLIGHT: LazyLock<InflightMap> = LazyLock::new(DashMap::new);
 
-        // Definitive NXDOMAIN/NotFound is cached.
+        // 确定的 NXDOMAIN 或 NotFound 会被缓存。
         let calls = Arc::new(AtomicUsize::new(0));
         for _ in 0..3 {
             let c = calls.clone();
@@ -307,7 +304,7 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Transient TimedOut must NOT be cached.
+        // 暂时的 TimedOut 不得缓存。
         let timeout_calls = Arc::new(AtomicUsize::new(0));
         for _ in 0..2 {
             let c = timeout_calls.clone();
@@ -335,7 +332,7 @@ mod tests {
     async fn connect_tcp_sets_nodelay_and_handles_refusal() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ok_addr = listener.local_addr().unwrap();
-        // Unbound loopback port refuses immediately
+        // 没绑定的回环端口会立刻拒绝
         let refused = TargetAddr::Ip("127.0.0.1:1".parse().unwrap());
         assert!(connect_tcp(&refused, Duration::from_secs(2)).await.is_err());
 

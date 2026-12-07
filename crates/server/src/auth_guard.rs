@@ -1,4 +1,4 @@
-//! Web Admin Panel session management and per-IP brute-force login throttling.
+//! Web 管理面板的会话管理，以及按 IP 的暴力登录限流。
 
 use crate::crypto::generate_random_str;
 use dashmap::DashMap;
@@ -43,7 +43,7 @@ impl PanelSessionGuard {
         self.sessions.clear();
     }
 
-    /// Returns `Err(remaining_lock)` when `ip` has exceeded failed login attempts within window.
+    /// `ip` 在窗口内失败登录次数超限时返回 `Err(remaining_lock)`。
     pub fn check_throttle(&self, ip: IpAddr) -> Result<(), Duration> {
         let snapshot = self.login_failures.get(&ip).map(|e| *e.value());
         if let Some((count, first)) = snapshot {

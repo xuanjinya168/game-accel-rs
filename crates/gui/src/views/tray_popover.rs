@@ -20,8 +20,8 @@ use std::time::Duration;
 
 pub(crate) const TRAY_POPOVER_W: f32 = 328.0;
 
-/// Computes exact snug height of the tray popover for the given node count so 1..=5 nodes
-/// fit flush with zero dead whitespace above the footer, while 6+ nodes scroll with a search bar.
+/// 按节点数算出托盘弹层的精确贴合高度：1 到 5 个节点贴着页脚，上面没有死空白；
+/// 6 个及以上带搜索条滚动。
 pub(crate) fn desired_popover_height(cfg: &AppConfig) -> f32 {
     let n = cfg.nodes.len();
     let list_h = match n {
@@ -30,8 +30,8 @@ pub(crate) fn desired_popover_height(cfg: &AppConfig) -> f32 {
         _ => 145.0,
     };
     let search_block = if n > 5 { 34.0 } else { 0.0 };
-    // Exact sum: outer margin (28) + header (26) + card (104) + proxy (28) + route (28)
-    // + 2 dividers (2) + node header (26) + footer (26) + 8 vertical 6px gaps (48) = 316.0
+    // 精确相加：外边距 28、标题 26、卡片 104、代理 28、路由 28、
+    // 两条分割线 2、节点标题 26、页脚 26、8 个垂直 6px 间隙 48，一共 316.0
     316.0 + search_block + list_h
 }
 
@@ -164,7 +164,7 @@ impl GameAccelApp {
                     .show(vctx, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-                        // 1. Header bar (26px locked height, redundant × close button removed)
+                        // 1. 标题条（锁定高度 26px，去掉了多余的关闭按钮）
                         aligned_row(ui, 26.0, |ui| {
                             let (logo_rect, logo_resp) =
                                 ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
@@ -225,7 +225,7 @@ impl GameAccelApp {
                             });
                         });
 
-                        // 2. Core connection status card (exact 104px height)
+                        // 2. 核心连接状态卡片（精确高度 104px）
                         Frame::new()
                             .fill(p.bg_card_alt)
                             .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -238,7 +238,7 @@ impl GameAccelApp {
                                 let active_node = self.cfg.active_node().cloned();
                                 let reconnect = self.reconnect_status();
 
-                                // Row A: Status + pixel-elided node name + protocol pill (22px locked)
+                                // 行 A：状态、按像素省略的节点名、协议胶囊（锁定 22px）
                                 aligned_row(ui, 22.0, |ui| {
                                     let (status_txt, status_col) = match (self.state, reconnect) {
                                         (ConnState::Connected, _) => ("已加速", p.success_text),
@@ -292,7 +292,7 @@ impl GameAccelApp {
                                     }
                                 });
 
-                                // Row B: Vector arrows + baseline-unified metrics (18px locked)
+                                // 行 B：矢量箭头和基线对齐的指标（锁定 18px）
                                 aligned_row(ui, 18.0, |ui| {
                                     if self.state == ConnState::Connected {
                                         let rtt = self.stats.rtt_ms.load(Ordering::Relaxed);
@@ -387,7 +387,7 @@ impl GameAccelApp {
                                     }
                                 });
 
-                                // Primary connect/disconnect button (32px height, optical galley center)
+                                // 主连接或断开按钮（高 32px，光学居中）
                                 let has_nodes = !self.cfg.nodes.is_empty();
                                 let btn_w = ui.available_width();
                                 let (btn_rect, btn_resp) =
@@ -468,7 +468,7 @@ impl GameAccelApp {
                                 }
                             });
 
-                        // 3. Proxy mode & route mode rows (locked 28px height -> 0px center offset!)
+                        // 3. 代理模式和路由模式行（锁定高度 28px，中心偏移为 0）
                         aligned_row(ui, 28.0, |ui| {
                             ui.label(
                                 RichText::new("代理模式")
@@ -522,7 +522,7 @@ impl GameAccelApp {
 
                         hairline_divider(ui, p);
 
-                        // 4. Quick node list header (26px locked height)
+                        // 4. 快速节点列表标题（锁定高度 26px）
                         let node_count = self.cfg.nodes.len();
                         aligned_row(ui, 26.0, |ui| {
                             ui.label(
@@ -555,7 +555,7 @@ impl GameAccelApp {
                             });
                         });
 
-                        // Search bar only when > 5 nodes (exact 28px height)
+                        // 超过 5 个节点才出现搜索条（精确高度 28px）
                         if node_count > 5 {
                             styled_input_exact(
                                 ui,
@@ -568,7 +568,7 @@ impl GameAccelApp {
                             );
                         }
 
-                        // Snug node list (exact list_h height, pixel-accurate elision)
+                        // 贴合的节点列表（精确高度 list_h，按像素省略）
                         let list_h = match node_count {
                             0 => 42.0,
                             1..=5 => node_count as f32 * 30.0 + (node_count - 1) as f32 * 5.0,
@@ -654,7 +654,7 @@ impl GameAccelApp {
                                                     dot_col,
                                                 );
 
-                                                // Measure right latency badge first for pixel-exact elision
+                                                // 先量右侧延迟徽章，好按像素精确省略
                                                 let (rtt_txt, rtt_col) =
                                                     match self.probes.get(&node.id) {
                                                         Some(ProbeState::Probing) => {

@@ -1,6 +1,6 @@
-//! Native AnyTLS v2 client transport: TLS session pool, dynamic padding shaper,
-//! multiplexed logical streams (`cmdSYN`/`cmdSYNACK`/`cmdPSH`/`cmdFIN`), heartbeat RTT
-//! monitoring, and sing-box UDP-over-TCP v2 (UoT v2) per-flow UDP tunneling.
+//! 原生 AnyTLS v2 客户端传输：TLS 会话池、动态填充整形、
+//! 复用的逻辑流（`cmdSYN` / `cmdSYNACK` / `cmdPSH` / `cmdFIN`）、心跳 RTT 监测，
+//! 以及按流的 sing-box UDP-over-TCP v2（UoT v2）UDP 隧道。
 
 mod session;
 mod stream;
@@ -39,7 +39,7 @@ const MAX_IDLE_SESSIONS: usize = 16;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const UOT_FLOW_SAFETY_IDLE_TIMEOUT: Duration = Duration::from_secs(200);
 
-/// Pooled AnyTLS v2 client transport for a single node (TCP streams + UoT v2 UDP flows).
+/// 单个节点的池化 AnyTLS v2 客户端传输（TCP 流加 UoT v2 的 UDP 流）。
 pub(crate) struct AnyTlsClient {
     server_addr: SocketAddr,
     server_name: ServerName<'static>,
@@ -50,8 +50,8 @@ pub(crate) struct AnyTlsClient {
     idle_pool: IdlePool,
     all_sessions: AllSessions,
     control_session: Arc<AnyTlsSession>,
-    /// Shared multiplexed TLS session carrying all UoT v2 UDP/DNS logical streams
-    /// (`stream_id` per flow), avoiding per-DNS TCP+TLS handshakes and connection bursts.
+    /// 共享的复用 TLS 会话，承载全部 UoT v2 的 UDP/DNS 逻辑流
+    /// （每条流一个 `stream_id`），避免每次 DNS 都做 TCP 加 TLS 握手，也避免连接突发。
     uot_session: Mutex<Option<Arc<AnyTlsSession>>>,
     uot_dial_lock: tokio::sync::Mutex<()>,
     rtt_ms: AtomicU64,
@@ -62,8 +62,8 @@ pub(crate) struct AnyTlsClient {
 }
 
 impl AnyTlsClient {
-    /// Dial the initial control TLS session, authenticate, verify AnyTLS v2 handshake,
-    /// measure initial RTT, and start the idle-session pool reaper.
+    /// 拨初始的控制 TLS 会话，认证，确认 AnyTLS v2 握手，
+    /// 测量初始 RTT，并启动空闲会话池的回收器。
     pub(crate) async fn connect(
         server_addr: SocketAddr,
         server_name_raw: &str,
@@ -88,8 +88,8 @@ impl AnyTlsClient {
             Some(all_sessions.clone()),
         )
         .await?;
-        // `connect()` itself runs under the caller's handshake timeout: if it is cancelled while
-        // verifying, the control session must not linger with its background tasks.
+        // `connect()` 本身跑在调用方的握手超时之下：验证期间被取消时，
+        // 控制会话不能连同后台任务一起留下来。
         let control_guard = SessionCloseGuard::new(control);
         all_sessions
             .lock()
@@ -113,7 +113,7 @@ impl AnyTlsClient {
                     let mut keep = 0usize;
                     let mut evict_keys = Vec::new();
                     let mut evict_sessions = Vec::new();
-                    // Iterate newest -> oldest so the newest `MIN_IDLE_SESSION` stay warm.
+                    // 从新到旧遍历，让最新的 `MIN_IDLE_SESSION` 条保持温热。
                     for (&seq, (idle_since, sess)) in guard.iter().rev() {
                         if sess.is_closed() {
                             evict_keys.push(seq);
@@ -156,8 +156,8 @@ impl AnyTlsClient {
             _cleanup_task: cleanup_task,
         });
 
-        // Prewarm idle pooled TLS sessions asynchronously so initial concurrent page loads
-        // skip cold TCP + TLS 1.3 handshakes without delaying `connect()`.
+        // 异步预热空闲的池化 TLS 会话，这样最初的并发页面加载
+        // 可以跳过冷的 TCP 加 TLS 1.3 握手，又不拖慢 `connect()`。
         client.spawn_prewarm(PREWARM_IDLE_SESSIONS);
 
         Ok((client, initial_rtt))
@@ -227,7 +227,7 @@ impl AnyTlsClient {
         self.rtt_ms.load(Ordering::Relaxed)
     }
 
-    /// Ping the persistent control session to refresh live RTT and detect dead paths.
+    /// 探测持久的控制会话，刷新实时 RTT，并发现已经死掉的路径。
     pub(crate) async fn refresh_rtt(&self) -> Option<u64> {
         match self.control_session.ping_rtt(HEARTBEAT_TIMEOUT).await {
             Ok(rtt) => {
@@ -294,8 +294,8 @@ impl AnyTlsClient {
         Ok(sess)
     }
 
-    /// Open a proxied TCP (or UoT) logical stream using the AnyTLS session pool
-    /// (reusing the newest idle TLS session when available, with 1 transparent fresh-dial retry).
+    /// 用 AnyTLS 会话池打开一条被代理的 TCP（或 UoT）逻辑流
+    /// （有空闲时复用最新的空闲 TLS 会话，并透明地重拨一次）。
     pub(crate) async fn open_stream(
         &self,
         target: &TargetAddr,
@@ -311,13 +311,13 @@ impl AnyTlsClient {
         }
         let fresh = SessionCloseGuard::new(self.dial_pooled_session().await?);
         let pair = fresh.session().open_stream(target, true).await?;
-        // The stream halves now own the session (and return it to the pool when done).
+        // 流的两半现在拥有这个会话（用完再还回池里）。
         fresh.disarm();
         Ok(pair)
     }
 
-    /// Open a multiplexed UoT v2 logical stream over the shared UoT TLS session (1-RTT,
-    /// zero per-query TCP+TLS handshake overhead; auto-redials transparently if closed).
+    /// 在共享的 UoT TLS 会话上打开一条复用的 UoT v2 逻辑流（1 个 RTT，
+    /// 每次查询零 TCP 加 TLS 握手开销；关掉了会透明地自动重拨）。
     async fn open_uot_stream(
         &self,
         target: &TargetAddr,
@@ -360,7 +360,7 @@ impl AnyTlsClient {
                 Some(self.all_sessions.clone()),
             )
             .await?;
-            // Shared by every UDP/DNS flow: a single slow flow must never freeze the others.
+            // 每条 UDP/DNS 流共用：单独一条慢流绝不能冻住其他流。
             fresh.set_evict_slow_streams(true);
             self.all_sessions
                 .lock()
@@ -372,7 +372,7 @@ impl AnyTlsClient {
         sess.open_stream(target, false).await
     }
 
-    /// Non-blocking UDP send over sing-box UoT v2 (one dedicated Full-Cone UoT stream per `flow_id`).
+    /// 在 sing-box UoT v2 上做非阻塞 UDP 发送（每个 `flow_id` 一条专用的全锥 UoT 流）。
     pub(crate) fn send_udp(
         self: &Arc<Self>,
         flow_id: u16,
@@ -396,8 +396,8 @@ impl AnyTlsClient {
         let flow_gen = self.udp_flow_gen.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<(TargetAddr, Bytes)>(256);
         let _ = tx.try_send((dst, payload));
-        // IMPORTANT: keep the ONLY `mpsc::Sender` inside `self.udp_flows` (never pass a
-        // clone into `run_uot_flow`) so `release_udp_flow` closes `rx` immediately!
+        // 重要：唯一的 `mpsc::Sender` 留在 `self.udp_flows` 里（绝不把克隆传进 `run_uot_flow`），
+        // 这样 `release_udp_flow` 会立刻关掉 `rx`。
         self.udp_flows.insert(flow_id, (flow_gen, tx));
 
         let client = self.clone();
@@ -495,7 +495,7 @@ pub(crate) fn parse_server_name(
     Ok(ServerName::from(fallback_addr.ip()))
 }
 
-/// Probe an AnyTLS node with a real TCP + TLS + auth + v2 heartbeat round-trip (4s timeout).
+/// 用真实的 TCP、TLS、认证和 v2 心跳往返探测一个 AnyTLS 节点（4 秒超时）。
 pub(crate) async fn probe_anytls_rtt(
     server: &str,
     server_name: &str,
@@ -508,8 +508,8 @@ pub(crate) async fn probe_anytls_rtt(
         .context("测速超时 (>4s)")??;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
 
-    // Race the same candidate list the real connect uses, allocating staggers from the
-    // post-DNS `remaining` budget so all 4 candidates get a chance even when earlier ones hang.
+    // 竞速和真正连接相同的候选列表，按 DNS 之后剩下的 `remaining` 预算分配错开间隔，
+    // 这样即使前面的候选挂着，4 个候选都有机会。
     race_candidates_within(&candidates, remaining, |server_addr| async move {
         let sni = parse_server_name(server_name, server_addr)?;
         let tls_config = Arc::new(build_rustls_client_config(insecure, None));
@@ -526,8 +526,8 @@ pub(crate) async fn probe_anytls_rtt(
             None,
         )
         .await?;
-        // Close on cancellation too (losing race candidate / 4s probe timeout): the
-        // background tasks hold their own `Arc`, so a skipped `close()` would leak the socket.
+        // 取消时也要关掉（竞速输掉的候选，或 4 秒探测超时）：后台任务各自持有 `Arc`，
+        // 跳过 `close()` 会泄漏套接字。
         let guard = SessionCloseGuard::new(sess);
         guard
             .session()
@@ -546,9 +546,8 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio_rustls::TlsAcceptor;
 
-    /// `close()` must end the writer task and release the OS socket even when the write queue
-    /// is full (so `WriteCmd::Close` cannot be enqueued) and the writer is blocked on a peer
-    /// that stopped reading.
+    /// 即使写队列已满（`WriteCmd::Close` 入不了队）、写端又堵在一个不再读的对端上，
+    /// `close()` 也必须结束写任务并释放操作系统套接字。
     #[tokio::test]
     async fn close_releases_socket_even_when_write_queue_is_full() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -567,7 +566,7 @@ mod tests {
         let srv = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(tcp).await.unwrap();
-            // Stop reading until told to, so the client's socket buffers and queue fill up.
+            // 一直不读，直到被叫停，这样客户端的套接字缓冲和队列会填满。
             let _ = resume_rx.await;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
@@ -592,7 +591,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Fill kernel socket buffers until the writer blocks, then fill the 256-slot queue.
+        // 先把内核套接字缓冲填到写端堵住，再把 256 槽的队列填满。
         let chunk = Bytes::from(vec![0x5au8; 60 * 1024]);
         let fill_queue = || {
             for _ in 0..20_000 {
@@ -622,8 +621,8 @@ mod tests {
         assert!(sess.write_tx.capacity() == 0, "writer is not blocked");
 
         sess.close();
-        // Let the peer read again: it drains what is already in flight and must then see EOF.
-        // Before the fix the writer kept draining the queue and then waited forever.
+        // 让对端再读：它会排掉已经在途的数据，然后必须看到 EOF。
+        // 修复之前，写端会一直排队列，然后永远等下去。
         let _ = resume_tx.send(());
         tokio::time::timeout(Duration::from_secs(5), srv)
             .await
@@ -642,8 +641,8 @@ mod tests {
         TlsAcceptor::from(Arc::new(srv_cfg))
     }
 
-    /// A probe cancelled while waiting for the heartbeat (losing race candidate / overall probe
-    /// timeout) must still close the TLS session instead of leaking the socket.
+    /// 等心跳时探测被取消（竞速输掉的候选，或整体探测超时）仍然必须关掉 TLS 会话，
+    /// 而不是泄漏套接字。
     #[tokio::test]
     async fn cancelled_probe_session_is_closed_by_guard() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -653,7 +652,7 @@ mod tests {
         let srv = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(tcp).await.unwrap();
-            // Never answer the heartbeat; just wait for the client to go away.
+            // 永远不应答心跳，只等客户端离开。
             let mut buf = vec![0u8; 4096];
             loop {
                 match tls.read(&mut buf).await {
@@ -683,7 +682,7 @@ mod tests {
                 .verify_v2_and_measure_rtt(Duration::from_secs(3))
                 .await
         };
-        // Cancel mid-heartbeat, exactly like a losing candidate in `race_candidates`.
+        // 在心跳中途取消，和 `race_candidates` 里输掉的候选一样。
         assert!(
             tokio::time::timeout(Duration::from_millis(200), probe)
                 .await
@@ -695,9 +694,8 @@ mod tests {
             .unwrap();
     }
 
-    /// On the shared (UoT) session, one stream whose consumer never reads must NOT block
-    /// delivery to the other streams: it is evicted after the bounded wait, while the fast
-    /// stream keeps receiving, and the server is told to close only the slow stream.
+    /// 在共享（UoT）会话上，一条消费者永远不读的流不得挡住其他流的投递：
+    /// 有界等待之后它会被踢掉，快流继续收，并且只告诉服务端关掉这条慢流。
     #[tokio::test]
     async fn slow_stream_does_not_block_other_streams_on_shared_session() {
         use protocol::anytls::{CMD_FIN, CMD_PSH, CMD_SYN, encode_frame, read_frame};
@@ -712,7 +710,7 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             let tls = acceptor.accept(tcp).await.unwrap();
             let (mut rd, mut wr) = tokio::io::split(tls);
-            // Auth header: sha256(32) + u16 padding len + padding.
+            // 认证头：32 字节 sha256，加 u16 的填充长度，再加填充。
             let mut hdr = [0u8; 34];
             rd.read_exact(&mut hdr).await.unwrap();
             let pad = u16::from_be_bytes([hdr[32], hdr[33]]) as usize;
@@ -727,7 +725,7 @@ mod tests {
                 }
             }
             let (slow, fast) = (synced[0], synced[1]);
-            // Flood the slow stream far beyond its 128-slot queue, then talk to the fast one.
+            // 往慢流里灌远超 128 槽队列的数据，然后再和快流说话。
             let chunk = vec![0xAAu8; 512];
             for _ in 0..400 {
                 wr.write_all(&encode_frame(CMD_PSH, slow, &chunk).unwrap())
@@ -770,7 +768,7 @@ mod tests {
         let (_slow_send, mut slow_recv) = sess.open_stream(&target, false).await.unwrap();
         let (_fast_send, mut fast_recv) = sess.open_stream(&target, false).await.unwrap();
 
-        // The fast stream must get its data although the slow stream is never read.
+        // 慢流从不被读，快流也必须拿到它的数据。
         let mut buf = [0u8; 16];
         let n = tokio::time::timeout(Duration::from_secs(3), fast_recv.read(&mut buf))
             .await
@@ -778,14 +776,14 @@ mod tests {
             .unwrap();
         assert_eq!(&buf[..n], b"fast-ok");
 
-        // Only the slow stream was evicted: server receives cmdFIN for it.
+        // 只有慢流被踢掉：服务端收到的是它的 cmdFIN。
         let fin_sid = tokio::time::timeout(Duration::from_secs(3), fin_rx)
             .await
             .expect("no cmdFIN for the evicted slow stream")
             .unwrap();
         assert!(!sess.is_closed(), "session must survive a slow stream");
 
-        // The slow stream drains what was already queued and then sees EOF.
+        // 慢流把已经排队的数据排空，然后看到 EOF。
         let mut total = 0usize;
         let mut big = vec![0u8; 64 * 1024];
         loop {

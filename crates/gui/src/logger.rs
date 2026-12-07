@@ -9,12 +9,38 @@ use tracing_subscriber::fmt::MakeWriter;
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
+const APP_LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
 pub fn log_file_path() -> PathBuf {
     config_dir().join("logs").join("app.log")
 }
 
-/// Captures `tracing::warn!` / `tracing::error!` events from `client`, `protocol`,
-/// `quinn`, and `netstack_smoltcp` into `app.log` atomically under `LOG_LOCK`.
+fn rotate_if_oversized(path: &std::path::Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+        && meta.len() > APP_LOG_ROTATE_BYTES
+    {
+        let old = path.with_extension("log.old");
+        let _ = fs::rename(path, old);
+    }
+}
+
+fn append_formatted_line(level: &str, msg: &str) {
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = log_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    rotate_if_oversized(&path);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(file, "[{ts}] [{level}] {msg}");
+        let _ = file.flush();
+    }
+}
+
+/// 把 `client`、`protocol`、`quinn` 和 `netstack_smoltcp` 的 `tracing::warn!` / `tracing::error!`
+/// 事件原子地收进 `app.log`，用 `LOG_LOCK` 保护。
 struct AppLogMakeWriter;
 
 struct AppLogEventWriter(Vec<u8>);
@@ -48,38 +74,29 @@ impl Drop for AppLogEventWriter {
         if trimmed.is_empty() {
             return;
         }
-        let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let path = log_file_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-            let _ = writeln!(file, "[{ts}] [TRACE] {trimmed}");
-            let _ = file.flush();
-        }
+        append_formatted_line("TRACE", trimmed);
     }
 }
 
-/// Initialize persistent disk logging and install a global panic hook
-/// so any crash or error is captured in `%APPDATA%\game-accel\logs\app.log`.
+/// 初始化持久的磁盘日志，并装上全局 panic 钩子，
+/// 这样任何崩溃或错误都会记进 `%APPDATA%\game-accel\logs\app.log`。
 pub fn init_logger() {
     let path = log_file_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    rotate_if_oversized(&path);
 
-    // Simple size rotation (> 5 MB -> app.log.old)
-    if let Ok(meta) = fs::metadata(&path)
-        && meta.len() > 5 * 1024 * 1024
-    {
-        let old = path.with_extension("log.old");
-        let _ = fs::rename(&path, old);
-    }
-
-    // Route `tracing` warnings/errors from client/protocol/netstack into `app.log`
-    // (default `warn` avoids duplicating user-facing `INFO` lines emitted via `log_tx`).
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    // 把 client、protocol、netstack 的 `tracing` 警告和错误收进 `app.log`
+    // （默认 `warn`，避免和经 `log_tx` 打出的面向用户的 `INFO` 重复）。
+    // macOS 还在真机上验证，所以特权网络栈默认保留 `debug` 事件；`RUST_LOG` 会覆盖这两个默认。
+    let default_filter = if cfg!(target_os = "macos") {
+        "warn,client::macos_network=debug"
+    } else {
+        "warn"
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(AppLogMakeWriter)
@@ -108,14 +125,5 @@ pub fn init_logger() {
 }
 
 pub fn log_line(level: &str, msg: &str) {
-    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = log_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-        let _ = writeln!(file, "[{ts}] [{level}] {msg}");
-        let _ = file.flush();
-    }
+    append_formatted_line(level, msg);
 }

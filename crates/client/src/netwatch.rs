@@ -1,28 +1,24 @@
-//! Proactive network-change detection.
-//!
-//! A Wi-Fi / Ethernet switch, DHCP re-addressing, or wake-from-sleep silently black-holes the
-//! existing tunnel (TCP AnyTLS sessions die, TUN's `/32` server route points at a stale
-//! gateway, QUIC waits for its idle timeout). Instead of waiting for that timeout, a cheap
-//! 2s poll watches the *source address the OS would use to reach the node* plus wall/mono
-//! clock gaps, and tears the session down immediately so the caller reconnects right away.
-//!
-//! The probe is a connected-but-unused UDP socket (`connect()` only performs a route lookup;
-//! no packet is sent). With TUN active the node IP is pinned to the physical gateway by a
-//! `/32` route, so the answer still reflects the physical NIC rather than the TUN adapter.
+//! 主动的网络变化检测。
+//! Wi-Fi 或以太网切换、DHCP 重新分配地址、从休眠唤醒，都会悄悄把现有隧道黑洞掉
+//! （TCP AnyTLS 会话死掉，TUN 的 `/32` 服务端路由指向过期网关，QUIC 则等到空闲超时）。
+//! 与其等那个超时，不如用便宜的 2 秒轮询盯着「操作系统访问这个节点会用的源地址」，
+//! 再加墙钟和单调时钟的间隙，发现变化就立刻拆掉会话，让调用方马上重连。
+//! 探测是一只已连接但不用来发数据的 UDP 套接字（`connect()` 只做路由查找，不发包）。
+//! TUN 开着时节点 IP 被 `/32` 路由绑到物理网关，所以答案仍然反映物理网卡，而不是 TUN 适配器。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime};
 
-/// How often the watcher samples the route fingerprint.
+/// 监视器采样路由指纹的间隔。
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// A gap this much longer than `POLL_INTERVAL` between two samples means the machine was
-/// suspended (or the process frozen): every tunnel socket is stale by now.
+/// 两次采样的间隔比 `POLL_INTERVAL` 长这么多，说明机器休眠了（或进程被冻住）：
+/// 这时每条隧道套接字都已经过期。
 const RESUME_GAP: Duration = Duration::from_secs(15);
-/// A changed fingerprint must be observed this many consecutive times (debounce DHCP flaps).
+/// 变化后的指纹必须连续观察到这么多次（给 DHCP 抖动防抖）。
 const CONFIRM_SAMPLES: u32 = 2;
 
-/// Source IP the OS currently picks to reach `dest`, or `None` when there is no route
-/// (e.g. the NIC is down mid-switch).
+/// 操作系统当前选来访问 `dest` 的源 IP；没有路由时为 `None`
+/// （例如切换网卡中途网卡是掉的）。
 pub fn route_fingerprint(dest: SocketAddr) -> Option<IpAddr> {
     let bind: SocketAddr = if dest.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -35,19 +31,19 @@ pub fn route_fingerprint(dest: SocketAddr) -> Option<IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
-/// Fingerprint of the default IPv4 route (used while no session is running).
+/// 默认 IPv4 路由的指纹（没有会话在跑时使用）。
 pub fn default_route_fingerprint() -> Option<IpAddr> {
     route_fingerprint(SocketAddr::from((Ipv4Addr::new(223, 5, 5, 5), 53)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetChange {
-    /// The local source address towards the node changed (or the route vanished).
+    /// 通往节点的本地源地址变了（或路由消失了）。
     AddressChanged {
         from: Option<IpAddr>,
         to: Option<IpAddr>,
     },
-    /// Long gap between samples: the machine was asleep / the process was frozen.
+    /// 两次采样间隔很长：机器睡过，或进程被冻住过。
     Resumed { gap: Duration },
 }
 
@@ -66,7 +62,7 @@ impl NetChange {
     }
 }
 
-/// Pure state machine behind the watcher (unit-testable without touching the network).
+/// 监视器背后的纯状态机（不碰网络也能单测）。
 #[derive(Debug)]
 pub struct NetChangeDetector {
     baseline: Option<IpAddr>,
@@ -91,8 +87,7 @@ impl NetChangeDetector {
         self.baseline
     }
 
-    /// Feed one sample. Returns a change once it is confirmed; the detector then adopts the
-    /// new fingerprint as its baseline.
+    /// 喂入一次采样。变化被确认后返回这次变化；然后检测器把新指纹当成基线。
     pub fn observe(
         &mut self,
         fp: Option<IpAddr>,
@@ -133,7 +128,7 @@ impl NetChangeDetector {
     }
 }
 
-/// Poll until the route towards `dest` changes or the machine resumes from sleep.
+/// 一直轮询，直到通往 `dest` 的路由变化，或机器从休眠恢复。
 pub(crate) async fn wait_for_change(dest: SocketAddr) -> NetChange {
     let mut det =
         NetChangeDetector::new(route_fingerprint(dest), SystemTime::now(), Instant::now());
@@ -166,7 +161,7 @@ mod tests {
 
         let (w, m) = at(1);
         assert_eq!(d.observe(ip("192.168.1.5"), w, m), None);
-        // Wi-Fi drops: no route for one sample, then a new address twice.
+        // Wi-Fi 掉了：一次采样没有路由，然后新地址出现两次。
         let (w, m) = at(2);
         assert_eq!(d.observe(None, w, m), None);
         let (w, m) = at(3);
@@ -212,7 +207,7 @@ mod tests {
         let w0 = SystemTime::now();
         let m0 = Instant::now();
         let mut d = NetChangeDetector::new(ip("192.168.1.5"), w0, m0);
-        // Monotonic clock paused during sleep, wall clock jumped 10 minutes.
+        // 休眠期间单调时钟停了，墙钟跳了 10 分钟。
         let got = d.observe(
             ip("192.168.1.5"),
             w0 + Duration::from_secs(600),

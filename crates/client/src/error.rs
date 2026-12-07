@@ -1,24 +1,24 @@
 use std::fmt;
 
-/// Failures of a client session that the caller must tell apart.
-/// The text is for display only; retry policy matches the variant.
+/// 客户端会话的失败，调用方必须能区分开。
+/// 文本只用于显示；重试策略跟变体走。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectError {
-    /// The server rejected the token. Retrying cannot succeed.
+    /// 服务端拒绝了令牌。重试不会成功。
     AuthRejected { detail: String },
-    /// The local proxy port is already taken. Retrying cannot succeed.
+    /// 本地代理端口已经被占用。重试不会成功。
     PortInUse { detail: String },
-    /// Authorization or local network setup failed and requires a user action.
+    /// 授权或本地网络设置失败，需要用户操作。
     NetworkControl { detail: String },
-    /// Tearing down OS routes or system proxy failed when a session ended.
+    /// 会话结束时，拆掉操作系统路由或系统代理失败了。
     NetworkCleanup { detail: String },
-    /// Handshake, network, or tunnel failure. Retrying may succeed.
+    /// 握手、网络或隧道失败。重试可能成功。
     Other(String),
-    /// An established primary tunnel disconnected without a user stop request
-    /// (e.g. socket reset / idle timeout before the route watcher confirmed a NIC change).
+    /// 已建立的主隧道在没有用户停止请求的情况下断开了
+    /// （例如路由监视确认网卡变化之前，套接字重置或空闲超时）。
     TunnelLost { detail: String },
-    /// The local network changed (NIC switch / new address / wake from sleep) and the session
-    /// was torn down proactively. Retry immediately with a fresh backoff budget.
+    /// 本地网络变了（网卡切换、新地址、从休眠唤醒），会话被主动拆掉。
+    /// 用新的退避预算立刻重试。
     NetworkChanged { detail: String },
 }
 
@@ -63,7 +63,7 @@ impl fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-/// Recover a [`ConnectError`] from an `anyhow` chain. Unknown failures stay retryable.
+/// 从 `anyhow` 链里还原 [`ConnectError`]。未知失败保持可重试。
 pub fn classify(err: &anyhow::Error) -> ConnectError {
     for cause in err.chain() {
         if let Some(found) = cause.downcast_ref::<ConnectError>() {

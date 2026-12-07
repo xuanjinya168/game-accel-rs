@@ -1,6 +1,6 @@
-//! Lightweight first-packet protocol & domain sniffer (zero MITM, zero extra latency).
-//! Extracts real TLS SNI hostnames (even when client sends raw IPs in TUN mode)
-//! and HTTP Host headers.
+//! 轻量的首包协议和域名嗅探（不做中间人，不加额外延迟）。
+//! 抽出真实的 TLS SNI 主机名（TUN 模式下客户端发的是裸 IP 也能抽到），
+//! 以及 HTTP 的 Host 头。
 
 pub fn sniff_first_packet(data: &[u8]) -> Option<(&'static str, String)> {
     if let Some(sni) = parse_tls_sni(data) {
@@ -12,7 +12,7 @@ pub fn sniff_first_packet(data: &[u8]) -> Option<(&'static str, String)> {
     None
 }
 
-/// Extract the primary (root / eTLD+1) domain from a hostname.
+/// 从主机名抽出主域名（根域 / eTLD+1）。
 pub fn extract_root_domain(host: &str) -> String {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() {
@@ -62,7 +62,7 @@ pub fn extract_root_domain(host: &str) -> String {
     }
 }
 
-/// Parse TLS ClientHello SNI extension (RFC 6066).
+/// 解析 TLS ClientHello 的 SNI 扩展（RFC 6066）。
 fn parse_tls_sni(data: &[u8]) -> Option<String> {
     if data.len() < 43 || data[0] != 0x16 || data[1] != 0x03 {
         return None;
@@ -121,7 +121,7 @@ fn parse_tls_sni(data: &[u8]) -> Option<String> {
     None
 }
 
-/// Parse HTTP/1.x `Host:` header from first packet.
+/// 从首包解析 HTTP/1.x 的 `Host:` 头。
 fn parse_http_host(data: &[u8]) -> Option<String> {
     const METHODS: &[&[u8]] = &[
         b"GET ",

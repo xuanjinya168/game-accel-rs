@@ -81,51 +81,54 @@ pub struct AppConfig {
     pub admin_servers: Vec<AdminServerProfile>,
     #[serde(default)]
     pub active_admin_server_id: String,
-    /// Split routing: Rule (CN direct) / Dual (CN via domestic node) / Global / Direct.
+    /// 分流：规则（中国直连）、双节点（中国走国内节点）、全局或直连。
     #[serde(default)]
     pub route_mode: RouteMode,
-    /// Chosen domestic exit node ID used when `route_mode == RouteMode::Dual`.
+    /// `route_mode == RouteMode::Dual` 时选用的国内出口节点 ID。
     #[serde(default)]
     pub domestic_node_id: Option<String>,
-    /// Highest-priority user custom split-routing rules (override built-in lists, hot-reloaded).
+    /// 最高优先级的用户自定义分流规则（压过内置名单，可热更新）。
     #[serde(default)]
     pub custom_rules: Vec<CustomRule>,
-    /// Tray right-click behavior: floating popover panel vs native context menu.
+    /// 托盘右键行为：浮动弹层，或原生右键菜单。
     #[serde(default)]
     pub tray_style: TrayStyle,
-    /// Desktop floating mini speed pill visibility.
+    /// 桌面浮动迷你速度胶囊是否可见。
     #[serde(default)]
     pub show_floating_pill: bool,
     #[serde(default)]
     pub floating_pill_light: PillLightStyle,
-    /// Saved logical screen position `[x, y]` of the floating speed pill.
+    /// 保存的浮动速度胶囊逻辑屏幕位置 `[x, y]`。
     #[serde(default)]
     pub floating_pill_pos: Option<[f32; 2]>,
-    /// Keep floating speed card always on top.
+    /// 浮动速度卡片始终置顶。
     #[serde(default = "default_true")]
     pub floating_pill_always_on_top: bool,
-    /// Automatically hide floating speed card when another app is fullscreen.
+    /// 另一个应用全屏时自动藏起浮动速度卡片。
     #[serde(default = "default_true")]
     pub floating_pill_hide_fullscreen: bool,
-    /// Automatically tuck floating speed card into screen edge when docked.
+    /// 停靠到屏幕边缘时自动把浮动速度卡片收进去。
     #[serde(default)]
     pub floating_pill_edge_hide: bool,
-    /// Lock floating speed card position to prevent accidental dragging.
+    /// 锁定浮动速度卡片的位置，避免误拖。
     #[serde(default)]
     pub floating_pill_locked: bool,
-    /// Automatically check GitHub Releases for a newer version.
+    /// 自动到 GitHub Releases 检查有没有新版本。
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
-    /// Launch GameAccel automatically at user login.
+    /// 用户登录时自动启动 GameAccel。
     #[serde(default)]
     pub auto_launch: bool,
-    /// Automatically start acceleration when launched via `--autostart`.
+    /// 通过 `--autostart` 启动时自动开始加速。
     #[serde(default)]
     pub auto_connect_on_start: bool,
-    /// Periodically verify OS system proxy settings while connected in SystemProxy mode and
-    /// re-apply them if overwritten by another application.
+    /// 系统代理模式连接期间，周期性核对操作系统的系统代理设置，
+    /// 被别的应用改掉就重新写上。
     #[serde(default)]
     pub proxy_guard: bool,
+    /// 仅 macOS：在顶部菜单栏状态图标旁边显示紧凑的实时上下行速度。
+    #[serde(default = "default_true")]
+    pub macos_menubar_speed: bool,
 }
 
 impl Default for AppConfig {
@@ -136,7 +139,7 @@ impl Default for AppConfig {
             active_node_id: String::new(),
             nodes: Vec::new(),
             subscriptions: Vec::new(),
-            // Works without admin rights; TUN asks for elevation when selected.
+            // 不需要管理员权限就能用；选了 TUN 再要提升权限。
             #[cfg(not(target_os = "macos"))]
             proxy_mode: ProxyMode::SystemProxy,
             #[cfg(target_os = "macos")]
@@ -164,6 +167,7 @@ impl Default for AppConfig {
             auto_launch: false,
             auto_connect_on_start: false,
             proxy_guard: false,
+            macos_menubar_speed: true,
         }
     }
 }
@@ -176,7 +180,7 @@ impl AppConfig {
             .or_else(|| self.nodes.first())
     }
 
-    /// Chosen domestic exit node for `RouteMode::Dual` (any node from the pool).
+    /// `RouteMode::Dual` 选用的国内出口节点（节点池里的任意一个）。
     pub fn domestic_node(&self) -> Option<&NodeProfile> {
         let id = self.domestic_node_id.as_deref()?;
         self.nodes.iter().find(|n| n.id == id)
@@ -204,7 +208,7 @@ impl AppConfig {
     }
 }
 
-/// Legacy v0.1 single-node config for automatic migration.
+/// 旧的 v0.1 单节点配置，用来自动迁移。
 #[derive(Deserialize)]
 struct LegacyConfigV1 {
     server_addr: String,
@@ -245,7 +249,7 @@ pub fn load_config() -> AppConfig {
             cfg.active_node_id = cfg.nodes[0].id.clone();
         }
         cfg.ensure_default_admin_server();
-        // The custom tray panel cannot see clicks outside its viewport on macOS.
+        // macOS 上自定义托盘面板看不见视口外面的点击。
         #[cfg(target_os = "macos")]
         if cfg.tray_style == TrayStyle::Panel {
             cfg.tray_style = TrayStyle::Menu;
@@ -254,7 +258,7 @@ pub fn load_config() -> AppConfig {
         return cfg;
     }
 
-    // Seamless migration from v0.1 single-node config
+    // 从 v0.1 单节点配置无缝迁移
     if let Ok(old) = serde_json::from_str::<LegacyConfigV1>(&text) {
         let node = NodeProfile {
             id: "migrated-default".to_string(),

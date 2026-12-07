@@ -38,8 +38,8 @@ const TUN_NAME: &str = "GameAccel";
 const TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 2);
 #[cfg(target_os = "windows")]
 const TUN_GW: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 1);
-// Broadcast address of the TUN subnet, dropped as non-unicast. On macOS this comes from
-// `macos_network::TUN_BROADCAST` (`198.18.1.1/30` -> `.3`).
+// TUN 子网的广播地址，当作非单播丢掉。macOS 上来自
+// `macos_network::TUN_BROADCAST`（`198.18.1.1/30` 对应 `.3`）。
 #[cfg(not(target_os = "macos"))]
 const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 255);
 #[cfg(not(target_os = "macos"))]
@@ -63,7 +63,7 @@ async fn await_opt<T>(
     }
 }
 
-/// Check whether the current process has Administrator privileges on Windows.
+/// 检查当前进程在 Windows 上是否有管理员权限。
 pub fn is_elevated() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -104,7 +104,7 @@ fn run_hidden(program: &str, args: &[&str]) -> Result<String> {
     Ok(stdout)
 }
 
-/// Detect the current default IPv4 physical gateway on Windows.
+/// 探测 Windows 上当前默认的 IPv4 物理网关。
 #[cfg(target_os = "windows")]
 fn detect_physical_gateway() -> Result<Ipv4Addr> {
     let out = run_hidden("route", &["print", "0.0.0.0"])?;
@@ -123,8 +123,8 @@ fn detect_physical_gateway() -> Result<Ipv4Addr> {
     bail!("无法自动检测物理默认网关，请检查网络连接")
 }
 
-/// RAII guard that pins every node server IP to the physical gateway and installs
-/// two half-default routes (`0.0.0.0/1` and `128.0.0.0/1`) onto the TUN interface.
+/// RAII 守卫：把每个节点的服务端 IP 绑到物理网关，并在 TUN 接口上安装
+/// 两条半默认路由（`0.0.0.0/1` 和 `128.0.0.0/1`）。
 #[cfg(not(target_os = "macos"))]
 struct RouteGuard {
     server_v4: Vec<Ipv4Addr>,
@@ -335,8 +335,7 @@ fn get_or_create_direct_udp_session(
     };
     let direct_key = (local_src, spoof_reply_src);
     if let Some(existing) = direct_map.get(&direct_key).map(|e| e.clone()) {
-        // Only reuse a session whose receive loop is still alive; otherwise outbound packets
-        // would keep refreshing `last_active` on a deaf socket forever.
+        // 只复用接收循环还活着的会话；否则发出的包会一直刷新一只听不见的套接字上的 `last_active`。
         if existing.is_alive() {
             existing.last_active.store(now, Ordering::Relaxed);
             existing
@@ -369,8 +368,8 @@ fn get_or_create_direct_udp_session(
     let map_rx = direct_map.clone();
     let rx_handle = tokio::spawn(async move {
         let _alive_guard = RxAliveGuard(alive_rx);
-        // Full 64 KiB datagram buffer: a smaller one makes Windows fail `recv_from` with
-        // WSAEMSGSIZE (10040) on large replies.
+        // 完整的 64 KiB 数据报缓冲：更小的话，Windows 在大应答上会让 `recv_from` 失败，
+        // 错误是 WSAEMSGSIZE（10040）。
         let mut buf = vec![0u8; 65_535];
         let mut err_tracker = protocol::udp::RecvErrorTracker::new();
         loop {
@@ -425,7 +424,7 @@ fn get_or_create_direct_udp_session(
                 break;
             }
         }
-        // Evict our dead session right away so idle sockets don't wait for the reaper either.
+        // 立刻清掉我们这条死会话，空闲套接字也不必再等回收器。
         map_rx.remove_if(&direct_key, |_, v| !v.is_alive());
     });
     let session = Arc::new(TunDirectUdpSession {
@@ -461,12 +460,11 @@ impl Drop for DialerIfGuard {
     }
 }
 
-/// Transient Windows Wintun creation errors that happen while NDIS/PnP is still finishing
-/// asynchronous teardown of the previous adapter with the same name (`GameAccel`).
+/// 暂时性的 Windows Wintun 创建错误：NDIS/PnP 还在异步拆掉上一个同名适配器（`GameAccel`）。
 #[cfg(any(not(target_os = "macos"), test))]
 fn is_retryable_wintun_create_error(err: &std::io::Error) -> bool {
     // 1247 = ERROR_ALREADY_INITIALIZED ("试图进行初始操作，但是初始化已完成。")
-    // 183  = ERROR_ALREADY_EXISTS
+    // 183 表示 ERROR_ALREADY_EXISTS
     matches!(err.raw_os_error(), Some(1247 | 183))
 }
 
@@ -497,18 +495,18 @@ fn build_tun_device_sync(tun_mtu: u16) -> std::io::Result<tun_rs::AsyncDevice> {
 }
 
 async fn drop_tun_device_cleanly(dev: tun_rs::AsyncDevice) {
-    // `AsyncDevice::drop` triggers tun-rs's interrupt event and calls `inner.shutdown()`,
-    // waking the background reader thread so `WinTunAdapter::drop` (`WintunCloseAdapter`) runs.
+    // `AsyncDevice::drop` 会触发 tun-rs 的中断事件并调用 `inner.shutdown()`，
+    // 唤醒后台读线程，从而跑到 `WinTunAdapter::drop`（`WintunCloseAdapter`）。
     let _ = tokio::task::spawn_blocking(move || drop(dev)).await;
-    // Give tun-rs's interrupted background reader thread & Windows NDIS a short beat to
-    // finish WintunCloseAdapter before the next session recreates the adapter name.
+    // 给 tun-rs 被中断的后台读线程和 Windows NDIS 一点时间，
+    // 在下一个会话再用这个适配器名字之前，先把 WintunCloseAdapter 做完。
     #[cfg(target_os = "windows")]
     tokio::time::sleep(Duration::from_millis(120)).await;
 }
 
-/// Creates the Wintun/TUN device off the Tokio async worker pool with cancellable retry
-/// on transient Windows PnP teardown overlap (`os error 1247` / `183`).
-/// Returns `Ok(None)` if shutdown was requested before or during device creation.
+/// 在 Tokio 异步工作线程池之外创建 Wintun/TUN 设备。遇到暂时的 Windows PnP 拆卸重叠
+///（操作系统错误 1247 或 183）时可以取消并重试。
+/// 创建之前或创建期间被要求关闭则返回 `Ok(None)`。
 #[cfg(not(target_os = "macos"))]
 async fn create_tun_device_cancellable(
     tun_mtu: u16,
@@ -601,6 +599,13 @@ pub(crate) async fn run_tun_mode(
         let dev = unsafe { tun_rs::AsyncDevice::from_fd(prepared.device.into_raw_fd()) }
             .context("无法接收 macOS utun 设备")?;
         let tun_mtu = dev.mtu()?;
+        tracing::debug!(
+            interface = %prepared.name,
+            mtu = tun_mtu,
+            ipv4_index = prepared.ipv4,
+            ipv6_index = ?prepared.ipv6,
+            "macOS TUN：已接管网络助手提供的 utun 设备"
+        );
         router.dialer.set_ipv6_interface(prepared.ipv6);
         (dev, tun_mtu, Some(prepared.ipv4), prepared.name)
     };
@@ -630,9 +635,9 @@ pub(crate) async fn run_tun_mode(
 
     let dev = Arc::new(dev);
 
-    // Use `netstack-smoltcp` solely for user-space TCP; UDP is parsed/reassembled directly in
-    // `tun_pkt` so IPv4-fragmented packets (e.g. from Hyper-V VMs or QUIC > TUN_MTU) can never
-    // terminate `netstack-smoltcp`'s UDP stream and silently black-hole the TUN adapter.
+    // `netstack-smoltcp` 只用来做用户态 TCP；UDP 在 `tun_pkt` 里直接解析和重组，
+    // 这样 IPv4 分片（例如来自 Hyper-V 虚拟机，或大于 TUN_MTU 的 QUIC）
+    // 不可能把 `netstack-smoltcp` 的 UDP 流弄断，从而悄悄黑洞掉 TUN 适配器。
     let (stack, runner, _udp_socket, tcp_listener) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(false)
@@ -696,7 +701,7 @@ pub(crate) async fn run_tun_mode(
         }
     }));
 
-    // Single serialized Wintun writer serving both game UDP replies (prioritized) and TCP stack output.
+    // 单一的串行 Wintun 写端，同时服务游戏 UDP 应答（优先）和 TCP 栈的输出。
     let dev_out = dev.clone();
     let mut stack_to_tun = Some(tokio::spawn(async move {
         loop {
@@ -788,8 +793,7 @@ pub(crate) async fn run_tun_mode(
         while let Some((payload, local_src, remote_dst)) = udp_in_rx.recv().await {
             let now = now_secs();
 
-            // DNS: domestic names go to AliDNS directly; foreign queries ride the primary
-            // tunnel. Everything else asks the router for its egress bucket.
+            // DNS：国内名字直连阿里 DNS；境外查询走主隧道。其余问路由器要出口分桶。
             let (route, direct_target): (Route, Option<(SocketAddr, Option<SocketAddr>)>) =
                 if remote_dst.port() == 53 && (cfg!(target_os = "macos") || remote_dst.is_ipv4()) {
                     match router_udp.decide_dns_query(&payload) {
@@ -823,8 +827,8 @@ pub(crate) async fn run_tun_mode(
                     continue;
                 };
 
-                // Never await socket writability here: this loop serves every TUN UDP flow,
-                // so one saturated socket must only drop its own datagram.
+                // 这里绝不等套接字变得可写：这个循环服务每一条 TUN UDP 流，
+                // 一只饱和的套接字只能丢掉它自己的数据报。
                 match protocol::udp::try_send_to(&d_session.socket, &payload, actual_dst) {
                     protocol::udp::TrySend::Sent(_) | protocol::udp::TrySend::WouldBlock => {}
                     protocol::udp::TrySend::Failed(e) => {
@@ -834,7 +838,7 @@ pub(crate) async fn run_tun_mode(
                 continue;
             }
 
-            // Tunnelled UDP path: pick the egress tunnel for this datagram's route.
+            // 进隧道的 UDP 路径：按这个数据报的路由挑选出口隧道。
             let Some(tunnel_udp) = tunnels_udp.for_route_live_udp(route) else {
                 warn!("TUN UDP route {route:?} has no tunnel, dropping packet from {local_src}");
                 continue;
@@ -937,8 +941,8 @@ pub(crate) async fn run_tun_mode(
                     primary_closed = true;
                     break;
                 }
-                // Secondary (domestic) lane died mid-session: drop only this secondary flow so
-                // subsequent packets fall back to DIRECT without killing the TUN data plane.
+                // 副（国内）车道在会话中途死了：只丢掉这条副车道的流，
+                // 后续包退回直连，不拆掉 TUN 数据面。
                 warn!(
                     "TUN UDP secondary tunnel closed for {local_src}; releasing flow to fall back direct"
                 );
@@ -988,7 +992,9 @@ pub(crate) async fn run_tun_mode(
 
     let mut fatal_err: Option<anyhow::Error> = None;
     #[cfg(target_os = "macos")]
-    let _ = ready.send(());
+    if ready.send(()).is_err() {
+        debug!("macOS TUN：会话已取消，跳过就绪通知");
+    }
     tokio::select! {
         _ = async {
             loop {
@@ -1032,9 +1038,8 @@ pub(crate) async fn run_tun_mode(
         }
     }
 
-    // Abort & await every task holding `Arc<AsyncDevice>` so `AsyncDevice::drop` runs
-    // right here (triggering tun-rs's interrupt event & `WintunCloseAdapter`) before we
-    // release the process-wide session lock.
+    // 中止并等待每一个持有 `Arc<AsyncDevice>` 的任务，让 `AsyncDevice::drop` 就在这里跑
+    // （触发 tun-rs 的中断事件和 `WintunCloseAdapter`），然后再放开进程级会话锁。
     reaper_task.abort();
     if let Some(t) = tun_to_stack.take() {
         t.abort();
@@ -1065,8 +1070,7 @@ pub(crate) async fn run_tun_mode(
     tun_flow_ids.clear();
     direct_flow_ids.clear();
 
-    // Restore system routes and close Wintun adapter completely BEFORE releasing the
-    // process-wide session lock or emitting the restored log.
+    // 在放开进程级会话锁或打出已恢复日志之前，先把系统路由恢复完，并彻底关掉 Wintun 适配器。
     #[cfg(not(target_os = "macos"))]
     let _ = tokio::task::spawn_blocking(move || drop(route_guard)).await;
     match Arc::try_unwrap(dev) {
@@ -1099,8 +1103,8 @@ async fn handle_tun_tcp(
     let mut first_chunk: Vec<u8> = Vec::new();
     #[cfg(target_os = "macos")]
     let dns_route = if dst.port() == 53 {
-        // DNS over TCP begins with a two-byte length followed by the query.
-        // Preserve that frame when splicing, including the length prefix.
+        // DNS over TCP 以两字节长度开头，后面才是查询。
+        // 拼接时保留这个帧，包括长度前缀。
         let route = tokio::time::timeout(Duration::from_secs(3), async {
             let mut length = [0; 2];
             stream.read_exact(&mut length).await?;
@@ -1147,7 +1151,7 @@ async fn handle_tun_tcp(
     } else {
         router.decide(&TargetAddr::Ip(dst)).await
     };
-    // No tunnel for this route (Direct, or the domestic lane is gone) => dial out directly.
+    // 这条路由没有隧道（直连，或国内车道已经没了），就直接拨出去。
     let Some(tunnel) = tunnels.for_route(route) else {
         let mut upstream =
             tokio::time::timeout(Duration::from_secs(10), router.dialer.connect_tcp(dst))
@@ -1205,10 +1209,9 @@ mod tests {
         assert!(!crate::classify(&plain).is_tunnel_lost());
     }
 
-    /// Sporadic ICMP/10054 errors (`< MAX_CONSECUTIVE_RECV_ERRORS`) must NOT rebuild the direct
-    /// UDP session, whereas a sustained error streak (`>= MAX_CONSECUTIVE_RECV_ERRORS`) must
-    /// terminate `rx_task` even while sends keep refreshing `last_active`, so the very next send
-    /// rebuilds a fresh socket and restores reply delivery.
+    /// 零星的 ICMP 或 10054 错误（少于 `MAX_CONSECUTIVE_RECV_ERRORS`）不得重建直连
+    /// UDP 会话；持续的错误串（达到 `MAX_CONSECUTIVE_RECV_ERRORS`）必须结束 `rx_task`，
+    /// 即使发送还在刷新 `last_active`。这样紧接着的下一次发送会重建一只新套接字并恢复应答。
     #[tokio::test]
     async fn direct_udp_sporadic_errors_keep_socket_and_sustained_errors_rebuild_and_recover() {
         let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1231,7 +1234,7 @@ mod tests {
         let local_src: SocketAddr = "10.0.88.2:55000".parse().unwrap();
         let inject = Arc::new(AtomicU32::new(3));
 
-        // 1. 3 sporadic recoverable errors (< 8) + 1 real echo: same socket stays alive!
+        // 1. 3 次零星可恢复错误（少于 8 次）加 1 次真实回显：同一只套接字保持活着
         let s1 = get_or_create_direct_udp_session(
             &direct_map,
             &router,
@@ -1255,7 +1258,7 @@ mod tests {
         assert_eq!(&reply1[..], b"ping-1");
         assert_eq!((src1, dst1), (echo_addr, local_src));
 
-        // Subsequent send still reuses the exact same socket (zero rebuilds on sporadic errors).
+        // 之后的发送仍然复用同一只套接字（零星错误不会重建）。
         let s1_reused = get_or_create_direct_udp_session(
             &direct_map,
             &router,
@@ -1270,8 +1273,8 @@ mod tests {
         assert!(Arc::ptr_eq(&s1, &s1_reused));
         assert_eq!(s1_reused.socket.local_addr().unwrap().port(), port1);
 
-        // 2. Sustained consecutive error streak (>= MAX_CONSECUTIVE_RECV_ERRORS):
-        //    keep sending to refresh `last_active`, then wake `rx_task` to hit the streak.
+        // 2. 连续错误达到 `MAX_CONSECUTIVE_RECV_ERRORS`：
+        //    继续发送以刷新 `last_active`，再唤醒 `rx_task` 去撞上这串错误。
         inject.store(
             protocol::udp::MAX_CONSECUTIVE_RECV_ERRORS,
             Ordering::Release,
@@ -1285,7 +1288,7 @@ mod tests {
         }
         assert!(!s1.is_alive(), "sustained recv errors must exit rx_task");
 
-        // 3. The very next outbound packet must rebuild a brand-new session and restore replies!
+        // 3. 紧接着的下一个发出的包必须重建一个全新会话，并恢复应答
         let s2 = get_or_create_direct_udp_session(
             &direct_map,
             &router,

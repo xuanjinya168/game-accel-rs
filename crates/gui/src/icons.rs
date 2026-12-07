@@ -4,18 +4,18 @@ use crate::theme::{
 use eframe::egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-/// Visual state for the hollow-to-solid animated terracotta brand mark.
+/// 镂空到实心的陶土品牌标记动画的视觉状态。
 #[derive(Debug, Clone, Copy)]
 pub struct BrandLogoVisual {
-    /// Bottom-up solid fill ratio (`0.0` = idle wireframe, `1.0` = active solid bolt).
+    /// 自下而上的实心填充比例（`0.0` 为空闲线框，`1.0` 为活动的实心闪电）。
     pub fill_t: f32,
-    /// Decaying `1.0 -> 0.0` ripple & pop impulse fired when entering `Connected` or clicked.
+    /// 进入已连接或被点击时触发的衰减脉冲（`1.0` 收到 `0.0`）。
     pub pulse: f32,
-    /// Smooth `0.0 -> 1.0` hover lift ratio.
+    /// 平滑的悬停抬起比例（`0.0` 到 `1.0`）。
     pub hover: f32,
 }
 
-/// Clip a convex polygon to the half-plane `y >= y_cut` (bottom-up rising liquid fill).
+/// 把凸多边形裁到半平面 `y >= y_cut`（自下而上升起的液体填充）。
 fn clip_polygon_below_y(poly: &[Pos2], y_cut: f32) -> Vec<Pos2> {
     if poly.is_empty() {
         return Vec::new();
@@ -66,11 +66,11 @@ fn draw_terracotta_squircle(
     p: ThemePalette,
 ) {
     let r_u8 = radius.round() as u8;
-    // Anti-aliased solid base keeps outer rounded edges butter-smooth.
+    // 抗锯齿的实心底色让外缘圆角保持平滑。
     painter.rect_filled(rect, CornerRadius::same(r_u8), p.accent);
 
-    // Subtle top-lit terracotta gradient (#E38667 -> #CC6848) inset 0.5px inside the AA rim,
-    // gently lifted on hover/pulse without washing out the outer corners.
+    // 轻微的顶光陶土渐变（#E38667 到 #CC6848），在抗锯齿边缘内侧缩进 0.5 像素，
+    // 悬停或脉动时轻轻抬起，又不把外角洗掉。
     let inner = rect.shrink(0.5);
     let r_in = (radius - 0.5).max(1.0).min(inner.width() * 0.5);
     let lift = boost.clamp(0.0, 1.0) * 14.0;
@@ -137,9 +137,9 @@ fn draw_terracotta_squircle(
     }
     painter.add(Shape::mesh(mesh));
 
-    // Symmetric 1px contour anchored directly on `rect` with `StrokeKind::Inside`
-    // (centers at `.5` pixel coordinates on all 4 edges; uses premultiplied sRGB alpha
-    // to avoid `from_white_alpha`'s gamma amplification and keep all 4 corners razor-crisp).
+    // 对称的 1 像素轮廓，直接锚在 `rect` 上，用 `StrokeKind::Inside`
+    // （四条边的中心都在 0.5 像素坐标上；用预乘的 sRGB 透明度，
+    // 避免 `from_white_alpha` 的伽马放大，四角都保持锐利）。
     let edge_col = if p.is_dark {
         Color32::from_rgba_premultiplied(28, 28, 28, 28)
     } else {
@@ -153,9 +153,9 @@ fn draw_terracotta_squircle(
     );
 }
 
-/// Draw the Terracotta rounded brand mark with hollow-to-solid sleek lightning animation:
-/// idle = crisp white wireframe, connecting = gentle charging surge, connected = solid white fill
-/// with an outward terracotta pulse ripple on activation.
+/// 画陶土圆角品牌标记，带镂空到实心的流畅闪电动画：
+/// 空闲时是清晰的白线框，连接中是轻柔的充能，已连接是实心白填充，
+/// 激活时向外放一圈陶土脉冲。
 pub fn draw_brand_logo(painter: &Painter, rect: Rect, p: ThemePalette, visual: BrandLogoVisual) {
     let sz = rect.width();
     let radius = sz * 0.25;
@@ -163,7 +163,7 @@ pub fn draw_brand_logo(painter: &Painter, rect: Rect, p: ThemePalette, visual: B
     let pulse = visual.pulse.clamp(0.0, 1.0);
     let hover = visual.hover.clamp(0.0, 1.0);
 
-    // Outward terracotta pulse ripple on activation / tactile click
+    // 激活或触感点击时向外的陶土脉冲
     if pulse > 0.01 {
         let ex = (1.0 - pulse) * (sz * 0.185);
         let ring_rect = rect.expand(ex);
@@ -197,7 +197,7 @@ pub fn draw_brand_logo(painter: &Painter, rect: Rect, p: ThemePalette, visual: B
             .collect()
     };
 
-    // Bottom-up rising solid white fill controlled by `fill_t`
+    // 由 `fill_t` 控制的、自下而上升起的实心白填充
     if fill_t > 0.02 {
         let y_top = c.y - 0.58 * half * scale;
         let y_bot = c.y + 0.58 * half * scale;
@@ -215,7 +215,7 @@ pub fn draw_brand_logo(painter: &Painter, rect: Rect, p: ThemePalette, visual: B
         }
     }
 
-    // Always-crisp white wireframe outline (defines idle silhouette & keeps active stroke sharp)
+    // 始终清晰的白线框轮廓（定下空闲时的剪影，并让活动描边保持锐利）
     let stroke_w = (sz * 0.040).clamp(1.1, 2.0);
     painter.add(Shape::closed_line(
         map_pts(&BRAND_BOLT_OUTLINE),
@@ -223,15 +223,15 @@ pub fn draw_brand_logo(painter: &Painter, rect: Rect, p: ThemePalette, visual: B
     ));
 }
 
-/// Crisp 16x16 sidebar vector icons (unified 1.5px stroke weight).
+/// 清晰的 16x16 侧栏矢量图标（统一 1.5 像素描边）。
 pub fn draw_nav_icon(painter: &Painter, center: Pos2, kind: u8, color: Color32) {
     let stroke = Stroke::new(1.5_f32, color);
     match kind {
-        // 0: Dashboard (speedometer gauge arc + needle — distinct from the Brand lightning mark)
+        // 0：仪表盘（速度表弧加指针，和品牌闪电标记区分开）
         0 => {
             let r = 6.0_f32;
             let mut arc = Vec::with_capacity(18);
-            // Arc from 145 deg (bottom-left) clockwise over the top to 395 deg (bottom-right)
+            // 弧从 145 度（左下）顺时针经过顶部到 395 度（右下）
             let start = 0.40 * TAU;
             let sweep = 0.70 * TAU;
             for i in 0..=16 {
@@ -246,11 +246,11 @@ pub fn draw_nav_icon(painter: &Painter, center: Pos2, kind: u8, color: Color32) 
             painter.line_segment([pivot, Pos2::new(center.x + 3.4, center.y - 2.2)], stroke);
             painter.circle_filled(pivot, 1.5, color);
         }
-        // 1: Nodes (globe with curved meridian)
+        // 1：节点（带弯曲经线的地球）
         1 => {
             let r = 6.0_f32;
             painter.circle_stroke(center, r, stroke);
-            // Equator
+            // 赤道
             painter.line_segment(
                 [
                     Pos2::new(center.x - r, center.y),
@@ -258,7 +258,7 @@ pub fn draw_nav_icon(painter: &Painter, center: Pos2, kind: u8, color: Color32) 
                 ],
                 Stroke::new(1.2_f32, color),
             );
-            // Elliptical meridian loop
+            // 椭圆经线环
             let mut ellipse = Vec::with_capacity(22);
             for i in 0..=20 {
                 let a = (i as f32 / 20.0) * TAU;
@@ -269,7 +269,7 @@ pub fn draw_nav_icon(painter: &Painter, center: Pos2, kind: u8, color: Color32) 
             }
             painter.add(Shape::line(ellipse, Stroke::new(1.2_f32, color)));
         }
-        // 2: Logs (rounded terminal with prompt)
+        // 2：日志（带提示符的圆角终端）
         2 => {
             let r = Rect::from_center_size(center, Vec2::new(12.5, 10.5));
             painter.rect_stroke(
@@ -300,7 +300,7 @@ pub fn draw_nav_icon(painter: &Painter, center: Pos2, kind: u8, color: Color32) 
                 Stroke::new(1.4_f32, color),
             );
         }
-        // 4: Server Admin (dual stacked server rack units with status LEDs)
+        // 4：服务端管理（两层叠放的机架，带状态灯）
         4 => {
             let top =
                 Rect::from_center_size(Pos2::new(center.x, center.y - 3.2), Vec2::new(12.4, 4.6));
@@ -335,7 +335,7 @@ pub fn draw_nav_icon(painter: &Painter, center: Pos2, kind: u8, color: Color32) 
                 Stroke::new(1.3_f32, color),
             );
         }
-        // 3: Settings (dual horizontal sliders)
+        // 3：设置（两条水平滑块）
         _ => {
             let y1 = center.y - 3.0;
             let y2 = center.y + 3.0;
@@ -353,7 +353,7 @@ pub fn draw_nav_icon(painter: &Painter, center: Pos2, kind: u8, color: Color32) 
     }
 }
 
-/// Draw Sun (when dark mode active -> switch to light) or Moon (when light mode active -> switch to dark).
+/// 深色模式时画太阳（点了切到浅色），浅色模式时画月亮（点了切到深色）。
 pub fn draw_theme_icon(painter: &Painter, center: Pos2, is_dark: bool, color: Color32) {
     let stroke = Stroke::new(1.4_f32, color);
     if is_dark {
@@ -387,7 +387,7 @@ pub fn draw_theme_icon(painter: &Painter, center: Pos2, is_dark: bool, color: Co
     }
 }
 
-/// Vector window control icons (Minimize, Maximize/Restore & Close).
+/// 窗口控制的矢量图标（最小化、最大化或还原、关闭）。
 pub fn draw_win_min_icon(painter: &Painter, center: Pos2, color: Color32) {
     painter.line_segment(
         [
@@ -401,7 +401,7 @@ pub fn draw_win_min_icon(painter: &Painter, center: Pos2, color: Color32) {
 pub fn draw_win_max_icon(painter: &Painter, center: Pos2, is_maximized: bool, color: Color32) {
     let stroke = Stroke::new(1.3_f32, color);
     if is_maximized {
-        // Overlapping restore squares
+        // 重叠的还原方块
         let front = Rect::from_center_size(
             Pos2::new(center.x - 1.2, center.y + 1.2),
             Vec2::new(6.8, 6.8),
@@ -447,7 +447,7 @@ pub fn draw_win_close_icon(painter: &Painter, center: Pos2, color: Color32) {
     );
 }
 
-/// Crisp vector chevron (down when `up == false`, up when `up == true`), avoiding missing Unicode glyphs.
+/// 清晰的矢量尖角（`up` 为假朝下，为真朝上），避免缺失的 Unicode 字形。
 pub fn draw_chevron(painter: &Painter, center: Pos2, up: bool, color: Color32) {
     let stroke = Stroke::new(1.45_f32, color);
     let dy = if up { -1.8 } else { 1.8 };
@@ -458,7 +458,7 @@ pub fn draw_chevron(painter: &Painter, center: Pos2, up: bool, color: Color32) {
     painter.line_segment([mid, right], stroke);
 }
 
-/// Power icon for the primary connection button.
+/// 主连接按钮用的电源图标。
 pub fn draw_power_icon(painter: &Painter, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.8_f32, color);
     let r = 6.2;
@@ -479,7 +479,7 @@ pub fn draw_power_icon(painter: &Painter, center: Pos2, color: Color32) {
     );
 }
 
-/// Magnifying glass icon for search inputs.
+/// 搜索输入框用的放大镜图标。
 pub fn draw_search_icon(painter: &Painter, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.4_f32, color);
     let c = Pos2::new(center.x - 1.2, center.y - 1.2);
@@ -493,7 +493,7 @@ pub fn draw_search_icon(painter: &Painter, center: Pos2, color: Color32) {
     );
 }
 
-/// Crisp geometric up/down flow arrow centered at `c` (avoids baseline drift of Unicode `↑`/`↓`).
+/// 居中在 `c` 的清晰几何上下流向箭头（避免 Unicode `↑` / `↓` 的基线漂移）。
 pub fn draw_flow_arrow(painter: &Painter, c: Pos2, up: bool, col: Color32) {
     let s = Stroke::new(1.4_f32, col);
     let half_h = 3.8_f32;
@@ -510,7 +510,7 @@ pub fn draw_flow_arrow(painter: &Painter, c: Pos2, up: bool, col: Color32) {
     }
 }
 
-/// Animated pill toggle switch (`34 x 19`).
+/// 带动画的胶囊开关（`34 x 19`）。
 pub fn pill_toggle(
     ui: &mut eframe::egui::Ui,
     on: &mut bool,

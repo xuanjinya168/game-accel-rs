@@ -1,19 +1,15 @@
-//! Loss-tolerant, queue-guarded Brutal congestion controller for `quinn` (`ControllerFactory`).
-//!
-//! Designed specifically for the bulk TCP QUIC lane on high-RTT / policy-loss cross-border links:
-//! - Maintains a 5-second sliding ACK/loss window to compensate for non-congestive policy packet loss
-//!   without collapsing throughput like standard BBR/CUBIC.
-//! - Uses a configured **target rate** (`target_mbps`, clamped to `1..=1000` Mbps) and a 2.5x
-//!   loss-compensation ceiling (`MIN_ACK_RATE = 0.40`). Note: `quinn`'s `Controller` controls `cwnd`
-//!   (with 1.5x BDP headroom on clean paths for ACK aggregation), not a strict hard packet pacer.
-//! - Includes a **queue-protection guard**: when smoothed RTT rises above recent `min_rtt` by
-//!   more than `min_rtt * 0.5 + 20ms` (i.e. `rtt > min_rtt * 1.5 + 20ms`, indicating real
-//!   bottleneck queuing rather than random loss; was the looser `min_rtt * 2 + 40ms`),
-//!   computes `cwnd` against `min_rtt` at `0.5x` target rate (1.0x BDP) so `cwnd` genuinely shrinks
-//!   to drain the queue and protect co-resident game UDP latency. While queuing is active, `min_rtt`
-//!   is never overwritten upward by the 30s refresh timer.
-//! - Holds minimum `cwnd` briefly across a persistent-congestion backoff window so a single ACK
-//!   cannot immediately undo persistent-congestion recovery.
+//! 给 `quinn` 用的 Brutal 拥塞控制器（`ControllerFactory`）。能容忍策略性丢包，并带队列保护。
+//! 专给高 RTT、有策略性丢包的跨境链路的 TCP 批量车道：
+//! - 用 5 秒滑动窗口统计 ACK 和丢包，补偿非拥塞的策略性丢包，避免像 BBR/CUBIC 那样把吞吐打垮。
+//! - 按配置的目标速率（`target_mbps`，限制在 `1..=1000` Mbps）跑，丢包补偿上限 2.5 倍
+//!   （`MIN_ACK_RATE = 0.40`）。`quinn` 的 `Controller` 调的是 `cwnd`
+//!   （干净路径上留 1.5 倍 BDP，给 ACK 聚合），不是严格的逐包 pacing。
+//! - 队列保护：平滑 RTT 比最近的 `min_rtt` 高出 `min_rtt * 0.5 + 20ms`
+//!   （即 `rtt > min_rtt * 1.5 + 20ms`，说明是真的瓶颈排队，不是随机丢包；
+//!   以前更松，是 `min_rtt * 2 + 40ms`）时，按 `min_rtt` 和 `0.5` 倍目标速率
+//!   （1.0 倍 BDP）重算 `cwnd`，让窗口真的缩小、把队列排空，保护同机的游戏 UDP 延迟。
+//!   排队期间，30 秒刷新计时器不会把 `min_rtt` 往上改。
+//! - 持续拥塞回退后，最短 `cwnd` 会保持一小段时间，避免下一个 ACK 立刻把恢复抵消掉。
 
 use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
@@ -23,13 +19,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 const WINDOW_SLOTS: usize = 5;
-const MIN_ACK_RATE: f64 = 0.40; // Caps loss compensation at 1 / 0.40 = 2.5x target rate
+const MIN_ACK_RATE: f64 = 0.40; // 丢包补偿上限：1 / 0.40 = 2.5 倍目标速率
 const MIN_CWND_PACKETS: u64 = 10;
 const MAX_CWND_BYTES: u64 = 32 * 1024 * 1024;
 const MIN_RTT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-/// Queue guard trips once `smoothed_rtt > min_rtt * (1 + QUEUE_RTT_REL_MARGIN) + QUEUE_RTT_ABS_MARGIN`.
-/// e.g. 50ms path: 95ms (was 140ms); 200ms path: 320ms (was 440ms). Converges earlier so a
-/// co-routed game flow sees far less standing queue from the bulk lane.
+/// 队列保护的触发条件：`smoothed_rtt > min_rtt * (1 + QUEUE_RTT_REL_MARGIN) + QUEUE_RTT_ABS_MARGIN`。
+/// 例如 50ms 路径是 95ms（以前 140ms）；200ms 路径是 320ms（以前 440ms）。
+/// 更早收敛，批量车道就不会给同路的游戏流留那么深的排队。
 const QUEUE_RTT_REL_MARGIN: f64 = 0.5;
 const QUEUE_RTT_ABS_MARGIN: Duration = Duration::from_millis(20);
 const QUEUE_THROTTLE_FACTOR: f64 = 0.50;
@@ -45,14 +41,14 @@ struct PktSlot {
     lost_bytes: u64,
 }
 
-/// Factory for creating per-connection Brutal congestion controllers.
+/// 为每条连接创建 Brutal 拥塞控制器的工厂。
 #[derive(Debug, Clone)]
 pub struct BrutalConfig {
     target_bps: u64,
 }
 
 impl BrutalConfig {
-    /// Create a Brutal config targeting `mbps` megabits/sec (clamped to `1..=1000` Mbps).
+    /// 创建目标为 `mbps` 兆比特/秒的 Brutal 配置（限制在 `1..=1000` Mbps）。
     pub fn new(mbps: u32) -> Self {
         let clamped = mbps.clamp(1, 1000) as u64;
         Self {
@@ -75,27 +71,24 @@ const LANE_UNDECIDED_BBR: u8 = 0;
 const LANE_PINNED_BBR: u8 = 1;
 const LANE_TCP_BRUTAL: u8 = 2;
 
-/// Effective server-side congestion-control assignment for a QUIC connection.
+/// 一条服务端 QUIC 连接实际使用的拥塞控制。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerLaneCc {
-    /// Listener uses plain BBR (`--brutal-mbps == 0`), or the connection has not authenticated yet.
+    /// 监听器没用 Brutal（`--brutal-mbps == 0`），或者这条连接还没认证。
     DefaultBbr,
-    /// Irreversibly pinned to BBR because this QUIC connection advertises datagrams (carries
-    /// game UDP as well as proxied HTTP/3-over-UDP downloads, so traffic rate must never promote
-    /// it onto Brutal).
+    /// 这条连接声明了数据报（游戏 UDP 和经代理的 HTTP/3 下载都走它），
+    /// 所以不可逆地钉在 BBR 上，流量再大也不能升到 Brutal。
     PinnedBbr,
-    /// Dedicated authenticated TCP-stream-only lane (`max_datagram_size == None`): uses Brutal.
+    /// 已认证、只跑 TCP 流的专用车道（`max_datagram_size == None`）：用 Brutal。
     TcpBrutal,
 }
 
-/// Server-side lane-isolating Brutal factory:
-/// - Every connection starts on BBR (`LANE_UNDECIDED_BBR`) during handshake / masquerade.
-/// - After authentication, [`configure_server_conn_cc`] inspects negotiated QUIC datagram support:
-///   - `conn.max_datagram_size().is_some()` (the UDP lane shared by game UDP and proxied HTTP/3
-///     downloads) is **irreversibly pinned to BBR** (`LANE_PINNED_BBR`), so concurrent HTTP/3
-///     downloads can never switch the UDP lane onto Brutal.
-///   - `conn.max_datagram_size().is_none()` (the dedicated TCP lane) switches to Brutal
-///     (`LANE_TCP_BRUTAL`).
+/// 服务端按车道隔离的 Brutal 工厂：
+/// - 握手和伪装阶段，每条连接都从 BBR 开始（`LANE_UNDECIDED_BBR`）。
+/// - 认证之后，[`configure_server_conn_cc`] 看协商出来的 QUIC 数据报能力：
+///   - `conn.max_datagram_size().is_some()`（游戏 UDP 和 HTTP/3 下载共用的 UDP 车道）
+///     **不可逆地钉在 BBR**（`LANE_PINNED_BBR`），并发的 HTTP/3 下载不能把 UDP 车道换成 Brutal。
+///   - `conn.max_datagram_size().is_none()`（专用 TCP 车道）切到 Brutal（`LANE_TCP_BRUTAL`）。
 #[derive(Debug, Clone)]
 pub struct ServerBrutalConfig {
     brutal: BrutalConfig,
@@ -120,9 +113,8 @@ impl ControllerFactory for ServerBrutalConfig {
     }
 }
 
-/// Identify a newly authenticated server QUIC connection's lane role and lock its congestion
-/// controller accordingly (`PinnedBbr` for any datagram-capable UDP lane; `TcpBrutal` only for a
-/// dedicated datagram-disabled TCP lane).
+/// 给刚认证的服务端 QUIC 连接判定车道，并锁死拥塞控制。
+/// 能发数据报的 UDP 车道用 `PinnedBbr`；关掉数据报的专用 TCP 车道才用 `TcpBrutal`。
 pub fn configure_server_conn_cc(conn: &quinn::Connection) -> ServerLaneCc {
     let any = conn.congestion_state().into_any();
     let Ok(ctrl) = any.downcast::<LaneBrutalController>() else {
@@ -136,7 +128,7 @@ pub fn configure_server_conn_cc(conn: &quinn::Connection) -> ServerLaneCc {
     }
 }
 
-/// Query the live congestion-control mode of a server QUIC connection.
+/// 查询一条服务端 QUIC 连接当前的拥塞控制模式。
 pub fn inspect_server_conn_cc(conn: &quinn::Connection) -> ServerLaneCc {
     let any = conn.congestion_state().into_any();
     match any.downcast::<LaneBrutalController>() {
@@ -362,11 +354,9 @@ impl BrutalController {
     ) {
         self.smoothed_rtt = smoothed_rtt;
 
-        // If a bounded low-cwnd ProbeRTT window is active, only accept per-packet RTT samples
-        // from packets sent AFTER the probe began (when cwnd was already clamped to min_cwnd),
-        // avoiding pre-probe EWMA lag in `smoothed_rtt`.
-        // If the probe window expires without any qualified sample, keep the old min_rtt,
-        // exit ProbeRTT, and retry after a short cooldown.
+        // 有界的低窗口 ProbeRTT 进行中时，只接受探测开始之后发出的包的逐包 RTT
+        //（那时 cwnd 已经压到 min_cwnd），避免探测前的 EWMA 滞后污染 `smoothed_rtt`。
+        // 探测窗口结束仍没有合格样本时，保留旧的 min_rtt，退出 ProbeRTT，冷却后再试。
         if let (Some(probe_start), Some(until)) = (self.probe_started_at, self.probe_rtt_until) {
             if sent >= probe_start {
                 let sample = packet_rtt.max(Duration::from_millis(1));
@@ -400,9 +390,8 @@ impl BrutalController {
                 self.probe_retry_after = None;
             }
             Some(_) => {
-                // Once min_rtt expires (> 30s without a lower sample), start a bounded low-cwnd
-                // ProbeRTT window (at least 2x smoothed_rtt, clamped to 200ms..1s, so packets
-                // sent under min_cwnd have time to complete a round trip).
+                // min_rtt 过期（超过 30 秒没有更低的样本）后，开一段有界的低窗口 ProbeRTT
+                //（至少 2 倍 smoothed_rtt，限制在 200ms..1s，让 min_cwnd 下发出的包来得及走完一个往返）。
                 let retry_ready = self.probe_retry_after.is_none_or(|t| now >= t);
                 if retry_ready
                     && now.saturating_duration_since(self.min_rtt_at) > MIN_RTT_REFRESH_INTERVAL
@@ -428,11 +417,11 @@ impl BrutalController {
         mtu: u64,
     ) -> u64 {
         let (effective_bps, base_rtt, bdp_gain) = if queuing {
-            // Drain the queue: throttle against propagation min_rtt (not inflated queuing RTT)
-            // with 1.0x BDP so cwnd genuinely drops below the clean-path window.
+            // 排空队列：按传播时延 min_rtt（不是被排队抬高的 RTT）和 1.0 倍 BDP 限速，
+            // 让 cwnd 真的降到干净路径窗口以下。
             ((target_bps as f64) * QUEUE_THROTTLE_FACTOR, min_rtt, 1.0)
         } else {
-            // 1.5x BDP keeps the pipe full under QUIC ACK aggregation while bounding queue depth
+            // 1.5 倍 BDP 在 QUIC ACK 聚合下把管道填满，同时限制队列深度
             (
                 (target_bps as f64) / ack_rate.clamp(MIN_ACK_RATE, 1.0),
                 smoothed_rtt,
@@ -502,8 +491,8 @@ impl Controller for BrutalController {
         let slot = self.slot_mut(now);
         slot.lost_bytes = slot.lost_bytes.saturating_add(lost_bytes);
         if is_persistent_congestion {
-            // Persistent congestion (multiple PTOs): hold minimum safe cwnd for ~2 RTTs
-            // (clamped to 200ms..1s) so the next ACK cannot immediately undo backoff.
+            // 持续拥塞（多次 PTO）：把最小安全 cwnd 保持大约 2 个 RTT
+            //（限制在 200ms..1s），避免下一个 ACK 立刻把回退抵消掉。
             let hold = self
                 .smoothed_rtt
                 .saturating_mul(2)
@@ -547,21 +536,21 @@ mod tests {
     #[test]
     fn brutal_compensates_policy_loss_and_drains_on_queuing() {
         let t0 = Instant::now();
-        // 80 Mbps = 10 MB/s
+        // 80 Mbps 等于 10 MB/s
         let cfg = BrutalConfig::new(80);
         assert_eq!(cfg.target_bps(), 10_000_000);
         let mut ctrl = BrutalController::new(cfg.target_bps(), t0, 1200);
         let init_win = ctrl.initial_window();
         ctrl.record_rtt_sample(t0, t0, Duration::from_millis(50), Duration::from_millis(50));
 
-        // Clean path: 10 MB/s * 0.05s * 1.5 = 750_000 bytes
+        // 干净路径：10 MB/s * 0.05s * 1.5 = 750_000 字节
         ctrl.slot_mut(t0).acked_bytes = 100_000;
         ctrl.refresh_cwnd(t0);
         let clean_cwnd = ctrl.window();
         assert_eq!(clean_cwnd, 750_000);
         assert_eq!(ctrl.initial_window(), init_win);
 
-        // 20% non-congestive loss (RTT still 50ms): ack_rate = 0.8 -> cwnd rises by 1.25x
+        // 20% 非拥塞丢包（RTT 仍是 50ms）：ack_rate = 0.8，cwnd 放大 1.25 倍
         ctrl.slot_mut(t0).lost_bytes = 25_000;
         ctrl.refresh_cwnd(t0);
         let loss_cwnd = ctrl.window();
@@ -570,8 +559,8 @@ mod tests {
             "expected loss compensation: {loss_cwnd} <= {clean_cwnd}"
         );
 
-        // Persistent bottleneck queuing (RTT jumps from 50ms -> 200ms > 50*1.5 + 20 = 95ms):
-        // queue guard uses min_rtt (50ms) * 0.5x * 1.0 BDP = 250_000 bytes, genuinely < clean_cwnd
+        // 持续瓶颈排队（RTT 从 50ms 跳到 200ms，超过 50*1.5 + 20 = 95ms）：
+        // 队列保护按 min_rtt（50ms）* 0.5 倍 * 1.0 BDP = 250_000 字节，确实小于干净路径的 cwnd
         let t_queue = t0 + Duration::from_secs(1);
         ctrl.record_rtt_sample(
             t_queue,
@@ -587,9 +576,8 @@ mod tests {
             "queue guard must shrink cwnd below clean path: {queued_cwnd} >= {clean_cwnd}"
         );
 
-        // Scenario A: After 35s (> 30s refresh interval), a transient dip to 130ms under queuing
-        // enters ProbeRTT at min_cwnd. If ONLY pre-probe packets are ACKed before probe expires,
-        // old min_rtt (50ms) MUST be preserved and ProbeRTT exits cleanly with retry cooldown.
+        // 场景 A：35 秒后（超过 30 秒刷新间隔），排队中短暂降到 130ms 会以 min_cwnd 进入 ProbeRTT。
+        // 若探测结束前只 ACK 了探测前发出的包，必须保留旧的 min_rtt（50ms），并干净退出 ProbeRTT、进入重试冷却。
         let t_probe_a = t0 + Duration::from_secs(35);
         ctrl.on_ack_sample(
             t_probe_a,
@@ -603,7 +591,7 @@ mod tests {
             ctrl.min_cwnd(),
             "expired min_rtt must enter low-cwnd ProbeRTT"
         );
-        // Pre-probe packet ACK arrives after probe deadline (260ms): sent < t_probe_a -> ignored
+        // 探测截止（260ms）之后才到达的探测前包 ACK：sent < t_probe_a，忽略
         ctrl.on_ack_sample(
             t_probe_a + Duration::from_millis(300),
             t_probe_a - Duration::from_millis(50),
@@ -620,7 +608,7 @@ mod tests {
             "ProbeRTT must exit after deadline"
         );
 
-        // During the 5s retry cooldown, ACKs must NOT prematurely restart ProbeRTT.
+        // 5 秒重试冷却期内，ACK 不得提前重新进入 ProbeRTT。
         ctrl.on_ack_sample(
             t_probe_a + Duration::from_secs(2),
             t_probe_a + Duration::from_millis(1850),
@@ -632,9 +620,9 @@ mod tests {
             "cooldown must prevent immediate ProbeRTT restart"
         );
 
-        // Scenario B: After the 5s retry cooldown, ProbeRTT uses per-packet `now - sent` RTT
-        // rather than lagging `smoothed_rtt` (e.g. smoothed_rtt still 200ms while post-probe
-        // packet actually completed in 60ms -> min_rtt adopts 60ms, not 200ms).
+        // 场景 B：5 秒重试冷却之后，ProbeRTT 用逐包的 `now - sent` RTT，
+        // 而不是滞后的 `smoothed_rtt`（例如 smoothed_rtt 仍是 200ms，探测后的包实际 60ms 完成，
+        // min_rtt 应采用 60ms，而不是 200ms）。
         let t_probe_b = t_probe_a + Duration::from_secs(6);
         ctrl.on_ack_sample(
             t_probe_b,
@@ -643,15 +631,15 @@ mod tests {
             Duration::from_millis(200),
         );
         assert_eq!(ctrl.window(), ctrl.min_cwnd());
-        // Post-probe packet sent at t_probe_b + 50ms, ACKed at t_probe_b + 110ms (packet RTT = 60ms)
-        // even though EWMA smoothed_rtt is still lagging at 180ms.
+        // 探测后的包在 t_probe_b + 50ms 发出，t_probe_b + 110ms 被 ACK（包 RTT = 60ms），
+        // 即使 EWMA smoothed_rtt 仍滞后在 180ms。
         ctrl.on_ack_sample(
             t_probe_b + Duration::from_millis(110),
             t_probe_b + Duration::from_millis(50),
             10_000,
             Duration::from_millis(180),
         );
-        // Probe completes at t_probe_b + 450ms (>= 400ms) with another post-probe packet (70ms).
+        // 探测在 t_probe_b + 450ms（>= 400ms）结束，再带一个探测后的包（70ms）。
         ctrl.on_ack_sample(
             t_probe_b + Duration::from_millis(450),
             t_probe_b + Duration::from_millis(380),
@@ -665,7 +653,7 @@ mod tests {
         );
         assert!(ctrl.window() > ctrl.min_cwnd());
 
-        // 100% loss blackout: ack_rate clamped to MIN_ACK_RATE (never NaN / unbounded)
+        // 100% 丢包黑洞：ack_rate 被夹到 MIN_ACK_RATE（不会变成 NaN，也不会无界放大）
         let t_loss = t_probe_b + Duration::from_secs(1);
         ctrl.slot_mut(t_loss).acked_bytes = 0;
         ctrl.slot_mut(t_loss).lost_bytes = 100_000;
@@ -687,11 +675,11 @@ mod tests {
         let udp_lane = build(factory.clone());
         let tcp_lane = build(factory);
 
-        // Starts undecided on BBR (handshake / unauthenticated masquerade).
+        // 一开始未判定，走 BBR（握手 / 未认证的伪装阶段）。
         assert_eq!(udp_lane.current_mode(), ServerLaneCc::DefaultBbr);
         assert_eq!(udp_lane.window(), udp_lane.bbr.window());
 
-        // Pinning the UDP lane is shared across clones (`conn.congestion_state()`) and irreversible.
+        // UDP 车道的钉死在各个克隆之间共享（`conn.congestion_state()`），且不可逆。
         let udp_clone = udp_lane
             .clone_box()
             .into_any()
@@ -703,7 +691,7 @@ mod tests {
         assert!(!udp_lane.uses_brutal());
         assert_eq!(udp_lane.window(), udp_lane.bbr.window());
 
-        // Dedicated TCP lane switches cleanly to Brutal across clones.
+        // 专用 TCP 车道在各个克隆上干净地切到 Brutal。
         let tcp_clone = tcp_lane
             .clone_box()
             .into_any()
@@ -721,10 +709,10 @@ mod tests {
         let mut ctrl = BrutalController::new(BrutalConfig::new(80).target_bps(), t0, 1200);
         let rtt = Duration::from_millis(50);
         ctrl.record_rtt_sample(t0, t0, rtt, rtt);
-        // 90ms: below the 95ms guard -> not queuing.
+        // 90ms：低于 95ms 的保护阈值，不算排队。
         ctrl.smoothed_rtt = Duration::from_millis(90);
         assert!(!ctrl.is_queuing());
-        // 110ms: legacy guard (140ms) would still push full rate; new guard drains.
+        // 110ms：旧保护阈值（140ms）仍会全速推；新阈值会开始排空。
         ctrl.smoothed_rtt = Duration::from_millis(110);
         assert!(ctrl.is_queuing());
     }
@@ -740,7 +728,7 @@ mod tests {
         let normal_cwnd = ctrl.window();
         assert!(normal_cwnd > ctrl.min_cwnd());
 
-        // Trigger persistent congestion: cwnd drops to min_cwnd and stays there on immediate ACKs
+        // 触发持续拥塞：cwnd 降到 min_cwnd，紧接着的 ACK 也不会把它抬回去
         ctrl.on_congestion_event(t0 + Duration::from_millis(10), t0, true, 12_000);
         assert_eq!(ctrl.window(), ctrl.min_cwnd());
 
@@ -751,7 +739,7 @@ mod tests {
             "backoff should hold across early ACKs"
         );
 
-        // After backoff window expires (> 200ms), cwnd recovers
+        // 回退窗口结束（超过 200ms）后，cwnd 恢复
         ctrl.on_ack_sample(
             t0 + Duration::from_millis(300),
             t0 + Duration::from_millis(250),

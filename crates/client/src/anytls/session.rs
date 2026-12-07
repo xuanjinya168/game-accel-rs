@@ -29,9 +29,9 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const AUTH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNACK_WATCH_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_RX_QUEUE: usize = 128;
-/// On a shared multiplexed session (UoT), how long the reader may wait for a single slow
-/// stream whose 128-slot queue is full before evicting only that stream. Bounded so one
-/// stalled consumer can never freeze every other UDP/DNS flow on the same TLS session.
+/// 共享的多路复用会话（UoT）上，某一条流的 128 槽队列满了之后，读端最多再等这么久，
+/// 然后只踢掉这一条流。加上上限之后，一个卡住的消费者不可能把同一条 TLS 会话上
+/// 其他所有 UDP/DNS 流一起冻住。
 pub(super) const SLOW_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 const SESSION_TX_QUEUE: usize = 256;
 const CLIENT_WRITE_BATCH_BYTES: usize = 64 * 1024;
@@ -71,15 +71,14 @@ pub(super) enum StreamEvent {
 pub(super) struct StreamSlot {
     tx: mpsc::Sender<StreamEvent>,
     synack_notify: Mutex<Option<oneshot::Sender<()>>>,
-    /// Start of the current receive-queue saturation episode (cleared when an event is
-    /// accepted without waiting); bounds the TOTAL stall one slow stream may cause.
+    /// 当前这次接收队列饱和从什么时候开始（有事件不用等就收下时清掉）；
+    /// 限制一条慢流能造成的总停顿。
     congested_since: Mutex<Option<Instant>>,
 }
 
-/// Closes a session when dropped unless disarmed: used where an `await` holding a freshly
-/// dialed session can be cancelled (probe races, connect timeouts), since the background
-/// reader/writer tasks keep their own `Arc` and would otherwise keep the socket open until
-/// the peer gives up.
+/// 丢弃时关掉会话，除非已经解除武装。用在持有一条刚拨通的会话去做 `await`、
+/// 而这次等待可能被取消的地方（探测竞速、连接超时）。后台读写任务各自持有 `Arc`，
+/// 不这样的话套接字会一直开到对端放弃。
 pub(crate) struct SessionCloseGuard(Option<Arc<AnyTlsSession>>);
 
 impl SessionCloseGuard {
@@ -93,7 +92,7 @@ impl SessionCloseGuard {
             .expect("guard holds a session until disarmed")
     }
 
-    /// Keep the session open and hand it back.
+    /// 保持会话开着，并把它交回去。
     pub(crate) fn disarm(mut self) -> Arc<AnyTlsSession> {
         self.0.take().expect("guard holds a session until disarmed")
     }
@@ -112,8 +111,8 @@ pub(super) type AllSessions = Arc<Mutex<HashMap<u64, Weak<AnyTlsSession>>>>;
 
 enum ServerReadOutcome {
     Frame(FrameHeader, Bytes),
-    /// Peer explicitly sent non-AnyTLS bytes before authentication completed (e.g. `'H'` from an
-    /// HTTP/1.1 fallback response when our password hash was rejected).
+    /// 认证完成前，对端明确发来了非 AnyTLS 的字节（例如密码哈希被拒绝后，
+    /// HTTP/1.1 回退响应里的 `'H'`）。
     PreAuthFallback(u8),
     Io(io::Error),
 }
@@ -128,10 +127,10 @@ async fn read_server_frame<R: AsyncRead + Unpin>(
             Err(e) => ServerReadOutcome::Io(e),
         };
     }
-    // Pre-auth: inspect the 1st command byte before reading `hdr.length` payload bytes.
-    // - An immediate EOF / reset yields `Io(e)` (network/server drop, retryable on backup IPs).
-    // - An out-of-range command byte (e.g. `0x48` `'H'` from `"HTTP/1.1 404..."`) proves the peer
-    //   spoke non-AnyTLS fallback right away without misinterpreting `"1."` as a 12,590B frame.
+    // 认证前：先看第 1 个命令字节，再按 `hdr.length` 去读载荷。
+    // - 立刻 EOF 或被重置，得到 `Io(e)`（网络或服务端断开，备用 IP 上可以重试）。
+    // - 命令字节超出范围（例如 `"HTTP/1.1 404..."` 里的 `0x48` `'H'`）说明对端
+    //   立刻说了非 AnyTLS 的回退，而不是把 `"1."` 误读成一帧 12590 字节。
     let mut cmd_byte = [0u8; 1];
     if let Err(e) = reader.read_exact(&mut cmd_byte).await {
         return ServerReadOutcome::Io(e);
@@ -175,18 +174,17 @@ pub(crate) struct AnyTlsSession {
     heart_waiters: DashMap<u32, oneshot::Sender<Instant>>,
     next_heart_id: AtomicU32,
     server_settings_rx: watch::Receiver<Option<u8>>,
-    /// Populated ONLY when the peer sent explicit rejection evidence (`CMD_ALERT` or a
-    /// non-AnyTLS fallback response before authentication completed).
+    /// 只有对端发来明确拒绝证据时才填上（`CMD_ALERT`，或认证完成前的非 AnyTLS 回退响应）。
     auth_rejected: Mutex<Option<String>>,
-    /// First underlying transport I/O error observed on reader/writer before `close()`.
+    /// `close()` 之前，读写端观察到的第一个底层传输 I/O 错误。
     disconnect_reason: Mutex<Option<String>>,
-    /// Set to `true` once we receive any valid AnyTLS v2 server frame (`cmdServerSettings` or `cmdHeartResponse`).
+    /// 收到任意一帧合法的 AnyTLS v2 服务端帧（`cmdServerSettings` 或 `cmdHeartResponse`）后设为 `true`。
     verified_peer: AtomicBool,
     pub(super) idle_pool: Option<IdlePool>,
     all_sessions: Option<AllSessions>,
-    /// Shared multiplexed session (e.g. the UoT session carrying every UDP/DNS flow):
-    /// a stream whose receive queue stays full beyond `SLOW_STREAM_SEND_TIMEOUT` is evicted
-    /// instead of blocking the reader (and therefore every other stream) indefinitely.
+    /// 共享的多路复用会话（例如承载全部 UDP/DNS 流的 UoT 会话）：
+    /// 某条流的接收队列满的时间超过 `SLOW_STREAM_SEND_TIMEOUT` 就被踢掉，
+    /// 而不是让读端（以及因此所有其他流）无限期堵住。
     evict_slow_streams: AtomicBool,
     slow_stream_timeout_ms: AtomicU64,
 }
@@ -289,10 +287,9 @@ impl AnyTlsSession {
             slow_stream_timeout_ms: AtomicU64::new(SLOW_STREAM_SEND_TIMEOUT.as_millis() as u64),
         });
 
-        // Writer task owns TLS write half + stateful PaddingShaper.
-        // Watches `closed_rx` both while idle AND while blocked in a socket write, so
-        // `session.close()` always ends this task (and frees the OS socket) even if `write_tx`
-        // was full when `close()` ran and its `WriteCmd::Close` could not be enqueued.
+        // 写任务拥有 TLS 写半边和有状态的 PaddingShaper。
+        // 空闲时以及堵在套接字写里时都盯着 `closed_rx`，这样即使 `close()` 时 `write_tx`
+        // 是满的、`WriteCmd::Close` 没能入队，`session.close()` 也总能结束这个任务并释放操作系统套接字。
         let writer_sess = session.clone();
         let writer_padding = padding.clone();
         let mut writer_closed = session.closed_rx.clone();
@@ -345,8 +342,8 @@ impl AnyTlsSession {
                 let mut should_close = encode_into(&mut wire, &mut shaper, first_cmd);
                 let mut count = 1usize;
 
-                // Only coalesce queued frames after the initial PaddingShaper phase finishes,
-                // preserving exact per-packet TLS record shaping during session startup.
+                // 只在最初的 PaddingShaper 阶段结束之后才合并排队的帧，
+                // 会话启动期间仍按包精确整形 TLS 记录。
                 while !should_close
                     && !shaper.is_shaping()
                     && wire.len() < CLIENT_WRITE_BATCH_BYTES
@@ -387,9 +384,9 @@ impl AnyTlsSession {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .get_or_insert_with(|| format!("AnyTLS 写入连接断开: {e}"));
-                            // Give `reader_task` a brief window to consume any pending `CMD_ALERT`
-                            // or HTTP fallback bytes already sitting in `tls_read` before firing
-                            // `closed_rx` (which cancels `reader_task`).
+                            // 给 `reader_task` 一小段时间，去消化 `tls_read` 里已经躺着的
+                            // `CMD_ALERT` 或 HTTP 回退字节，然后再触发 `closed_rx`
+                            //（那会取消 `reader_task`）。
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(100),
                                 writer_closed.changed(),
@@ -408,9 +405,9 @@ impl AnyTlsSession {
             writer_sess.close();
         });
 
-        // Reader task owns TLS read half and dispatches inbound AnyTLS frames.
-        // Selects on `closed_rx` so `session.close()` drops `tls_read` immediately instead of
-        // leaking a zombie Established TCP socket when the remote FIN was lost at a NAT.
+        // 读任务拥有 TLS 读半边，并分发入站的 AnyTLS 帧。
+        // 同时等 `closed_rx`，这样 `session.close()` 会立刻丢掉 `tls_read`，
+        // 而不是在远端 FIN 被 NAT 弄丢时泄漏一只僵尸的已建立 TCP 套接字。
         let reader_sess = session.clone();
         let reader_padding = padding.clone();
         let mut reader_closed = session.closed_rx.clone();
@@ -489,9 +486,8 @@ impl AnyTlsSession {
                     }
                     CMD_FIN => {
                         if let Some((_, slot)) = reader_sess.streams.remove(&hdr.stream_id) {
-                            // Never block on FIN: if the queue is full, dropping our last
-                            // `Sender` (the slot) closes the channel, which the receiver
-                            // observes as EOF right after draining the queued data.
+                            // FIN 上绝不等待：队列满了就丢掉我们最后的 `Sender`（那个槽），
+                            // 通道关闭后，接收方把已排队的数据排空就会看到 EOF。
                             let _ = slot.tx.try_send(StreamEvent::Eof);
                         }
                     }
@@ -551,8 +547,8 @@ impl AnyTlsSession {
             reader_sess.close();
         });
 
-        // Protocol requirement: every new client session MUST send `cmdSettings` first.
-        // Guarded: if this `await` is cancelled, the just-spawned tasks must not keep the socket.
+        // 协议要求：每个新的客户端会话必须先发 `cmdSettings`。
+        // 有保护：这次 `await` 被取消时，刚拉起来的任务不能把套接字留着。
         let guard = SessionCloseGuard::new(session);
         let settings_payload = encode_string_map(&[
             ("v", &PROTOCOL_VERSION.to_string()),
@@ -586,8 +582,8 @@ impl AnyTlsSession {
         self.closed_rx.clone()
     }
 
-    /// Mark this session as a shared multiplexed session whose slow streams get evicted
-    /// (see [`SLOW_STREAM_SEND_TIMEOUT`]) instead of applying head-of-line backpressure.
+    /// 把这个会话标成共享的多路复用会话：慢流会被踢掉
+    /// （见 [`SLOW_STREAM_SEND_TIMEOUT`]），而不是施加队头反压。
     pub(super) fn set_evict_slow_streams(&self, on: bool) {
         self.evict_slow_streams.store(on, Ordering::Relaxed);
     }
@@ -598,12 +594,11 @@ impl AnyTlsSession {
             .store(timeout.as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// Deliver an inbound event to one stream from the reader task.
-    ///
-    /// Fast path is a non-blocking `try_send`. When the stream's queue is full:
-    /// - dedicated (pooled TCP) sessions keep classic backpressure (await the consumer);
-    /// - shared sessions wait at most `slow_stream_timeout`, then evict ONLY that stream
-    ///   (unregister + `cmdFIN` to the server) so every other stream keeps flowing.
+    /// 从读任务把一个入站事件交给某一条流。
+    /// 快路径是不阻塞的 `try_send`。这条流的队列满了时：
+    /// - 专用（池化 TCP）会话保持原来的反压（等待消费者）；
+    /// - 共享会话最多等 `slow_stream_timeout`，然后只踢掉这一条流
+    ///   （注销并向服务端发 `cmdFIN`），其他流继续走。
     async fn deliver(&self, stream_id: u32, slot: &StreamSlot, ev: StreamEvent) {
         let ev = match slot.tx.try_send(ev) {
             Ok(()) => {
@@ -620,8 +615,8 @@ impl AnyTlsSession {
             let _ = slot.tx.send(ev).await;
             return;
         }
-        // Cumulative stall budget per saturation episode: a consumer that frees one slot just
-        // before each wait would expire can no longer delay the other streams indefinitely.
+        // 每次饱和的累计停顿预算：消费者若在每次等待到期前刚好腾出一个槽，
+        // 也不能再无限期拖住其他流。
         let timeout = Duration::from_millis(self.slow_stream_timeout_ms.load(Ordering::Relaxed));
         let now = Instant::now();
         let since = *slot
@@ -641,18 +636,17 @@ impl AnyTlsSession {
         }
     }
 
-    /// Unregister a stream and tell the server to close it. Dropping the registry's `Sender`
-    /// lets the local receiver drain what is already queued and then observe EOF.
+    /// 注销一条流，并告诉服务端关掉它。丢掉注册表里的 `Sender` 后，
+    /// 本地接收方可以把已经排队的数据排空，然后看到 EOF。
     pub(super) fn evict_stream(&self, stream_id: u32) {
         if self.streams.remove(&stream_id).is_some() {
             self.send_fin_reliably(stream_id);
         }
     }
 
-    /// Enqueue `cmdFIN` without losing it when the write queue is momentarily full: fast path
-    /// `try_send`, otherwise a tiny task waits for room (it ends by itself once the session
-    /// writer goes away). Callers must have just removed `stream_id` from `streams`, which also
-    /// stops `StreamGuard` from sending a duplicate.
+    /// 写队列暂时满时也不丢掉 `cmdFIN`：快路径用 `try_send`，否则起一个很小的任务等空位
+    /// （会话写端消失后它自己会结束）。调用方必须刚刚把 `stream_id` 从 `streams` 里拿掉，
+    /// 这样 `StreamGuard` 也不会再发一份重复的。
     pub(super) fn send_fin_reliably(&self, stream_id: u32) {
         if self.is_closed() {
             return;
@@ -678,7 +672,7 @@ impl AnyTlsSession {
         let _ = self.closed_tx.send(true);
         let _ = self.write_tx.try_send(WriteCmd::Close);
 
-        // Unblock any active streams & heartbeat waiters.
+        // 唤醒所有还在活动的流和心跳等待者。
         let sids: Vec<u32> = self.streams.iter().map(|e| *e.key()).collect();
         for sid in sids {
             self.streams.remove(&sid);
@@ -696,10 +690,9 @@ impl AnyTlsSession {
         }
     }
 
-    /// Build the error for a closed session across every exit path (`is_closed`, closed
-    /// `write_tx`, or dropped heartbeat waiter) so explicit `AuthRejected` evidence (`CMD_ALERT`
-    /// or pre-auth fallback) is never lost when the reader closed the session before `ping_rtt`
-    /// started or while enqueuing the heartbeat.
+    /// 给已关闭的会话构造错误，覆盖每一种退出路径（`is_closed`、已关闭的
+    /// `write_tx`，或被丢掉的心跳等待者），这样明确的 `AuthRejected` 证据（`CMD_ALERT`
+    /// 或认证前回退）不会因为读端在 `ping_rtt` 开始前或入队心跳时关掉会话而丢掉。
     fn closed_session_error(&self, fallback: &str) -> anyhow::Error {
         if let Some(detail) = self
             .auth_rejected
@@ -720,7 +713,7 @@ impl AnyTlsSession {
         anyhow::anyhow!("{fallback}")
     }
 
-    /// Send an AnyTLS v2 `cmdHeartRequest` and measure round-trip latency.
+    /// 发送 AnyTLS v2 的 `cmdHeartRequest`，并测量往返时延。
     pub(crate) async fn ping_rtt(&self, timeout: Duration) -> Result<u64> {
         if self.is_closed() {
             return Err(self.closed_session_error("AnyTLS 会话已关闭"));
@@ -758,7 +751,7 @@ impl AnyTlsSession {
         }
     }
 
-    /// Wait briefly for initial `cmdServerSettings` + `cmdHeartResponse` to verify auth & RTT.
+    /// 短暂等待最初的 `cmdServerSettings` 和 `cmdHeartResponse`，用来确认认证和 RTT。
     pub(super) async fn verify_v2_and_measure_rtt(&self, timeout: Duration) -> Result<u64> {
         let rtt = self.ping_rtt(timeout).await?;
         let mut rx = self.server_settings_rx.clone();
@@ -768,8 +761,8 @@ impl AnyTlsSession {
         Ok(rtt)
     }
 
-    /// Open a new logical stream on this session, sending `cmdSYN` + `cmdPSH(SocksAddr)` and
-    /// flushing pkt 1 when this is a freshly buffered session.
+    /// 在这个会话上开一条新的逻辑流，发送 `cmdSYN` 和 `cmdPSH(SocksAddr)`。
+    /// 若这是一条刚缓冲起来的会话，把第 1 个包刷出去。
     pub(crate) async fn open_stream(
         self: &Arc<Self>,
         target: &TargetAddr,
@@ -781,8 +774,8 @@ impl AnyTlsSession {
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (ev_tx, ev_rx) = mpsc::channel(STREAM_RX_QUEUE);
 
-        // On reused v2 sessions (`sid >= 2`), watch for `cmdSYNACK` within 3s so half-open
-        // black-holed TCP sessions are evicted quickly (matches `anytls-go`).
+        // 复用的 v2 会话（`sid >= 2`）上，3 秒内等 `cmdSYNACK`，这样半开、被黑洞的
+        // TCP 会话能尽快清掉（与 `anytls-go` 一致）。
         let synack_tx = if sid >= 2 && self.peer_version() >= 2 {
             let (tx, rx) = oneshot::channel();
             let sess = self.clone();
@@ -815,7 +808,7 @@ impl AnyTlsSession {
         let mut addr_buf = BytesMut::with_capacity(64);
         target.encode_into(&mut addr_buf)?;
 
-        // Coalesce `cmdSYN` with `cmdSettings` (if buffering) and flush together with `SocksAddr`.
+        // 把 `cmdSYN` 和 `cmdSettings`（若还在缓冲）拼在一起，再和 `SocksAddr` 一起刷出。
         if self
             .write_tx
             .send(WriteCmd::Control {
@@ -858,8 +851,8 @@ mod tests {
     use super::*;
     use crate::quic::build_rustls_client_config;
 
-    /// Evicting a slow stream while the session write queue is full must still deliver
-    /// `cmdFIN` (otherwise the server keeps the stream + its UDP socket forever).
+    /// 会话写队列已满时踢掉慢流，仍然必须把 `cmdFIN` 送出去
+    /// （否则服务端会永远留着这条流和它的 UDP 套接字）。
     #[tokio::test]
     async fn evicted_stream_fin_survives_full_write_queue() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -910,7 +903,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Fill kernel buffers until the writer blocks, then fill the write queue completely.
+        // 先把内核缓冲填到写端堵住，再把写队列完全填满。
         let chunk = Bytes::from(vec![0x5au8; 60 * 1024]);
         let mut full = false;
         for _ in 0..400 {
@@ -951,10 +944,9 @@ mod tests {
         sess.close();
     }
 
-    /// Pre-auth connection drop / TCP reset (after TLS handshake + heartbeat send, before any
-    /// server frame arrives) must stay retryable (`ConnectError::Other`) so multi-IP nodes try
-    /// backup addresses instead of misreporting a bad password. Explicit `CMD_ALERT` and HTTP
-    /// fallback responses must still return `ConnectError::AuthRejected`.
+    /// 认证前连接被丢或 TCP 重置（TLS 握手和心跳已发出，但还没有任何服务端帧）
+    /// 必须保持可重试（`ConnectError::Other`），这样多 IP 节点会去试备用地址，
+    /// 而不是误报密码错误。明确的 `CMD_ALERT` 和 HTTP 回退响应仍然返回 `ConnectError::AuthRejected`。
     #[tokio::test]
     async fn pre_auth_disconnect_stays_retryable_while_explicit_rejection_is_not() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -969,7 +961,7 @@ mod tests {
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
 
-        // 1. Peer accepts TLS, reads auth + heartbeat, then drops without sending any frame.
+        // 1. 对端接受 TLS，读了认证和心跳，然后不发任何帧就断开。
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let drop_addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -977,7 +969,7 @@ mod tests {
             let mut tls = acceptor.clone().accept(tcp).await.unwrap();
             let mut sink = [0u8; 128];
             let _ = tls.read(&mut sink).await;
-            // Abrupt drop before sending any server frame (simulates network reset / dead edge).
+            // 还没发任何服务端帧就突然断开（模拟网络重置或挂掉的边缘节点）。
             drop(tls);
         });
 
@@ -1001,7 +993,7 @@ mod tests {
             "pre-auth network drop must be retryable, got: {classified:?}"
         );
 
-        // 2. Peer explicitly sends CMD_ALERT -> non-retryable AuthRejected.
+        // 2. 对端明确发送 CMD_ALERT，得到不可重试的 AuthRejected。
         let cert2 = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let srv_cfg2 = rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -1050,8 +1042,8 @@ mod tests {
             "CMD_ALERT must classify as non-retryable AuthRejected"
         );
 
-        // 3. Even if the reader already received CMD_ALERT and closed the session *before*
-        // `ping_rtt()` is called, the early `is_closed()` exit must still return AuthRejected.
+        // 3. 即使读端已经收到 CMD_ALERT 并在调用 `ping_rtt()` 之前关掉了会话，
+        // 提前的 `is_closed()` 退出仍然必须返回 AuthRejected。
         let cert3 = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let srv_cfg3 = rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -1066,7 +1058,7 @@ mod tests {
         tokio::spawn(async move {
             let (tcp, _) = listener3.accept().await.unwrap();
             let mut tls = acceptor3.accept(tcp).await.unwrap();
-            // Immediately send CMD_ALERT without waiting for cmdHeartRequest.
+            // 不等 cmdHeartRequest，立刻发送 CMD_ALERT。
             let alert = encode_frame(CMD_ALERT, 0, b"rejected immediately").unwrap();
             tls.write_all(&alert).await.unwrap();
             let _ = tls.shutdown().await;
@@ -1113,7 +1105,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        // Accept TCP and hold the socket open without speaking TLS.
+        // 接受 TCP，但把套接字开着、不说 TLS。
         let stall_server = tokio::spawn(async move {
             let (_sock, _) = listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(5)).await;

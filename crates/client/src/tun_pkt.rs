@@ -1,9 +1,8 @@
-//! Self-contained IPv4/IPv6 + UDP packet codec with RFC 791 IPv4 fragment reassembly
-//! and egress fragmentation for Wintun TUN mode.
-//!
-//! Bypasses `netstack-smoltcp`'s UDP stream (which returns `Poll::Ready(None)` — i.e. EOF —
-//! on the first fragmented/truncated UDP packet, terminating the TUN data plane) while
-//! keeping `netstack-smoltcp` solely for user-space TCP termination.
+//! 自包含的 IPv4/IPv6 加 UDP 包编解码，带 RFC 791 的 IPv4 分片重组，
+//! 以及 Wintun TUN 模式的出站分片。
+//! 绕开 `netstack-smoltcp` 的 UDP 流（它在第一个分片或不完整的 UDP 包上会返回
+//! `Poll::Ready(None)`，也就是 EOF，从而结束 TUN 数据面），
+//! 而 `netstack-smoltcp` 只留下来做用户态 TCP 终结。
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -21,18 +20,18 @@ const FRAG_TTL: Duration = Duration::from_secs(10);
 const MAX_PENDING_FRAGS: usize = 256;
 const MAX_IP_PAYLOAD: usize = 65_535;
 
-/// Classification of a raw IP packet read from the Wintun interface.
+/// 从 Wintun 接口读到的原始 IP 包的分类。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TunIngressPacket {
-    /// Complete (or freshly reassembled) UDP datagram ready for direct/tunnel forwarding.
+    /// 完整的（或刚重组好的）UDP 数据报，可以直接或进隧道转发。
     Udp {
         payload: Vec<u8>,
         src: SocketAddr,
         dst: SocketAddr,
     },
-    /// Complete IPv4/IPv6 TCP packet to forward into `netstack-smoltcp`.
+    /// 完整的 IPv4/IPv6 TCP 包，转进 `netstack-smoltcp`。
     Tcp(Vec<u8>),
-    /// Packet consumed as a partial IPv4 fragment, multicast/broadcast, non-TCP/UDP, or invalid.
+    /// 被吃掉的包：不完整的 IPv4 分片、组播或广播、非 TCP/UDP，或非法包。
     Drop,
 }
 
@@ -102,7 +101,7 @@ impl FragBuffer {
     }
 }
 
-/// Bounded IPv4 fragment reassembler + raw TUN packet classifier.
+/// 有界的 IPv4 分片重组器，以及原始 TUN 包分类器。
 pub(crate) struct TunIngressParser {
     frags: HashMap<FragKey, FragBuffer>,
     last_sweep: Instant,
@@ -118,8 +117,8 @@ impl TunIngressParser {
         }
     }
 
-    /// Parse a raw IP packet read from the TUN adapter. Never errors or panics on malformed
-    /// or fragmented input — callers can safely keep running forever.
+    /// 解析从 TUN 适配器读到的原始 IP 包。畸形或分片的输入不会报错，也不会 panic，
+    /// 调用方可以安全地一直跑下去。
     pub(crate) fn parse(&mut self, raw: &[u8]) -> TunIngressPacket {
         self.parse_at(raw, Instant::now())
     }
@@ -173,7 +172,7 @@ impl TunIngressParser {
             };
         }
 
-        // Fragmented IPv4 packet: reassemble before upper-layer parsing.
+        // 分片的 IPv4 包：上层解析之前先重组。
         if ip_payload.is_empty() || frag_offset.saturating_add(ip_payload.len()) > MAX_IP_PAYLOAD {
             return TunIngressPacket::Drop;
         }
@@ -216,7 +215,7 @@ impl TunIngressParser {
         match proto {
             PROTO_UDP => parse_udp_datagram(IpAddr::V4(src_ip), IpAddr::V4(dst_ip), &assembled),
             PROTO_TCP => {
-                // Rebuild a single unfragmented IPv4 packet for netstack-smoltcp if it fits u16.
+                // 若能放进 u16，就重组成一个不分片的 IPv4 包交给 netstack-smoltcp。
                 let Some(new_total) = u16::try_from(IPV4_MIN_HEADER + assembled.len()).ok() else {
                     return TunIngressPacket::Drop;
                 };
@@ -304,9 +303,8 @@ fn parse_udp_datagram(src_ip: IpAddr, dst_ip: IpAddr, udp: &[u8]) -> TunIngressP
     }
 }
 
-/// Build one or more IP packets carrying a UDP datagram from `src` to `dst`, automatically
-/// fragmenting IPv4 packets when `20 + 8 + payload.len() > mtu` so replies larger than
-/// `TUN_MTU` are cleanly reassembled by Windows and delivered to the app / Hyper-V VM.
+/// 构造一个或多个从 `src` 到 `dst`、承载 UDP 数据报的 IP 包。当 `20 + 8 + payload.len()` 大于 `mtu` 时
+/// 自动给 IPv4 分片，这样大于 `TUN_MTU` 的应答能被 Windows 干净地重组，并交给应用或 Hyper-V 虚拟机。
 #[cfg(test)]
 pub(crate) fn build_udp_ip_packets(
     payload: &[u8],
@@ -320,11 +318,9 @@ pub(crate) fn build_udp_ip_packets(
     out
 }
 
-/// Same as [`build_udp_ip_packets`] but appends into a caller-owned (reusable) `out` vector.
-///
-/// Unfragmented IPv4 fast path: exactly one heap allocation of `20 + 8 + payload.len()` bytes;
-/// the IPv4 header, UDP header and payload are written straight into it and the UDP checksum
-/// is computed in place (no intermediate UDP buffer, no extra copies).
+/// 和 [`build_udp_ip_packets`] 一样，但追加到调用方拥有的（可复用的）`out` 向量里。
+/// 不分片的 IPv4 快路径：正好一次堆分配，大小是 `20 + 8 + payload.len()` 字节；
+/// IPv4 头、UDP 头和载荷直接写进去，UDP 校验和就地计算（没有中间 UDP 缓冲，也没有额外拷贝）。
 pub(crate) fn build_udp_ip_packets_into(
     payload: &[u8],
     src: SocketAddr,
@@ -356,7 +352,7 @@ pub(crate) fn build_udp_ip_packets_into(
                 pkt.extend_from_slice(&src_v4.port().to_be_bytes());
                 pkt.extend_from_slice(&dst_v4.port().to_be_bytes());
                 pkt.extend_from_slice(&udp_len_u16.to_be_bytes());
-                pkt.extend_from_slice(&[0, 0]); // checksum placeholder
+                pkt.extend_from_slice(&[0, 0]); // 校验和占位
                 pkt.extend_from_slice(payload);
                 let csum = udp_v4_checksum(*src_v4.ip(), *dst_v4.ip(), &pkt[IPV4_MIN_HEADER..]);
                 pkt[IPV4_MIN_HEADER + 6..IPV4_MIN_HEADER + 8].copy_from_slice(&csum.to_be_bytes());
@@ -364,12 +360,12 @@ pub(crate) fn build_udp_ip_packets_into(
                 return;
             }
 
-            // Fragmented slow path (reply larger than the TUN MTU).
+            // 分片的慢路径（应答大于 TUN MTU）。
             let mut udp = Vec::with_capacity(udp_len_u16 as usize);
             udp.extend_from_slice(&src_v4.port().to_be_bytes());
             udp.extend_from_slice(&dst_v4.port().to_be_bytes());
             udp.extend_from_slice(&udp_len_u16.to_be_bytes());
-            udp.extend_from_slice(&[0, 0]); // checksum placeholder
+            udp.extend_from_slice(&[0, 0]); // 校验和占位
             udp.extend_from_slice(payload);
 
             let csum = udp_v4_checksum(*src_v4.ip(), *dst_v4.ip(), &udp);
@@ -404,10 +400,10 @@ pub(crate) fn build_udp_ip_packets_into(
         }
         (SocketAddr::V6(src_v6), SocketAddr::V6(dst_v6)) => {
             let mut pkt = Vec::with_capacity(IPV6_HEADER_LEN + udp_len_u16 as usize);
-            pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]); // version=6, TC=0, flow=0
+            pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]); // 版本 6，流量类别 0，流标签 0
             pkt.extend_from_slice(&udp_len_u16.to_be_bytes());
             pkt.push(PROTO_UDP);
-            pkt.push(64); // hop limit
+            pkt.push(64); // 跳数限制
             pkt.extend_from_slice(&src_v6.ip().octets());
             pkt.extend_from_slice(&dst_v6.ip().octets());
             pkt.extend_from_slice(&src_v6.port().to_be_bytes());
@@ -436,7 +432,7 @@ fn write_ipv4_header(
     dst: Ipv4Addr,
 ) {
     let mut hdr = [0u8; IPV4_MIN_HEADER];
-    hdr[0] = 0x45; // version 4, IHL 5 (20 bytes)
+    hdr[0] = 0x45; // 版本 4，首部长度 5（20 字节）
     hdr[1] = 0x00;
     hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
     hdr[4..6].copy_from_slice(&ident.to_be_bytes());
@@ -505,7 +501,7 @@ mod tests {
 
         let pkts = build_udp_ip_packets(&payload, src, dst, 1120, &ident);
         assert_eq!(pkts.len(), 1);
-        // RFC 1071 IPv4 header checksum verifies to 0 when summed across the 20B header.
+        // RFC 1071 的 IPv4 头校验和，对 20 字节头求和应得到 0。
         assert_eq!(finalize_checksum(checksum_add(0, &pkts[0][..20])), 0);
 
         let mut parser = test_parser();
@@ -520,7 +516,7 @@ mod tests {
         let ident = AtomicU16::new(7);
         let src: SocketAddr = "1.2.3.4:5000".parse().unwrap();
         let dst: SocketAddr = "10.0.88.2:6000".parse().unwrap();
-        // Odd length exercises the trailing-byte checksum branch.
+        // 奇数长度用来走到末尾单字节的校验和分支。
         let payload: Vec<u8> = (0..333u32).map(|i| (i * 7) as u8).collect();
         let mut out = Vec::new();
         build_udp_ip_packets_into(&payload, src, dst, 1400, &ident, &mut out);
@@ -537,7 +533,7 @@ mod tests {
         assert_eq!(finalize_checksum(acc), 0, "UDP checksum must verify");
         assert_eq!(&pkt[IPV4_MIN_HEADER + UDP_HEADER_LEN..], &payload[..]);
 
-        // The reusable output vector appends packets without reallocating per call.
+        // 可复用的输出向量追加包，不必每次调用都重新分配。
         build_udp_ip_packets_into(b"x", src, dst, 1400, &ident, &mut out);
         assert_eq!(out.len(), 2);
     }
@@ -563,7 +559,7 @@ mod tests {
         let ident = AtomicU16::new(42);
         let src: SocketAddr = "10.0.88.2:54321".parse().unwrap();
         let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
-        // 1400B UDP payload (typical Hyper-V VM / QUIC Initial / game state burst > 1092B)
+        // 1400 字节的 UDP 载荷（典型的 Hyper-V 虚拟机、QUIC Initial，或大于 1092 字节的游戏状态突发）
         let payload: Vec<u8> = (0..1400).map(|i| (i % 251) as u8).collect();
 
         let pkts = build_udp_ip_packets(&payload, src, dst, 1120, &ident);
@@ -574,7 +570,7 @@ mod tests {
         );
         assert!(pkts.iter().all(|p| p.len() <= 1120));
 
-        // Verify out-of-order reassembly (Fragment 2 before Fragment 1)
+        // 验证乱序重组（分片 2 在分片 1 之前）
         let mut parser = test_parser();
         assert_eq!(parser.parse(&pkts[1]), TunIngressPacket::Drop);
         assert_eq!(
@@ -586,7 +582,7 @@ mod tests {
             }
         );
 
-        // Verify normal order (Fragment 1 then Fragment 2)
+        // 验证正常顺序（先分片 1 再分片 2）
         let pkts2 = build_udp_ip_packets(&payload, src, dst, 1120, &ident);
         assert_eq!(parser.parse(&pkts2[0]), TunIngressPacket::Drop);
         assert_eq!(
@@ -598,12 +594,12 @@ mod tests {
     #[test]
     fn malformed_and_truncated_udp_never_breaks_subsequent_packets() {
         let mut parser = test_parser();
-        // Truncated IP, garbage version, bad UDP length, broadcast
+        // 截断的 IP、垃圾版本、错误的 UDP 长度、广播
         assert_eq!(parser.parse(&[]), TunIngressPacket::Drop);
         assert_eq!(parser.parse(&[0x45, 0x00, 0x00]), TunIngressPacket::Drop);
         assert_eq!(parser.parse(&[0x90; 40]), TunIngressPacket::Drop);
 
-        // Unfragmented IPv4 packet claiming UDP length 500 while only 12 bytes follow
+        // 不分片的 IPv4 包声称 UDP 长度是 500，后面却只有 12 字节
         let mut bad_udp = Vec::new();
         write_ipv4_header(
             &mut bad_udp,
@@ -618,7 +614,7 @@ mod tests {
         bad_udp.extend_from_slice(&[0x10, 0x00, 0x00, 0x35, 0x01, 0xF4, 0x00, 0x00, 1, 2, 3, 4]);
         assert_eq!(parser.parse(&bad_udp), TunIngressPacket::Drop);
 
-        // Subsequent valid packet must still parse cleanly
+        // 接下来的合法包仍然必须能干净地解析
         let ident = AtomicU16::new(9);
         let src: SocketAddr = "10.0.88.2:40000".parse().unwrap();
         let dst: SocketAddr = "8.8.8.8:53".parse().unwrap();
@@ -647,7 +643,7 @@ mod tests {
         assert_eq!(parser.parse_at(&pkts[0], t0), TunIngressPacket::Drop);
         assert_eq!(parser.frags.len(), 1);
 
-        // After TTL, a new fragment triggers sweep of the abandoned partial entry
+        // TTL 之后，一个新分片会触发对那条被放弃的不完整项的清扫
         let pkts2 = build_udp_ip_packets(&payload, src, dst, 1120, &ident);
         assert_eq!(
             parser.parse_at(&pkts2[0], t0 + FRAG_TTL + Duration::from_secs(1)),

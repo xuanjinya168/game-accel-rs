@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-/// Transport-agnostic outbound proxy TCP send half (`QUIC` or `AnyTLS`).
+/// 与传输无关的出站代理 TCP 发送半边（`QUIC` 或 `AnyTLS`）。
 pub enum ProxySendStream {
     Quic(quinn::SendStream),
     AnyTls(AnyTlsSendHalf),
@@ -61,7 +61,7 @@ impl AsyncWrite for ProxySendStream {
     }
 }
 
-/// Transport-agnostic outbound proxy TCP receive half (`QUIC` or `AnyTLS`).
+/// 与传输无关的出站代理 TCP 接收半边（`QUIC` 或 `AnyTLS`）。
 pub enum ProxyRecvStream {
     Quic(quinn::RecvStream),
     AnyTls(AnyTlsRecvHalf),
@@ -96,10 +96,10 @@ pub(crate) const SOCKS_FLOW_MAX: u16 = 32767;
 pub(crate) const TUN_FLOW_MIN: u16 = 32768;
 pub(crate) const TUN_FLOW_MAX: u16 = 65534;
 
-/// Timeout for DIRECT (non-tunnelled) TCP dials from this machine.
+/// 从本机直连（不进隧道）的 TCP 拨号超时。
 pub(crate) const DIRECT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Idle timeout enforced on the remaining direction of a spliced TCP stream after
-/// the opposite direction reaches EOF (prevents zombie local sockets / `active_tcp` leaks).
+/// 拼接的 TCP 流在另一方向到达 EOF 之后，剩下的方向强制执行的空闲超时
+/// （避免僵尸本地套接字和 `active_tcp` 泄漏）。
 pub(crate) const HALF_CLOSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Default)]
@@ -110,15 +110,15 @@ pub struct ClientStats {
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
     pub rtt_ms: AtomicU64,
-    /// Smoothed RFC 3550 jitter in tenths of a millisecond (`18` => `±1.8 ms`).
+    /// 平滑后的 RFC 3550 抖动，单位是十分之一毫秒（`18` 表示 `±1.8 ms`）。
     pub jitter_tenths_ms: AtomicU32,
-    /// Recent UDP lane packet loss ratio in basis points (`100` => `1.0%`).
+    /// UDP 车道最近的丢包率，单位是基点（`100` 表示 `1.0%`）。
     pub loss_bps: AtomicU32,
-    /// Whether adaptive `< 200B` game packet dual-send is currently engaged.
+    /// 小于 200 字节的游戏包，自适应双发当前是否开启。
     pub dup_active: AtomicBool,
-    /// Unix timestamp (seconds) when the current tunnel session authenticated.
+    /// 当前隧道会话完成认证的 Unix 时间戳（秒）。
     pub connected_at_unix: AtomicU64,
-    /// Live status of the optional domestic (secondary) tunnel in `Dual` mode.
+    /// `Dual` 模式下可选国内（副）隧道的实时状态。
     pub secondary_connected: AtomicBool,
     pub secondary_rtt_ms: AtomicU64,
 }
@@ -161,8 +161,8 @@ impl ClientStats {
     }
 }
 
-/// Atomically reserve an unused `flow_id` strictly within `[min_id, max_id]` and insert `tx`
-/// into `dispatch`, skipping any currently occupied IDs even across wraparound.
+/// 在 `[min_id, max_id]` 内原子地预留一个未使用的 `flow_id`，并把 `tx` 插进 `dispatch`。
+/// 即使绕回，也跳过当前已被占用的 ID。
 pub(crate) fn reserve_flow_id(
     cursor: &AtomicU16,
     dispatch: &UdpDispatchMap,
@@ -201,8 +201,7 @@ pub(crate) fn reserve_flow_id(
     None
 }
 
-/// Open a proxied TCP bidirectional QUIC stream and write the protocol-specific
-/// open header (`GACL` or Hysteria2 `0x401`).
+/// 打开一条被代理的双向 QUIC TCP 流，并写入协议相关的打开头（`GACL` 或 Hysteria2 的 `0x401`）。
 pub(crate) async fn open_proxy_tcp_stream(
     conn: &Connection,
     protocol: NodeProtocol,
@@ -222,7 +221,7 @@ pub(crate) async fn open_proxy_tcp_stream(
     ))
 }
 
-/// RAII guard ensuring `stats.active_tcp` is always decremented even if a relay task is cancelled.
+/// RAII 守卫：即使中继任务被取消，`stats.active_tcp` 也一定会减回去。
 struct ActiveTcpGuard(Arc<ClientStats>);
 
 impl ActiveTcpGuard {
@@ -243,8 +242,8 @@ impl Drop for ActiveTcpGuard {
     }
 }
 
-/// Monotonic "last byte received on this stream" clock shared between the download task and
-/// the AnyTLS drain logic (milliseconds since `base`, `0` = nothing received yet).
+/// 单调的「这条流上最后一次收到字节」时钟，下载任务和 AnyTLS 排空逻辑共用
+/// （相对 `base` 的毫秒数，`0` 表示还没收到过）。
 pub(crate) struct RxActivity {
     base: tokio::time::Instant,
     last_rx_ms: AtomicU64,
@@ -259,12 +258,12 @@ impl RxActivity {
     }
 
     fn mark(&self) {
-        // `+1` keeps a receive at the exact base instant distinguishable from "never".
+        // `+1` 让恰好在基准时刻收到的数据，和「从没收到过」区分开。
         let ms = self.base.elapsed().as_millis() as u64 + 1;
         self.last_rx_ms.fetch_max(ms, Ordering::Relaxed);
     }
 
-    /// Instant of the last received byte, if any.
+    /// 最后一次收到字节的时刻；还没收到过则为空。
     fn last_rx(&self) -> Option<tokio::time::Instant> {
         match self.last_rx_ms.load(Ordering::Relaxed) {
             0 => None,
@@ -273,14 +272,13 @@ impl RxActivity {
     }
 }
 
-/// Idle window after the local side finished uploading on an AnyTLS stream (which has no
-/// half-close): the download keeps draining until this stream stays silent for this long.
+/// AnyTLS 流（没有半关闭）上，本地侧上传结束后的空闲窗口：
+/// 这条流沉默这么久之后，下载才停止排空。
 pub(crate) const ANYTLS_DRAIN_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Wait for `d` (the download task) after the upload direction ended, aborting it once the
-/// stream has been silent for `idle` measured from the LATER of upload-EOF and the last
-/// received byte. Uses exact timestamps, so a reply arriving a few ms after upload-EOF can
-/// no longer push the abort out to a second full window (the old 2x / 10s retention).
+/// 上传方向结束后等待 `d`（下载任务）。从上传 EOF 和最后收到的字节这两者里较晚的那个算起，
+/// 这条流沉默达到 `idle` 就中止它。用精确时间戳，所以上传 EOF 之后几毫秒才到的应答
+/// 不会再把中止推到整整第二个窗口（旧的 2 倍、10 秒保留）。
 pub(crate) async fn drain_download_after_upload_eof(
     d: &mut tokio::task::JoinHandle<bool>,
     activity: &RxActivity,
@@ -302,9 +300,8 @@ pub(crate) async fn drain_download_after_upload_eof(
     }
 }
 
-/// Copies `reader -> writer` while updating the global `ClientStats` counter and stamping
-/// this stream's [`RxActivity`] clock, so idle-drain timeouts inspect *this* stream rather
-/// than global traffic.
+/// 把 `reader` 拷到 `writer`，同时更新全局 `ClientStats` 计数，并给这条流的 [`RxActivity`] 时钟打点，
+/// 这样空闲排空超时看的是这条流，而不是全局流量。
 async fn copy_with_stream_counter<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -333,8 +330,7 @@ where
     total
 }
 
-/// Fast-open TCP relay over an already-opened proxy stream whose open header has been
-/// written (`GACL`, `Hysteria2`, or `AnyTLS`).
+/// 在已经打开、打开头已经写好的代理流上做快开 TCP 中继（`GACL`、`Hysteria2` 或 `AnyTLS`）。
 pub(crate) async fn relay_fast_open<S>(
     stream: S,
     mut proxy_send: ProxySendStream,
@@ -428,11 +424,11 @@ where
     });
 
     let ok = if protocol == NodeProtocol::AnyTls {
-        // AnyTLS `cmdFIN` closes the full stream (no half-close):
-        // - If server closes first (`d` finishes), abort `u` immediately so the pooled TLS session returns.
-        // - If local app closes first (`u` finishes), keep draining `d` while *this* stream receives
-        //   bytes and abort after `ANYTLS_DRAIN_IDLE` of exact silence on this stream (measured
-        //   from the last received byte, preventing stuck half-closed streams without 2x lag).
+        // AnyTLS 的 `cmdFIN` 会关掉整条流（没有半关闭）：
+        // - 服务端先关（`d` 结束）就立刻中止 `u`，让池化的 TLS 会话还回去。
+        // - 本地应用先关（`u` 结束）就继续排空 `d`，只要这条流还在收字节；
+        //   这条流精确沉默达到 `ANYTLS_DRAIN_IDLE` 后再中止（从最后收到的字节算起，
+        //   避免半关闭的流卡住，又没有 2 倍滞后）。
         let mut u = u;
         let mut d = d;
         tokio::select! {
@@ -460,8 +456,7 @@ where
     }
 }
 
-/// DIRECT outbound: dial `target` from this machine (pinned to physical NIC when TUN is
-/// active so it never loops back into TUN), then splice.
+/// 直连出站：从本机拨 `target`（TUN 开着时绑到物理网卡，避免绕回 TUN），然后拼接。
 pub(crate) async fn relay_direct(
     router: &Router,
     mut client: TcpStream,
@@ -498,9 +493,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Regression for the 2x drain retention: upload ends at t=0, one reply byte lands a few
-    /// ms later, then the stream goes silent. The download must be aborted ~`idle` after that
-    /// last byte, NOT after a second full idle window.
+    /// 2 倍排空保留的回归：上传在 t=0 结束，几毫秒后到达一个应答字节，然后流沉默。
+    /// 下载必须在那个最后字节之后大约 `idle` 被中止，而不是再等整整一个空闲窗口。
     #[tokio::test]
     async fn drain_aborts_one_idle_window_after_last_rx() {
         let idle = Duration::from_millis(300);
@@ -530,7 +524,7 @@ mod tests {
         let activity = Arc::new(RxActivity::new());
         let act_d = activity.clone();
         let mut d = tokio::spawn(async move {
-            // Keep receiving every 100ms (< idle) for ~600ms, then go silent.
+            // 大约 600 毫秒内每 100 毫秒收一次（短于 idle），然后沉默。
             for _ in 0..6 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 act_d.mark();

@@ -1,8 +1,8 @@
 use crate::icons;
 use crate::logger;
 #[cfg(not(target_os = "macos"))]
-use crate::storage::TrayStyle;
-use crate::storage::{PillLightStyle, config_dir, save_config};
+use crate::storage::{PillLightStyle, TrayStyle};
+use crate::storage::{config_dir, save_config};
 use crate::theme::{FONT_BODY, FONT_SM, FONT_XS, ThemeMode, ThemePalette, apply_theme};
 use crate::widgets::{
     aligned_row, card_frame, elide_text, hairline_divider, pill, primary_btn, segmented_control,
@@ -28,7 +28,7 @@ impl GameAccelApp {
     fn render_settings_inner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: ThemePalette) {
         let setting_card = |p: ThemePalette| card_frame(p).inner_margin(Margin::symmetric(18, 10));
 
-        // Group 1: Network & Privilege
+        // 第 1 组：网络和权限
         ui.label(
             RichText::new("网络与权限")
                 .size(FONT_XS)
@@ -155,7 +155,7 @@ impl GameAccelApp {
                 if cfg!(target_os = "macos") {
                     ui.label(
                         RichText::new(
-                            "未安装常驻助手时，开启加速会弹出系统密码框；装好之后由下面一行显示「已安装并运行」。",
+                            "未安装游戏加速时，开启加速会弹出系统密码框；装好之后由下面一行显示「已安装并运行」。",
                         )
                         .size(FONT_SM)
                         .color(p.text_muted),
@@ -178,8 +178,8 @@ impl GameAccelApp {
                 }
             });
 
-            // The resident helper removes the password prompt on every later connect. Probing and
-            // (un)installing talk to launchd, so both happen off the UI thread.
+            // 游戏加速让之后每次连接都不再要密码。探测和安装卸载都会和 launchd 说话，
+            // 所以都放到界面线程外面做。
             #[cfg(target_os = "macos")]
             {
                 use client::macos_network::ResidentServiceStatus;
@@ -216,7 +216,7 @@ impl GameAccelApp {
                         ("正在等待系统授权…", p.text_muted, "请稍候", false, false)
                     }
                     crate::ResidentServiceUi::Unknown | crate::ResidentServiceUi::Pending => (
-                        "正在检测常驻网络助手…",
+                        "正在检测游戏加速…",
                         p.text_muted,
                         "请稍候",
                         false,
@@ -226,7 +226,7 @@ impl GameAccelApp {
                 aligned_row(ui, 34.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
-                        RichText::new("常驻网络助手")
+                        RichText::new("游戏加速")
                             .size(FONT_BODY)
                             .strong()
                             .color(p.text_primary),
@@ -245,7 +245,7 @@ impl GameAccelApp {
                                     crate::ResidentServiceUi::Ready(_)
                                 ) {
                                 btn.on_disabled_hover_text(
-                                    "请先断开加速后再安装、升级或卸载常驻网络助手",
+                                    "请先断开加速后再安装、升级或卸载游戏加速",
                                 )
                             } else {
                                 btn
@@ -261,7 +261,7 @@ impl GameAccelApp {
 
         ui.add_space(12.0);
 
-        // Group 2: Appearance & Interaction (Single-line rows + unified switches + progressive disclosure)
+        // 第 2 组：外观和交互（单行，统一开关，渐进展开）
         ui.label(
             RichText::new("外观与交互")
                 .size(FONT_XS)
@@ -272,7 +272,7 @@ impl GameAccelApp {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
 
-            // 2.1 Theme
+            // 2.1 主题
             aligned_row(ui, 34.0, |ui| {
                 ui.label(
                     RichText::new("界面主题")
@@ -302,102 +302,128 @@ impl GameAccelApp {
 
             hairline_divider(ui, p);
 
-            // 2.2 Tray Right-Click Menu Style
-            aligned_row(ui, 34.0, |ui| {
-                ui.label(
-                    RichText::new("托盘右键菜单")
-                        .size(FONT_BODY)
-                        .strong()
-                        .color(p.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    #[cfg(target_os = "macos")]
+            // 2.2 macOS 顶部菜单栏实时速度，对照 Windows 托盘菜单加浮动速度卡片
+            #[cfg(target_os = "macos")]
+            {
+                aligned_row(ui, 34.0, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
-                        RichText::new("系统原生菜单")
-                            .size(FONT_SM)
-                            .color(p.text_muted),
+                        RichText::new("顶部菜单栏显示实时网速")
+                            .size(FONT_BODY)
+                            .strong()
+                            .color(p.text_primary),
                     );
-                    #[cfg(not(target_os = "macos"))]
-                    if let Some(style) = segmented_control(
-                        ui,
-                        "set_tray_seg",
-                        self.cfg.tray_style,
-                        &[
-                            (TrayStyle::Panel, "悬浮面板", None),
-                            (TrayStyle::Menu, "原生菜单", None),
-                        ],
-                        Vec2::new(148.0, 28.0),
-                        FONT_SM,
-                        p,
-                    ) {
-                        self.cfg.tray_style = style;
-                        save_config(&self.cfg);
-                        if style == TrayStyle::Menu {
-                            self.close_tray_popover();
+                    let hint = "已连接时在顶部状态栏图标旁显示网速；点击图标可切换模式与节点";
+                    let max_hint_w = (ui.available_width() - 60.0).max(80.0);
+                    let shown_hint =
+                        elide_text(ui, hint, FontId::proportional(FONT_SM), max_hint_w);
+                    ui.label(RichText::new(shown_hint).size(FONT_SM).color(p.text_muted))
+                        .on_hover_text(hint);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::pill_toggle(ui, &mut self.cfg.macos_menubar_speed, p).changed() {
+                            save_config(&self.cfg);
+                            self.show_toast(if self.cfg.macos_menubar_speed {
+                                "已开启菜单栏实时网速显示"
+                            } else {
+                                "已关闭菜单栏实时网速显示"
+                            });
                         }
-                        if let Some(ref tray) = self.tray {
-                            tray.set_style(style);
+                    });
+                });
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                // 2.2 托盘右键菜单样式
+                aligned_row(ui, 34.0, |ui| {
+                    ui.label(
+                        RichText::new("托盘右键菜单")
+                            .size(FONT_BODY)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(style) = segmented_control(
+                            ui,
+                            "set_tray_seg",
+                            self.cfg.tray_style,
+                            &[
+                                (TrayStyle::Panel, "悬浮面板", None),
+                                (TrayStyle::Menu, "原生菜单", None),
+                            ],
+                            Vec2::new(148.0, 28.0),
+                            FONT_SM,
+                            p,
+                        ) {
+                            self.cfg.tray_style = style;
+                            save_config(&self.cfg);
+                            if style == TrayStyle::Menu {
+                                self.close_tray_popover();
+                            }
+                            if let Some(ref tray) = self.tray {
+                                tray.set_style(style);
+                            }
+                            self.show_toast(match style {
+                                TrayStyle::Panel => "已切换为托盘悬浮面板",
+                                TrayStyle::Menu => "已切换为系统原生菜单",
+                            });
                         }
-                        self.show_toast(match style {
-                            TrayStyle::Panel => "已切换为托盘悬浮面板",
-                            TrayStyle::Menu => "已切换为系统原生菜单",
-                        });
-                    }
+                    });
                 });
-            });
 
-            hairline_divider(ui, p);
+                hairline_divider(ui, p);
 
-            // 2.3 Desktop Floating Speed Pill + Progressive Disclosure of Breathing Light Style
-            aligned_row(ui, 34.0, |ui| {
-                ui.label(
-                    RichText::new("桌面网速悬浮窗")
-                        .size(FONT_BODY)
-                        .strong()
-                        .color(p.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icons::pill_toggle(ui, &mut self.cfg.show_floating_pill, p).changed() {
-                        save_config(&self.cfg);
-                        self.show_toast(if self.cfg.show_floating_pill {
-                            "已开启桌面网速悬浮窗"
-                        } else {
-                            "已隐藏桌面网速悬浮窗"
-                        });
-                    }
+                // 2.3 桌面浮动速度胶囊，以及呼吸灯样式的渐进展开
+                aligned_row(ui, 34.0, |ui| {
+                    ui.label(
+                        RichText::new("桌面网速悬浮窗")
+                            .size(FONT_BODY)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::pill_toggle(ui, &mut self.cfg.show_floating_pill, p).changed() {
+                            save_config(&self.cfg);
+                            self.show_toast(if self.cfg.show_floating_pill {
+                                "已开启桌面网速悬浮窗"
+                            } else {
+                                "已隐藏桌面网速悬浮窗"
+                            });
+                        }
+                    });
                 });
-            });
 
-            if self.cfg.show_floating_pill {
-                sub_option_row(ui, "悬浮窗呼吸灯效", p, |ui| {
-                    if let Some(style) = segmented_control(
-                        ui,
-                        "set_light_seg",
-                        self.cfg.floating_pill_light,
-                        &[
-                            (
-                                PillLightStyle::Off,
-                                "关闭",
-                                Some("隐藏悬浮窗左侧呼吸灯，并降低后台刷新频率"),
-                            ),
-                            (PillLightStyle::Glow, "柔光", None),
-                            (PillLightStyle::Ripple, "波纹", None),
-                            (PillLightStyle::Orbit, "星轨", None),
-                            (PillLightStyle::Bars, "律动", None),
-                        ],
-                        Vec2::new(284.0, 27.0),
-                        FONT_XS,
-                        p,
-                    ) {
-                        self.cfg.floating_pill_light = style;
-                        save_config(&self.cfg);
-                    }
-                });
+                if self.cfg.show_floating_pill {
+                    sub_option_row(ui, "悬浮窗呼吸灯效", p, |ui| {
+                        if let Some(style) = segmented_control(
+                            ui,
+                            "set_light_seg",
+                            self.cfg.floating_pill_light,
+                            &[
+                                (
+                                    PillLightStyle::Off,
+                                    "关闭",
+                                    Some("隐藏悬浮窗左侧呼吸灯，并降低后台刷新频率"),
+                                ),
+                                (PillLightStyle::Glow, "柔光", None),
+                                (PillLightStyle::Ripple, "波纹", None),
+                                (PillLightStyle::Orbit, "星轨", None),
+                                (PillLightStyle::Bars, "律动", None),
+                            ],
+                            Vec2::new(284.0, 27.0),
+                            FONT_XS,
+                            p,
+                        ) {
+                            self.cfg.floating_pill_light = style;
+                            save_config(&self.cfg);
+                        }
+                    });
+                }
             }
 
             hairline_divider(ui, p);
 
-            // 2.4 Login Auto-Launch + Progressive Auto-Connect sub-option
+            // 2.4 登录自动启动，以及渐进展开的自动连接子项
             aligned_row(ui, 34.0, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
@@ -442,7 +468,7 @@ impl GameAccelApp {
 
             hairline_divider(ui, p);
 
-            // 2.5 Server Admin Sidebar Toggle
+            // 2.5 服务端管理侧栏开关
             aligned_row(ui, 34.0, |ui| {
                 ui.label(
                     RichText::new("显示服务端管理")
@@ -470,7 +496,7 @@ impl GameAccelApp {
         self.render_update_and_data_section(ui, ctx, p);
     }
 
-    /// Group 3: Updates & Data / Logs.
+    /// 第 3 组：更新、数据和日志。
     fn render_update_and_data_section(
         &mut self,
         ui: &mut egui::Ui,
@@ -492,7 +518,7 @@ impl GameAccelApp {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
 
-                // 3.1 Current Version & One-Click Update
+                // 3.1 当前版本和一键更新
                 aligned_row(ui, 34.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
@@ -591,7 +617,7 @@ impl GameAccelApp {
 
                 hairline_divider(ui, p);
 
-                // 3.2 Auto Check Update (unified pill_toggle)
+                // 3.2 自动检查更新（统一的胶囊开关）
                 aligned_row(ui, 34.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
@@ -622,7 +648,7 @@ impl GameAccelApp {
 
                 hairline_divider(ui, p);
 
-                // 3.3 Config & Logs Directory Shortcuts
+                // 3.3 配置和日志目录快捷方式
                 aligned_row(ui, 34.0, |ui| {
                     ui.label(
                         RichText::new("配置与运行日志")
@@ -674,7 +700,7 @@ fn sub_option_row(
     aligned_row(ui, 32.0, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(6.0);
-        // Crisp vector L-branch connector aligned optically to sub-label centerline
+        // 清晰的矢量 L 形分支连接线，光学对齐到子标签中线
         let (br, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
         let s = egui::Stroke::new(1.25_f32, p.border_strong);
         let x0 = br.left() + 2.0;

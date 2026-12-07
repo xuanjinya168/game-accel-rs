@@ -76,7 +76,13 @@ async fn spawn_oneshot_helper(
     let listener = UnixListener::bind(&path)?;
     let executable = std::env::current_exe()?;
     let digest = file_sha256_hex(&executable)?;
-    // Verify the copied executable in a root-owned directory before running it.
+    tracing::info!(
+        socket = %path.display(),
+        executable = %executable.display(),
+        digest = %digest,
+        "macOS 一次性网络助手：已监听授权套接字，等待管理员授权"
+    );
+    // 在 root 拥有的目录里核对复制出来的可执行文件，然后再运行它。
     let script = format!(
         "set -eu; umask 077; work=$(/usr/bin/mktemp -d /private/var/run/gameaccel-auth.XXXXXX); \
          trap '/bin/rm -f \"$work/helper\"; /bin/rmdir \"$work\"' EXIT; \
@@ -105,11 +111,18 @@ async fn spawn_oneshot_helper(
         }
         result = &mut authorization => {
             let output = result??;
+            tracing::debug!(
+                status = %output.status,
+                stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                "macOS 一次性网络助手：osascript 授权命令已返回"
+            );
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if stderr.contains("-128") {
+                    tracing::warn!("macOS 一次性网络助手：用户取消了管理员授权");
                     bail!("已取消 macOS 管理员授权");
                 }
+                tracing::error!(stderr = %stderr.trim(), "macOS 一次性网络助手：授权命令失败");
                 bail!("无法启动 macOS 网络助手：{}", stderr.trim());
             }
             tokio::select! {
@@ -122,6 +135,7 @@ async fn spawn_oneshot_helper(
         stream = listener.accept() => stream?.0,
     };
     check_peer(&stream, 0, None)?;
+    tracing::info!("macOS 一次性网络助手：已连接并通过身份校验");
     Ok(Some(stream))
 }
 
@@ -144,15 +158,30 @@ async fn connect_resident_helper(shutdown: &mut watch::Receiver<bool>) -> Reside
     );
     let stream = tokio::select! {
         biased;
-        _ = shutdown.changed() => return ResidentConnect::Cancelled,
+        _ = shutdown.changed() => {
+            tracing::debug!("macOS 游戏加速：连接被取消");
+            return ResidentConnect::Cancelled;
+        }
         result = connect => match result {
             Ok(Ok(stream)) => stream,
-            Ok(Err(_)) | Err(_) => return ResidentConnect::Fallback,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "macOS 游戏加速：控制套接字连接失败，回退一次性授权");
+                return ResidentConnect::Fallback;
+            }
+            Err(_) => {
+                tracing::debug!(
+                    timeout_ms = resident::CONNECT_TIMEOUT.as_millis() as u64,
+                    "macOS 游戏加速：控制套接字连接超时，回退一次性授权"
+                );
+                return ResidentConnect::Fallback;
+            }
         },
     };
-    if check_peer(&stream, 0, None).is_err() {
+    if let Err(error) = check_peer(&stream, 0, None) {
+        tracing::warn!(%error, "macOS 游戏加速：对端身份校验失败，回退一次性授权");
         return ResidentConnect::Fallback;
     }
+    tracing::debug!("macOS 游戏加速：已连接并通过身份校验");
     ResidentConnect::Connected(stream)
 }
 
@@ -169,17 +198,25 @@ async fn run_elevated_script_cancellable(
     let output = tokio::select! {
         biased;
         _ = shutdown.changed() => {
+            tracing::debug!("macOS 游戏加速：安装授权被取消");
             authorization.abort();
             return Ok(false);
         }
         result = &mut authorization => result??,
     };
+    tracing::debug!(
+        status = %output.status,
+        stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+        "macOS 游戏加速：安装授权命令已返回"
+    );
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("-128") {
+            tracing::warn!("macOS 游戏加速：用户取消了管理员授权");
             bail!("已取消 macOS 管理员授权");
         }
-        bail!("无法安装 macOS 常驻网络服务：{}", stderr.trim());
+        tracing::error!(stderr = %stderr.trim(), "macOS 游戏加速：安装授权命令失败");
+        bail!("无法安装 macOS 游戏加速：{}", stderr.trim());
     }
     Ok(true)
 }
@@ -191,14 +228,27 @@ async fn wait_for_resident_socket(
     let deadline = tokio::time::Instant::now() + budget;
     loop {
         if *shutdown.borrow() {
+            tracing::debug!("macOS 游戏加速：等待控制套接字时被取消");
             return ResidentWait::Cancelled;
         }
         let (marker_exists, socket_alive) = resident::probe_resident().await;
+        tracing::trace!(
+            marker_exists,
+            socket_alive,
+            "macOS 游戏加速：等待控制套接字"
+        );
         if marker_exists && socket_alive {
+            tracing::info!("macOS 游戏加速：控制套接字已就绪");
             return ResidentWait::Ready;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
+            tracing::warn!(
+                marker_exists,
+                socket_alive,
+                budget_ms = budget.as_millis() as u64,
+                "macOS 游戏加速：等待控制套接字超时"
+            );
             return ResidentWait::TimedOut;
         }
         let step = Duration::from_millis(100).min(deadline - now);
@@ -218,8 +268,16 @@ pub(crate) async fn acquire(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<Option<Lease>> {
     if *shutdown.borrow() {
+        tracing::debug!("macOS 网络接管：请求在开始前已被取消");
         return Ok(None);
     }
+    tracing::info!(
+        mode = ?mode,
+        %listen,
+        servers = ?servers,
+        mtu,
+        "macOS 网络接管：开始获取特权网络助手"
+    );
     let request = match mode {
         Mode::SystemProxy { guard } => Request::SystemProxy {
             listen: normalize_system_proxy_listen(listen)?,
@@ -233,20 +291,32 @@ pub(crate) async fn acquire(
     let (exe_str, current_digest, installed_digest) =
         tokio::task::spawn_blocking(read_executable_digests).await??;
     let (marker_exists, socket_alive) = resident::probe_resident().await;
+    tracing::info!(
+        executable = %exe_str,
+        current_digest = %current_digest,
+        installed_digest = ?installed_digest,
+        marker_exists,
+        socket_alive,
+        "macOS 网络接管：常驻服务探测结果"
+    );
     if *shutdown.borrow() {
+        tracing::debug!("macOS 网络接管：探测后请求已被取消");
         return Ok(None);
     }
-    let stream = match resident::decide_resident_action(
+    let action = resident::decide_resident_action(
         marker_exists,
         socket_alive,
         installed_digest.as_deref(),
         &current_digest,
-    ) {
+    );
+    tracing::info!(?action, "macOS 网络接管：选择的特权路径");
+    let stream = match action {
         resident::ResidentAction::ConnectResident => {
             match connect_resident_helper(&mut shutdown).await {
                 ResidentConnect::Connected(stream) => stream,
                 ResidentConnect::Cancelled => return Ok(None),
                 ResidentConnect::Fallback => {
+                    tracing::warn!("macOS 网络接管：游戏加速不可用，改为一次性授权");
                     let Some(stream) = spawn_oneshot_helper(&mut shutdown).await? else {
                         return Ok(None);
                     };
@@ -255,12 +325,14 @@ pub(crate) async fn acquire(
             }
         }
         resident::ResidentAction::SpawnOneshot => {
+            tracing::info!("macOS 网络接管：常驻服务未运行，使用一次性授权");
             let Some(stream) = spawn_oneshot_helper(&mut shutdown).await? else {
                 return Ok(None);
             };
             stream
         }
         resident::ResidentAction::InstallAndConnect => {
+            tracing::info!("macOS 网络接管：安装或升级游戏加速");
             let script = resident::build_install_script(&exe_str, &current_digest)?;
             if !run_elevated_script_cancellable(script, &mut shutdown).await? {
                 return Ok(None);
@@ -270,6 +342,7 @@ pub(crate) async fn acquire(
                     ResidentConnect::Connected(stream) => stream,
                     ResidentConnect::Cancelled => return Ok(None),
                     ResidentConnect::Fallback => {
+                        tracing::warn!("macOS 网络接管：安装后常驻助手仍不可用，改为一次性授权");
                         let Some(stream) = spawn_oneshot_helper(&mut shutdown).await? else {
                             return Ok(None);
                         };
@@ -278,6 +351,7 @@ pub(crate) async fn acquire(
                 },
                 ResidentWait::Cancelled => return Ok(None),
                 ResidentWait::TimedOut => {
+                    tracing::warn!("macOS 网络接管：安装后控制套接字未就绪，改为一次性授权");
                     let Some(stream) = spawn_oneshot_helper(&mut shutdown).await? else {
                         return Ok(None);
                     };
@@ -292,6 +366,7 @@ pub(crate) async fn acquire(
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         send_frame(&mut socket, &request)?;
+        tracing::debug!("macOS 网络接管：已发送接管请求，等待网络助手应答");
         let tun = match read_frame(&mut socket)? {
             Reply::Restored => bail!("网络助手提前结束了接管"),
             Reply::Proxy => None,
@@ -307,17 +382,27 @@ pub(crate) async fn acquire(
             tun.is_some() == matches!(request, Request::Tun { .. }),
             "网络助手模式不匹配"
         );
+        if let Some(device) = &tun {
+            tracing::info!(
+                interface = %device.name,
+                ipv4_index = device.ipv4,
+                ipv6_index = ?device.ipv6,
+                "macOS 网络接管：已收到 TUN 设备"
+            );
+        }
         socket.set_nonblocking(true)?;
         Ok((socket, tun))
     });
-    // After handing the helper a request, hold the caller's session lock through
-    // cleanup even if the user cancels while the helper is installing routes.
+    // 把请求交给助手之后，即使助手还在装路由时用户取消了，
+    // 也要拿着调用方的会话锁直到清理结束。
     let (socket, tun) = handshake.await??;
+    tracing::info!("macOS 网络接管：特权网络助手握手完成");
     let lease = Lease {
         socket: tokio::net::UnixStream::from_std(socket)?,
         tun,
     };
     if *shutdown.borrow() {
+        tracing::warn!("macOS 网络接管：握手完成后请求已被取消，立即恢复网络设置");
         lease.finish().await?;
         return Ok(None);
     }
@@ -345,11 +430,13 @@ impl Lease {
                 }
             })
             .await;
+        tracing::warn!("macOS 网络助手：控制连接已断开（助手退出或网络服务变更）");
         anyhow!("macOS 网络助手已退出或网络服务已变更")
     }
 
     pub(crate) async fn finish(mut self) -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tracing::info!("macOS 网络恢复：通知网络助手还原路由与系统代理");
         self.tun.take();
         let shutdown = self.socket.shutdown().await;
         let len = self
@@ -361,9 +448,15 @@ impl Lease {
         let mut body = vec![0; len];
         self.socket.read_exact(&mut body).await?;
         match serde_json::from_slice(&body)? {
-            Reply::Restored => (),
-            Reply::Error(error) => bail!("macOS 网络恢复未完成：{error}"),
-            _ => bail!("网络助手返回了无效的恢复状态"),
+            Reply::Restored => tracing::info!("macOS 网络恢复：网络助手已确认还原"),
+            Reply::Error(error) => {
+                tracing::error!(%error, "macOS 网络恢复：网络助手还原失败");
+                bail!("macOS 网络恢复未完成：{error}");
+            }
+            other => {
+                tracing::error!(reply = ?other, "macOS 网络恢复：网络助手返回了无效的恢复状态");
+                bail!("网络助手返回了无效的恢复状态");
+            }
         }
         if let Err(error) = shutdown
             && !matches!(
@@ -377,22 +470,35 @@ impl Lease {
     }
 }
 
-/// Dispatched before the GUI initializes, only in the authorized network process.
+/// 在 GUI 初始化之前分发，而且只在已授权的网络进程里。
 pub fn run_helper(path: &Path, uid: u32, pid: i32) -> Result<()> {
+    crate::macos_helper_log::init("helper");
     ensure!(
         unsafe { libc::geteuid() } == 0 && uid != 0 && pid > 1,
         "无效的网络助手身份"
+    );
+    tracing::info!(
+        socket = %path.display(),
+        uid,
+        pid,
+        euid = unsafe { libc::geteuid() },
+        "macOS 一次性网络助手：启动"
     );
     let mut socket = UnixStream::connect(path)?;
     check_peer(&socket, uid, Some(pid))?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request: Request = read_frame(&mut socket)?;
-    // `run_privileged` drops its recovery lock before returning so a queued session can
-    // acquire it immediately once the client observes `Reply::Restored`.
+    tracing::info!(request = ?request, "macOS 一次性网络助手：收到接管请求");
+    // `run_privileged` 返回前会丢掉恢复锁，这样排队的会话在客户端看到 `Reply::Restored` 之后
+    // 能立刻拿到它。
     match run_privileged(&mut socket, request) {
-        Ok(()) => send_frame(&mut socket, &Reply::Restored),
+        Ok(()) => {
+            tracing::info!("macOS 一次性网络助手：接管流程结束，已发送 Restored");
+            send_frame(&mut socket, &Reply::Restored)
+        }
         Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "macOS 一次性网络助手：接管失败");
             let _ = send_frame(&mut socket, &Reply::Error(format!("{error:#}")));
             Err(error)
         }
@@ -480,21 +586,31 @@ fn serve_resident<F, H>(
 
     for incoming in listener.incoming() {
         if stop.load(Ordering::Acquire) {
+            tracing::info!("macOS 游戏加速：收到停止信号，结束服务循环");
             break;
         }
         let mut socket = match incoming {
             Ok(socket) => socket,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(%error, "macOS 游戏加速：接受连接失败");
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
         };
         if !allow_peer(&socket) {
+            tracing::warn!(
+                peer_uid = ?peer_uid(&socket).ok(),
+                "macOS 游戏加速：拒绝非控制台用户的连接"
+            );
             continue;
         }
         if pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING_CONNS {
             pending.fetch_sub(1, Ordering::AcqRel);
+            tracing::warn!(
+                limit = MAX_PENDING_CONNS,
+                "macOS 游戏加速：并发连接过多，丢弃新连接"
+            );
             continue;
         }
         let pending_guard = PendingGuard(Arc::clone(&pending));
@@ -505,13 +621,16 @@ fn serve_resident<F, H>(
             let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
             let Ok(request) = read_frame::<Request>(&mut socket) else {
-                // Probes connect and disconnect immediately without sending a request.
+                // 探测连上就立刻断开，不发请求；降到 trace 避免常驻服务轮询刷屏。
+                tracing::trace!("macOS 游戏加速：连接未发送请求即断开（探测连接）");
                 return;
             };
+            tracing::info!(request = ?request, "macOS 游戏加速：收到接管请求");
             if busy_slot
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
+                tracing::warn!("macOS 游戏加速：已有会话占用，拒绝新的接管请求");
                 let _ = send_frame(
                     &mut socket,
                     &Reply::Error("另一 GameAccel 会话正在使用 macOS 网络设置".into()),
@@ -520,28 +639,56 @@ fn serve_resident<F, H>(
             }
             let busy_guard = BusyGuard(busy_slot);
             drop(_pending);
+            let started = std::time::Instant::now();
             let result = handler(&mut socket, request);
-            // Release the exclusive busy slot before acknowledging completion so an immediate
-            // follow-up session (mode/node switch, reconnect) never races with our teardown.
+            // 在确认完成之前先放开独占的忙碌槽，这样紧接着的下一次会话
+            // （切换模式或节点、重连）不会和我们的拆卸抢。
             drop(busy_guard);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             match result {
                 Ok(()) => {
-                    let _ = send_frame(&mut socket, &Reply::Restored);
+                    tracing::info!(elapsed_ms, "macOS 游戏加速：接管会话已结束，网络设置已还原");
+                    if let Err(error) = send_frame(&mut socket, &Reply::Restored) {
+                        tracing::warn!(%error, "macOS 游戏加速：发送 Restored 应答失败");
+                    }
                 }
                 Err(error) => {
-                    let _ = send_frame(&mut socket, &Reply::Error(format!("{error:#}")));
+                    tracing::error!(
+                        elapsed_ms,
+                        error = %format!("{error:#}"),
+                        "macOS 游戏加速：接管会话失败"
+                    );
+                    if let Err(send_error) =
+                        send_frame(&mut socket, &Reply::Error(format!("{error:#}")))
+                    {
+                        tracing::warn!(error = %send_error, "macOS 游戏加速：发送错误应答失败");
+                    }
                 }
             }
         });
     }
 }
 
-/// Dispatched before the GUI initializes to restore any leftover macOS proxy/route state.
+/// 在 GUI 初始化之前分发，用来恢复残留的 macOS 代理和路由状态。
 pub fn run_restore() -> Result<()> {
+    crate::macos_helper_log::init("restore");
     ensure!(
         unsafe { libc::geteuid() } == 0,
         "恢复 macOS 网络设置必须以 root 权限运行"
     );
+    tracing::info!("macOS 网络恢复：开始还原遗留的代理与路由");
+    let result = restore_leftovers();
+    match &result {
+        Ok(()) => tracing::info!("macOS 网络恢复：遗留的代理与路由已还原"),
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "macOS 网络恢复：还原失败");
+        }
+    }
+    result
+}
+
+/// 撤销更早一次会话记下的代理和绑定路由残留。
+fn restore_leftovers() -> Result<()> {
     let state = settings::State::lock()?;
     state.restore_proxy()?;
     restore_pinned_routes(&state.route_journal())?;
@@ -559,16 +706,24 @@ fn file_sha256_hex(path: &Path) -> Result<String> {
 }
 
 fn run_elevated_script(script: &str) -> Result<()> {
+    tracing::debug!(%script, "macOS 管理员授权：执行 osascript");
     let output = Command::new("/usr/bin/osascript")
         .args(["-e", AUTH_SCRIPT, script])
         .stdin(Stdio::null())
         .output()
         .context("无法调用 osascript 请求管理员授权")?;
+    tracing::debug!(
+        status = %output.status,
+        stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+        "macOS 管理员授权：osascript 已返回"
+    );
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("-128") {
+            tracing::warn!("macOS 管理员授权：用户取消了授权");
             bail!("已取消 macOS 管理员授权");
         }
+        tracing::error!(stderr = %stderr.trim(), "macOS 管理员授权：执行失败");
         bail!("macOS 管理员授权执行失败：{}", stderr.trim());
     }
     Ok(())
@@ -588,58 +743,113 @@ fn read_executable_digests() -> Result<(String, String, Option<String>)> {
         } else {
             None
         };
+    tracing::debug!(
+        executable = %exe_str,
+        current_digest = %current_digest,
+        installed_digest = ?installed_digest,
+        "macOS 网络接管：可执行文件摘要"
+    );
     Ok((exe_str, current_digest, installed_digest))
 }
 
-/// Probe the resident LaunchDaemon status, including whether the installed helper binary matches
-/// the currently running executable's SHA-256 digest.
+/// 探测常驻 LaunchDaemon 的状态，包括已安装的助手二进制是否和
+/// 当前正在跑的可执行文件的 SHA-256 摘要一致。
 pub async fn resident_service_status() -> ResidentServiceStatus {
     let (marker_exists, socket_alive) = resident::probe_resident().await;
     if !marker_exists {
+        tracing::debug!("macOS 游戏加速状态：未安装");
         return ResidentServiceStatus::NotInstalled;
     }
     let digests = tokio::task::spawn_blocking(read_executable_digests).await;
     let (current_digest, installed_digest) = match digests {
         Ok(Ok((_, current, installed))) => (current, installed),
-        _ => (String::new(), None),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %format!("{error:#}"), "macOS 游戏加速状态：读取摘要失败");
+            (String::new(), None)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "macOS 游戏加速状态：摘要任务异常中止");
+            (String::new(), None)
+        }
     };
-    resident::classify_resident_status(
+    let status = resident::classify_resident_status(
         marker_exists,
         socket_alive,
         installed_digest.as_deref(),
         &current_digest,
-    )
+    );
+    tracing::debug!(
+        marker_exists,
+        socket_alive,
+        installed_digest = ?installed_digest,
+        current_digest = %current_digest,
+        ?status,
+        "macOS 游戏加速状态"
+    );
+    status
 }
 
-/// Install or upgrade the resident macOS LaunchDaemon via one `osascript` elevation.
+/// 用一次 `osascript` 提权，安装或升级常驻 macOS LaunchDaemon。
 pub fn install_resident_service() -> Result<()> {
     let executable = std::env::current_exe()?;
     let digest = file_sha256_hex(&executable)?;
     let exe_str = executable.to_str().context("应用路径不是 UTF-8")?;
+    tracing::info!(
+        executable = %executable.display(),
+        digest = %digest,
+        "macOS 游戏加速：开始安装或升级"
+    );
     let script = resident::build_install_script(exe_str, &digest)?;
-    run_elevated_script(&script)
+    let result = run_elevated_script(&script);
+    match &result {
+        Ok(()) => tracing::info!("macOS 游戏加速：安装或升级脚本已执行"),
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "macOS 游戏加速：安装或升级失败");
+        }
+    }
+    result
 }
 
-/// Uninstall the resident macOS LaunchDaemon via one `osascript` elevation.
+/// 用一次 `osascript` 提权，卸载常驻 macOS LaunchDaemon。
 pub fn uninstall_resident_service() -> Result<()> {
+    tracing::info!("macOS 游戏加速：开始卸载");
     let script = resident::build_uninstall_script();
-    run_elevated_script(&script)
+    let result = run_elevated_script(&script);
+    match &result {
+        Ok(()) => tracing::info!("macOS 游戏加速：卸载脚本已执行"),
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "macOS 游戏加速：卸载失败")
+        }
+    }
+    result
 }
 
-/// Dispatched before the GUI initializes, only in the resident LaunchDaemon process.
+/// 在 GUI 初始化之前分发，而且只在常驻 LaunchDaemon 进程里。
 pub fn run_resident(socket_path: &Path) -> Result<()> {
-    run_restore()?;
+    crate::macos_helper_log::init("service");
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "常驻 macOS 网络服务必须以 root 权限运行"
+    );
+    tracing::info!(socket = %socket_path.display(), "macOS 游戏加速：启动");
+    restore_leftovers()?;
+    tracing::info!("macOS 游戏加速：启动前的遗留网络状态已还原");
     let listener = bind_resident_listener(socket_path, true)?;
+    tracing::info!("macOS 游戏加速：已监听控制套接字");
     let stop = Arc::new(AtomicBool::new(false));
     serve_resident(listener, stop, is_console_user_peer, run_privileged);
+    tracing::info!("macOS 游戏加速：服务循环已退出");
     Ok(())
 }
 
 fn run_privileged(socket: &mut UnixStream, request: Request) -> Result<()> {
+    tracing::info!(request = ?request, "macOS 特权网络助手：开始处理接管请求");
     let state = settings::State::lock()?;
     state.restore_proxy()?;
     restore_pinned_routes(&state.route_journal())?;
+    tracing::debug!("macOS 特权网络助手：上一会话的代理与路由已还原");
     let service = settings::primary_service()?;
+    tracing::info!(service = %service, "macOS 特权网络助手：当前主网络服务");
     match request {
         Request::Tun { servers, mtu } => {
             let tun = Tun::start(&servers, mtu, state.route_journal())?;
@@ -653,6 +863,12 @@ fn run_privileged(socket: &mut UnixStream, request: Request) -> Result<()> {
                 }),
             )?;
             send_device(socket, &tun.device)?;
+            tracing::info!(
+                interface = %name,
+                ipv4_index = tun.ipv4,
+                ipv6_index = ?tun.ipv6,
+                "macOS 特权网络助手：TUN 已就绪并已移交设备，等待会话结束"
+            );
             wait_for_stop(socket, &service, Some(&name), None);
             tun.finish()?;
         }
@@ -663,12 +879,14 @@ fn run_privileged(socket: &mut UnixStream, request: Request) -> Result<()> {
             );
             let applied = state.enable_proxy(&service, listen)?;
             let proxy_guard = guard.then_some((&state, &applied));
+            tracing::info!(%listen, guard, "macOS 特权网络助手：系统代理已开启，等待会话结束");
             let run = send_frame(socket, &Reply::Proxy)
                 .map(|()| wait_for_stop(socket, &service, None, proxy_guard));
             let restored = state.restore_proxy();
             run.and(restored)?;
         }
     }
+    tracing::info!("macOS 特权网络助手：接管请求处理完成");
     Ok(())
 }
 
@@ -681,6 +899,12 @@ fn wait_for_stop(
     let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
     let mut byte = [0];
     let mut guard_ticks: u8 = 0;
+    tracing::debug!(
+        service,
+        tun = ?tun,
+        proxy_guard = proxy_guard.is_some(),
+        "macOS 特权网络助手：等待客户端结束或网络变更"
+    );
     loop {
         match socket.read(&mut byte) {
             Err(e)
@@ -690,6 +914,7 @@ fn wait_for_stop(
                 ) =>
             {
                 if settings::primary_service().as_deref().ok() != Some(service) {
+                    tracing::info!(service, "macOS 特权网络助手：主网络服务已变更，结束接管");
                     break;
                 }
                 if let Some(name) = tun
@@ -697,18 +922,38 @@ fn wait_for_stop(
                         owns_tun_prefix(family, prefix, name).unwrap_or(false)
                     })
                 {
+                    tracing::warn!(
+                        interface = name,
+                        "macOS 特权网络助手：TUN 路由不再由本助手持有，结束接管"
+                    );
                     break;
                 }
                 if let Some((state, applied)) = proxy_guard {
                     guard_ticks = guard_ticks.wrapping_add(1);
-                    // Check every ~10s (5 x 2s timeout ticks) and re-apply synchronously on the
-                    // same thread that later runs `restore_proxy`, eliminating any restore race.
+                    // 大约每 10 秒查一次（5 次乘 2 秒超时节拍），并在稍后跑 `restore_proxy` 的同一条线程上
+                    // 同步重新套上，消除任何恢复竞争。
                     if guard_ticks.is_multiple_of(5) {
-                        let _ = state.ensure_proxy_applied(service, applied);
+                        match state.ensure_proxy_applied(service, applied) {
+                            Ok(()) => {
+                                tracing::debug!(
+                                    guard_ticks,
+                                    "macOS 系统代理守护：已核对当前系统代理"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "macOS 系统代理守护：重新应用系统代理失败"
+                                );
+                            }
+                        }
                     }
                 }
             }
-            _ => break,
+            _ => {
+                tracing::info!("macOS 特权网络助手：客户端连接已关闭，开始还原网络设置");
+                break;
+            }
         }
     }
 }
@@ -768,8 +1013,7 @@ mod tests {
         let probe = UnixStream::connect(&sock_path).unwrap();
         drop(probe);
 
-        // Two back-to-back sessions verify both probe resilience and that `busy` is released
-        // before `Reply::Restored` reaches the client.
+        // 两次背靠背的会话，既验证探测的韧性，也验证 `busy` 在 `Reply::Restored` 到达客户端之前已经放开。
         for _ in 0..2 {
             let mut client = UnixStream::connect(&sock_path).unwrap();
             client

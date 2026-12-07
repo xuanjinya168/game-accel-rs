@@ -1,4 +1,4 @@
-//! Bounded in-memory ring buffer and non-blocking rotating disk writer for server access logs.
+//! 服务端访问日志用的有界内存环，以及不阻塞的轮转磁盘写入。
 
 use anyhow::{Result, bail};
 use chrono::Local;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 const MAX_MEM_ACCESS_LOGS: usize = 500;
-const MAX_ACCESS_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB rotation
+const MAX_ACCESS_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024; // 超过 10 MB 就轮转
 const ACCESS_LOG_QUEUE_CAP: usize = 1024;
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,7 +68,7 @@ impl AccessLogService {
                             }
                             let mut open_opts = OpenOptions::new();
                             open_opts.create(true).append(true);
-                            // Client IPs + visited domains: keep the log owner-only.
+                            // 客户端 IP 和访问过的域名：日志只给所有者看。
                             #[cfg(unix)]
                             {
                                 use std::os::unix::fs::OpenOptionsExt;
@@ -143,7 +143,7 @@ impl AccessLogService {
             ring.push_back(entry);
         }
 
-        // Non-blocking enqueue so disk I/O never stalls UDP/TCP forwarding.
+        // 入队不阻塞，这样磁盘 I/O 不会拖住 UDP/TCP 转发。
         let _ = self.tx.try_send(LogOp::Line(line));
     }
 

@@ -19,21 +19,21 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 pub(crate) const NAT_IDLE_TIMEOUT_SECS: u64 = 180;
-/// Ephemeral DNS queries (`:53`) are reaped much sooner because QUIC/Hy2 datagrams
-/// carry no explicit flow-close signal and Windows opens a new local port per query.
+/// 临时的 DNS 查询（`:53`）回收得更快，因为 QUIC/Hy2 数据报没有显式的流关闭信号，
+/// 而且 Windows 每次查询都会开一个新的本地端口。
 pub(crate) const NAT_DNS_IDLE_TIMEOUT_SECS: u64 = 15;
-/// Hard per-connection cap on active UDP NAT sockets to prevent FD/memory exhaustion.
+/// 每条连接上活跃 UDP NAT 套接字的硬上限，防止文件描述符和内存耗尽。
 pub(crate) const MAX_NAT_ENTRIES: usize = 1024;
 const SEQ_PAGE_SHIFT: usize = 10;
-const SEQ_PAGE_LEN: usize = 1 << SEQ_PAGE_SHIFT; // 1024 (`2 KiB` per lazy page)
-const SEQ_PAGE_COUNT: usize = 65_536 / SEQ_PAGE_LEN; // 64 (`128 KiB` max for all 65,536 flow IDs)
-/// Per-flow UDP socket buffer (512 KB each direction; main QUIC listener uses 8 MB).
+const SEQ_PAGE_LEN: usize = 1 << SEQ_PAGE_SHIFT; // 1024（每页惰性分配 2 KiB）
+const SEQ_PAGE_COUNT: usize = 65_536 / SEQ_PAGE_LEN; // 64（全部 65536 个流 ID 最多 128 KiB）
+/// 按流的 UDP 套接字缓冲（每个方向 512 KB；主 QUIC 监听器用 8 MB）。
 const NAT_SOCKET_BUFFER: usize = 512 * 1024;
-/// Per-flow receive buffer. GACL carries each reply in ONE QUIC datagram (no UDP
-/// fragmentation), so anything above `max_datagram_size` (~1.2-1.45 KB) is dropped by
-/// `send_datagram_checked` anyway. 2 KB keeps 1024 flows at ~2 MB instead of ~64 MB with a
-/// 64 KB buffer. Oversized replies are discarded: Linux truncates them (`n == buf.len()`),
-/// Windows reports WSAEMSGSIZE (10040), which `is_recoverable_recv_error` already skips.
+/// 按流的接收缓冲。GACL 把每个应答放在一个 QUIC 数据报里（不分片 UDP），
+/// 所以大于 `max_datagram_size`（大约 1.2 到 1.45 KB）的本来就会被 `send_datagram_checked` 丢掉。
+/// 2 KB 让 1024 条流大约占 2 MB，而不是 64 KB 缓冲时的大约 64 MB。
+/// 超大应答会被丢弃：Linux 会截断（`n == buf.len()`），Windows 报 WSAEMSGSIZE（10040），
+/// `is_recoverable_recv_error` 已经会跳过它。
 const NAT_RECV_BUF: usize = 2048;
 
 pub(crate) fn idle_timeout_for_port(port: u16) -> u64 {
@@ -44,9 +44,8 @@ pub(crate) fn idle_timeout_for_port(port: u16) -> u64 {
     }
 }
 
-/// Ensure `map` has room for a new NAT entry below `max_entries`:
-/// first sweeps idle-expired entries, then evicts the least-recently-active entry
-/// if the table is still at capacity.
+/// 保证 `map` 在 `max_entries` 之下还有空位放一条新的 NAT 项：
+/// 先扫掉空闲过期的项，表仍然满了再清掉最久没活动的那一条。
 pub(crate) fn evict_expired_or_oldest<K, V, F>(
     map: &DashMap<K, V>,
     max_entries: usize,
@@ -99,11 +98,10 @@ pub(crate) fn bind_nat_socket() -> std::io::Result<(std::net::UdpSocket, bool)> 
     }
 }
 
-/// Connection-scoped downlink sequence table covering the entire `u16` `flow_id` space
-/// without eviction. Lazy `2 KiB` pages (`1024` `AtomicU16`s per page) keep typical memory
-/// at `~5 KiB` and bound the worst case across all `65,536` `flow_id`s to `128 KiB`, so
-/// a flow's downlink `tx_seq` never resets to `0` while that QUIC connection stays alive
-/// (and a brand-new client `DedupWindow` on `flow_id` wraparound accepts any initial `seq`).
+/// 按连接的下行序号表，覆盖整个 `u16` 的 `flow_id` 空间，不做清退。
+/// 惰性的 `2 KiB` 页（每页 `1024` 个 `AtomicU16`）让典型内存大约是 `5 KiB`，
+/// 全部 `65,536` 个 `flow_id` 的最坏情况限制在 `128 KiB`。这样只要这条 QUIC 连接还活着，
+/// 一条流的下行 `tx_seq` 就不会重置成 `0`（`flow_id` 绕回时，全新的客户端 `DedupWindow` 接受任何初始 `seq`）。
 struct FlowSeqTable {
     pages: [std::sync::OnceLock<Box<[AtomicU16; SEQ_PAGE_LEN]>>; SEQ_PAGE_COUNT],
 }
@@ -125,8 +123,8 @@ impl FlowSeqTable {
     }
 }
 
-/// Per-flow state retained across `NatEntry` socket rebuilds (even after `recv_task` removes
-/// its dead `NatEntry` from `entries`) so late upstream dual-send copies are still deduplicated.
+/// 跨 `NatEntry` 套接字重建保留的按流状态（即使 `recv_task` 已经从 `entries` 里删掉
+/// 它那条死掉的 `NatEntry`），这样迟到的上游双发副本仍然会被去重。
 struct FlowMeta {
     last_active: AtomicU64,
     idle_timeout_secs: AtomicU64,
@@ -153,8 +151,7 @@ struct NatEntry {
 }
 
 impl NatEntry {
-    /// `false` once the per-flow receive task has exited (the socket can no longer
-    /// deliver replies back to the client).
+    /// 按流的接收任务退出之后为 `false`（这只套接字不能再把应答送回客户端）。
     fn recv_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
             && self
@@ -176,13 +173,13 @@ impl Drop for NatEntry {
     }
 }
 
-/// Full Cone NAT (NAT1) table scoped to a single QUIC client connection.
+/// 限定在单条 QUIC 客户端连接上的全锥 NAT（NAT1）表。
 pub struct FullConeNat {
     conn: Connection,
     pacer: UdpDupPacer,
     entries: Arc<DashMap<u16, Arc<NatEntry>>>,
-    /// Keep each upstream dedup window until its flow expires, even without a NAT socket.
-    /// The u16 ID space bounds this sparse table to 65,536 records per connection.
+    /// 即使没有 NAT 套接字，也把每个上游去重窗口保留到这条流过期。
+    /// u16 的 ID 空间把这张稀疏表限制在每条连接 65,536 条记录。
     flow_metas: Arc<DashMap<u16, Arc<FlowMeta>>>,
     tx_seqs: Arc<FlowSeqTable>,
     create_lock: tokio::sync::Mutex<()>,
@@ -340,8 +337,8 @@ impl FullConeNat {
         };
         let sent = match protocol::udp::try_send_to(&entry.socket, &frame.payload, send_addr) {
             protocol::udp::TrySend::Sent(n) => n,
-            // Kernel send buffer full: drop this datagram instead of stalling the shared
-            // per-connection datagram loop (every other game flow) behind one socket.
+            // 内核发送缓冲满了：丢掉这个数据报，而不是让一只套接字堵住
+            // 这条连接共用的数据报循环（以及所有其他游戏流）。
             protocol::udp::TrySend::WouldBlock => return Ok(()),
             protocol::udp::TrySend::Failed(e) => {
                 debug!(
@@ -397,8 +394,7 @@ impl FullConeNat {
 
     fn flow_meta_for_socket(&self, flow_id: u16, target_port: u16, now: u64) -> Arc<FlowMeta> {
         let idle = idle_timeout_for_port(target_port);
-        // Refresh under the map entry lock so the idle reaper cannot unlink the window
-        // between looking it up and attaching it to a replacement socket.
+        // 在映射项的锁里刷新，这样空闲回收器不能在查到窗口和把它挂到替换套接字之间把窗口摘掉。
         let meta = self
             .flow_metas
             .entry(flow_id)
@@ -435,8 +431,8 @@ impl FullConeNat {
             if existing.recv_alive() {
                 return Ok(existing);
             }
-            // Receive task died: `FlowMeta` in `self.flow_metas` still preserves upstream
-            // `DedupWindow` even if `recv_task` already removed this entry itself.
+            // 接收任务死了：`self.flow_metas` 里的 `FlowMeta` 仍然保留上游
+            // `DedupWindow`，即使 `recv_task` 已经自己删掉了这一项。
             self.entries.remove(&flow_id);
         }
 
@@ -468,9 +464,8 @@ impl FullConeNat {
         let counters_rx = self.ctx.counters.clone();
         let entries_rx = self.entries.clone();
         let tx_seqs_rx = self.tx_seqs.clone();
-        // IMPORTANT: capture a `Weak<NatEntry>`, NEVER an `Arc<NatEntry>`, so removing the
-        // entry from `self.entries` (idle reaper / capacity eviction) drops `NatEntry`
-        // immediately, runs `NatEntry::drop()` (`h.abort()`), and releases the OS socket.
+        // 重要：捕获 `Weak<NatEntry>`，绝不要 `Arc<NatEntry>`。这样从 `self.entries` 里拿掉这一项
+        // （空闲回收或容量清退）会立刻丢掉 `NatEntry`，跑 `NatEntry::drop()`（`h.abort()`），并释放操作系统套接字。
         let entry_weak = Arc::downgrade(&entry);
         #[cfg(test)]
         let injected_rx = self.injected_recv_errors.clone();
@@ -494,7 +489,7 @@ impl FullConeNat {
                 match socket.recv_from(&mut buf).await {
                     Ok((n, _)) if n >= buf.len() => {
                         err_tracker.on_ok();
-                        // Possibly truncated (Linux): never forward a corrupted datagram.
+                        // 可能被截断（Linux）：绝不转发一个损坏的数据报。
                         debug!(
                             "dropping oversized udp reply on flow {flow_id} (>= {NAT_RECV_BUF} B)"
                         );
@@ -579,20 +574,20 @@ mod tests {
     #[test]
     fn evict_sweeps_expired_dns_before_evicting_oldest_active() {
         let map: DashMap<u16, (u64, u64)> = DashMap::new();
-        // Flow 1: DNS flow, last active at t=100 (expired at t=120 because 20 >= 15)
+        // 流 1：DNS 流，最后活动在 t=100（t=120 时已过期，因为 20 >= 15）
         map.insert(1, (100, NAT_DNS_IDLE_TIMEOUT_SECS));
-        // Flow 2: Game flow, last active at t=105 (still alive at t=120)
+        // 流 2：游戏流，最后活动在 t=105（t=120 时还活着）
         map.insert(2, (105, NAT_IDLE_TIMEOUT_SECS));
-        // Flow 3: Game flow, last active at t=115 (still alive at t=120)
+        // 流 3：游戏流，最后活动在 t=115（t=120 时还活着）
         map.insert(3, (115, NAT_IDLE_TIMEOUT_SECS));
 
-        // Cap = 3: sweeping expired flow 1 frees a slot without touching active flow 2.
+        // 上限是 3：扫掉过期的流 1 就能腾出一个槽，不用动还活着的流 2。
         evict_expired_or_oldest(&map, 3, 120, |&(last, timeout)| (last, timeout));
         assert!(!map.contains_key(&1));
         assert!(map.contains_key(&2));
         assert!(map.contains_key(&3));
 
-        // Now add flow 4 at t=118 (len=3, all active). Cap = 3 must evict oldest (flow 2).
+        // 再在 t=118 加入流 4（长度为 3，全都还活着）。上限 3 必须清掉最老的（流 2）。
         map.insert(4, (118, NAT_IDLE_TIMEOUT_SECS));
         evict_expired_or_oldest(&map, 3, 120, |&(last, timeout)| (last, timeout));
         assert_eq!(map.len(), 2);
@@ -607,7 +602,7 @@ mod tests {
         for s in 0..105u16 {
             assert_eq!(table.next_seq(77), s);
         }
-        // Populate all 65,536 flow IDs (> 4096 old cap) — flow 77 must NEVER reset to 0.
+        // 填满全部 65,536 个流 ID（超过旧的 4096 上限）——流 77 绝不能重置成 0。
         for fid in 0..=u16::MAX {
             if fid != 77 {
                 assert_eq!(table.next_seq(fid), 0);

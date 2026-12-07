@@ -1,12 +1,11 @@
-//! Minimal DNS wire-format helpers for split DNS in TUN mode: read the question name
-//! of a query, and the A/AAAA addresses of a response (to learn IP -> domain hints).
+//! TUN 模式分流 DNS 用的最小 DNS 线上格式辅助：读查询的问题名，
+//! 以及响应里的 A/AAAA 地址（用来学习 IP 到域名的提示）。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const HEADER_LEN: usize = 12;
 
-/// Read a (possibly compressed) name starting at `pos`; returns (name, position right
-/// after the name in the original record).
+/// 从 `pos` 读一个（可能被压缩的）名字；返回（名字，原记录里这个名字正后面的位置）。
 fn read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
     let mut name = String::new();
     let mut end_after: Option<usize> = None;
@@ -44,7 +43,7 @@ fn read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
     }
 }
 
-/// First question name of a DNS message (query or response), lowercase, no trailing dot.
+/// DNS 消息（查询或响应）的第一个问题名，小写，没有结尾的点。
 pub fn question_name(msg: &[u8]) -> Option<String> {
     if msg.len() < HEADER_LEN || u16::from_be_bytes([msg[4], msg[5]]) == 0 {
         return None;
@@ -54,10 +53,10 @@ pub fn question_name(msg: &[u8]) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
-/// For a DNS response: the question name and every A/AAAA address in the answer section.
+/// 对 DNS 响应：问题名，以及应答段里的每一个 A/AAAA 地址。
 pub fn answer_addresses(msg: &[u8]) -> Option<(String, Vec<IpAddr>)> {
     if msg.len() < HEADER_LEN || msg[2] & 0x80 == 0 {
-        return None; // not a response
+        return None; // 不是响应
     }
     let qdcount = u16::from_be_bytes([msg[4], msg[5]]) as usize;
     let ancount = u16::from_be_bytes([msg[6], msg[7]]) as usize;
@@ -65,7 +64,7 @@ pub fn answer_addresses(msg: &[u8]) -> Option<(String, Vec<IpAddr>)> {
         return None;
     }
     let (qname, mut pos) = read_name(msg, HEADER_LEN)?;
-    pos += 4; // qtype + qclass
+    pos += 4; // 查询类型加查询类
     for _ in 1..qdcount {
         let (_, p) = read_name(msg, pos)?;
         pos = p + 4;
@@ -97,7 +96,7 @@ pub fn answer_addresses(msg: &[u8]) -> Option<(String, Vec<IpAddr>)> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Build a query for `name` (type A).
+    /// 为 `name` 构造一条查询（类型 A）。
     pub(crate) fn build_query(id: u16, name: &str) -> Vec<u8> {
         let mut m = Vec::new();
         m.extend_from_slice(&id.to_be_bytes());
@@ -117,12 +116,12 @@ pub(crate) mod tests {
         assert_eq!(question_name(&q).as_deref(), Some("www.baidu.com"));
         assert!(answer_addresses(&q).is_none(), "a query is not a response");
 
-        // Response: CNAME (compressed) + A record, answers point back to the question name.
+        // 响应：CNAME（压缩）加 A 记录，应答指回问题名。
         let mut r = q.clone();
         r[2] = 0x81;
         r[3] = 0x80;
-        r[7] = 2; // ancount = 2
-        // CNAME www.baidu.com -> www.a.shifen.com
+        r[7] = 2; // 应答数为 2
+        // CNAME：www.baidu.com 指向 www.a.shifen.com
         r.extend_from_slice(&[0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60]);
         let cname: Vec<u8> = [
             &[3u8][..],
@@ -137,7 +136,7 @@ pub(crate) mod tests {
         r.extend_from_slice(&(cname.len() as u16).to_be_bytes());
         let cname_off = r.len();
         r.extend_from_slice(&cname);
-        // A record for the CNAME target (pointer to it)
+        // 指向 CNAME 目标的 A 记录
         r.extend_from_slice(&[
             0xC0 | ((cname_off >> 8) as u8),
             cname_off as u8,
@@ -164,7 +163,7 @@ pub(crate) mod tests {
         assert!(question_name(&[0u8; 5]).is_none());
         let mut looped = build_query(1, "a.com");
         looped[12] = 0xC0;
-        looped[13] = 12; // pointer to itself
+        looped[13] = 12; // 指向自己
         assert!(question_name(&looped).is_none());
     }
 }

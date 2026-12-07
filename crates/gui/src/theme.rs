@@ -5,19 +5,19 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Strict typography ladder tuned for Microsoft YaHei & Consolas on Windows DPI scaling.
+/// 严格的字号阶梯，按 Windows DPI 缩放下的微软雅黑和 Consolas 调过。
 pub const FONT_XS: f32 = 11.0;
 pub const FONT_SM: f32 = 12.0;
 pub const FONT_BODY: f32 = 13.0;
 pub const FONT_SUB: f32 = 15.0;
 pub const FONT_TITLE: f32 = 18.0;
 
-/// Proportional UI font (`msyh.ttc` regular — avoids `msyhbd.ttc` stroke bloat in egui grayscale atlas).
+/// 比例界面字体（`msyh.ttc` 常规体，避免 `msyhbd.ttc` 在 egui 灰度图集里笔画发胖）。
 pub fn font_bold(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-/// Tabular monospace font (`consola.ttf` regular — crisp strokes at 11px–18px).
+/// 等宽数字字体（`consola.ttf` 常规体，11 到 18 像素笔画清晰）。
 pub fn font_mono_bold(size: f32) -> FontId {
     FontId::monospace(size)
 }
@@ -28,13 +28,13 @@ pub enum ThemeMode {
     Dark,
 }
 
-/// Norman 1-to-1 Semantic Color System (*The Design of Everyday Things*),
-/// matching `v03_cockpit_preview.html` CSS variables 1-to-1:
-/// - `accent` (Terracotta): Brand mark & idle `开启加速` CTA ONLY
-/// - `success_*` (Emerald): Connected tunnel & healthy low-latency link ONLY
-/// - `warn_*` (Amber): Connecting / Reconnecting / Elevated jitter or latency ONLY
-/// - `danger_*` (Vermilion): Fault / Timeout / Disconnect hover / Destructive action ONLY
-/// - `data_primary` / `data_secondary` (Slate Ink / Sage): Neutral throughput curves ONLY
+/// 诺曼一对一的语义颜色系统（《设计心理学》），
+/// 和 `v03_cockpit_preview.html` 的 CSS 变量一一对应：
+/// - `accent`（陶土）：只用于品牌标记和空闲时的「开启加速」主按钮
+/// - `success_*`（翠绿）：只表示已连接的隧道和健康的低延迟链路
+/// - `warn_*`（琥珀）：只表示连接中、重连中，或升高的抖动和延迟
+/// - `danger_*`（朱红）：只表示故障、超时、断开悬停，或破坏性操作
+/// - `data_primary` / `data_secondary`（石板墨 / 鼠尾草）：只表示中性的吞吐曲线
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
@@ -71,7 +71,7 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub fn from_mode(mode: ThemeMode) -> Self {
         match mode {
-            // Warm Studio Linen (exact match to v03_cockpit_preview.html [data-theme="light"])
+            // 暖色工作室亚麻（与 v03_cockpit_preview.html 浅色主题精确对应）
             ThemeMode::Light => Self {
                 is_dark: false,
                 bg_root: Color32::from_rgb(246, 244, 238), // #F6F4EE
@@ -81,7 +81,7 @@ impl ThemePalette {
                 bg_input: Color32::from_rgb(255, 255, 255),
                 bg_nav_active: Color32::from_rgb(255, 255, 255),
                 bg_nav_hover: Color32::from_rgb(231, 227, 216), // #E7E3D8 (--c-hover)
-                border_subtle: Color32::from_rgb(231, 228, 219), // rgba(28,27,25,0.08) on canvas
+                border_subtle: Color32::from_rgb(231, 228, 219), // 画布上的 rgba(28,27,25,0.08)
                 border_strong: Color32::from_rgb(211, 207, 196), // rgba(28,27,25,0.16)
                 card_shadow: Shadow {
                     offset: [0, 1],
@@ -91,7 +91,7 @@ impl ThemePalette {
                 },
                 text_primary: Color32::from_rgb(27, 26, 24), // #1B1A18
                 text_secondary: Color32::from_rgb(81, 78, 72), // #514E48
-                text_muted: Color32::from_rgb(111, 106, 96), // #6F6A60 (>=4.5:1 on canvas/card/tag)
+                text_muted: Color32::from_rgb(111, 106, 96), // #6F6A60（在画布、卡片和标签上对比度至少 4.5:1）
                 accent: Color32::from_rgb(217, 119, 87),     // #D97757
                 accent_soft: Color32::from_rgb(249, 235, 228), // #F9EBE4
                 accent_text: Color32::from_rgb(173, 72, 40), // #AD4828
@@ -107,7 +107,7 @@ impl ThemePalette {
                 tag_bg: Color32::from_rgb(239, 236, 228),
                 tag_text: Color32::from_rgb(111, 106, 96), // #6F6A60
             },
-            // Studio Obsidian (exact match to v03_cockpit_preview.html [data-theme="dark"])
+            // 工作室黑曜石（与 v03_cockpit_preview.html 深色主题精确对应）
             ThemeMode::Dark => Self {
                 is_dark: true,
                 bg_root: Color32::from_rgb(29, 29, 27), // #1D1D1B
@@ -142,10 +142,10 @@ impl ThemePalette {
     }
 }
 
-/// Shared normalized sleek brand lightning geometry in `[-1, 1]` space (~58% vertical ratio
-/// for generous breathing room inside the rounded squircle even during hover/pulse scale).
-/// `BRAND_BOLT_UPPER ∪ BRAND_BOLT_LOWER` has the exact 6-vertex boundary `BRAND_BOLT_OUTLINE`;
-/// `BRAND_BOLT_BRIDGE` covers their interior diagonal seam against AA feathering.
+/// 共享的、归一化的流畅品牌闪电几何，在 `[-1, 1]` 空间里（垂直大约占 58%，
+/// 即使悬停或脉动放大，圆角方块里也留有足够呼吸空间）。
+/// `BRAND_BOLT_UPPER` 并上 `BRAND_BOLT_LOWER` 正好是 6 顶点的边界 `BRAND_BOLT_OUTLINE`；
+/// `BRAND_BOLT_BRIDGE` 盖住它们内部的对角缝，免得抗锯齿羽毛边露出来。
 pub const BRAND_BOLT_UPPER: [(f32, f32); 3] = [(0.12, -0.58), (-0.43, 0.06), (0.00, 0.06)];
 pub const BRAND_BOLT_LOWER: [(f32, f32); 3] = [(-0.12, 0.58), (0.43, -0.06), (0.00, -0.06)];
 pub const BRAND_BOLT_BRIDGE: [(f32, f32); 4] = [
@@ -205,8 +205,8 @@ fn dist_to_bolt_outline(px: f32, py: f32) -> f32 {
     best
 }
 
-/// Generate a 32x32 anti-aliased RGBA brand icon matching `icons::draw_brand_logo`
-/// (`fill_ratio`: `0.0` = idle hollow wireframe, `0.5` = connecting charge, `1.0` = solid active).
+/// 生成 32x32 抗锯齿的 RGBA 品牌图标，和 `icons::draw_brand_logo` 一致
+/// （`fill_ratio`：`0.0` 为空闲镂空线框，`0.5` 为连接中的充能，`1.0` 为实心活动态）。
 pub fn build_brand_icon(fill_ratio: f32) -> egui::IconData {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
@@ -216,7 +216,7 @@ pub fn build_brand_icon(fill_ratio: f32) -> egui::IconData {
 
     let fill_clamped = fill_ratio.clamp(0.0, 1.0);
     let y_cut = 0.58 - 1.16 * fill_clamped;
-    // Crisp ~1.8px stroke at 32x32 (scales cleanly down to 16x16 Windows tray)
+    // 32x32 上大约 1.8 像素的清晰描边（缩小到 16x16 的 Windows 托盘仍然干净）
     let stroke_half = if fill_clamped < 0.99 {
         0.056_f32
     } else {
@@ -258,7 +258,7 @@ pub fn build_brand_icon(fill_ratio: f32) -> egui::IconData {
                                 bg_top[1] + (bg_bot[1] - bg_top[1]) * ty,
                                 bg_top[2] + (bg_bot[2] - bg_top[2]) * ty,
                             ];
-                            // Subtle symmetric outer contour matching `draw_brand_logo`
+                            // 轻微的对称外轮廓，和 `draw_brand_logo` 一致
                             let edge_dist = if dx > 0.0 && dy > 0.0 {
                                 corner_r - dist
                             } else {
@@ -298,8 +298,7 @@ pub fn build_brand_icon(fill_ratio: f32) -> egui::IconData {
     }
 }
 
-/// Generate the solid 32x32 window/taskbar RGBA icon matching `assets/app.ico`.
-///
+/// 生成实心的 32x32 窗口和任务栏 RGBA 图标，和 `assets/app.ico` 一致。
 /// macOS 不走这里：Dock 图标来自 bundle 里的 `GameAccel.icns`，运行时再设一次
 /// 会用这张全出血位图盖掉它（见 `main` 里 viewport icon 的说明）。
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -316,7 +315,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
         "/System/Library/Fonts/Menlo.ttc",
         "/System/Library/Fonts/Supplemental/Courier New.ttf",
     ];
-    // Real tabular monospace font first for IP:port columns, speeds, RTTs, and log timestamps
+    // 先用真正的等宽数字字体，给 IP:port 列、速度、RTT 和日志时间戳用
     #[cfg(not(target_os = "macos"))]
     let mono_candidates = [
         r"C:\Windows\Fonts\consola.ttf",
@@ -327,9 +326,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
     for path in mono_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut mono_data = FontData::from_owned(bytes);
-            // Optically center Consolas ASCII/digits inside its line-box and level them with
-            // `cn_font_mono` (Microsoft YaHei, -0.09) so both pure monospace (`127.0.0.1:2080`,
-            // `170 ms`) and mixed monospace (`主 164 ms`, `13.83 GB / 不限`) sit on one baseline.
+            // 把 Consolas 的 ASCII 和数字在行框里光学居中，并和
+            // `cn_font_mono`（微软雅黑，-0.09）对齐，这样纯等宽（`127.0.0.1:2080`、
+            // `170 ms`）和混排等宽（`主 164 ms`、`13.83 GB / 不限`）落在同一条基线上。
             mono_data.tweak.y_offset_factor = 0.08;
             fonts
                 .font_data
@@ -351,7 +350,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
         "/System/Library/Fonts/STHeiti Light.ttc",
         "/System/Library/Fonts/Supplemental/Songti.ttc",
     ];
-    // CJK font for UI copy and monospace fallback.
+    // 界面文案和等宽回退用的中文字体。
     #[cfg(not(target_os = "macos"))]
     let cn_candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
@@ -362,7 +361,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
     for path in cn_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut prop_data = FontData::from_owned(bytes.clone());
-            // Compensate msyh.ttc's +0.062em vertical ink offset without over-shifting labels upward.
+            // 补偿 msyh.ttc 向上 0.062em 的墨水偏移，又不要把标签抬过头。
             prop_data.tweak.y_offset_factor = -0.06;
             fonts
                 .font_data
@@ -388,8 +387,8 @@ pub fn configure_fonts(ctx: &egui::Context) {
         }
     }
 
-    // egui's bundled `default_fonts` contain no CJK, so a missing system font renders every
-    // Chinese label as a tofu box. Say so instead of failing silently.
+    // egui 自带的 `default_fonts` 没有中文，缺了系统字体就会把每个中文标签画成方框。
+    // 说出来，不要静默失败。
     if !cn_loaded {
         crate::logger::log_line("WARN", "未找到可用的中文字体，界面中文可能显示为方框");
     }

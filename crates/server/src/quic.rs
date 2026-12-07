@@ -20,8 +20,8 @@ pub(crate) fn bind_tuned_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSoc
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .context("create UDP socket")?;
-    // Read back the effective sizes: Linux silently clamps to `net.core.rmem_max/wmem_max`,
-    // which otherwise makes kernel-side drops indistinguishable from public-path loss.
+    // 读回实际大小：Linux 会悄悄裁到 `net.core.rmem_max` / `wmem_max`，
+    // 否则内核侧丢包和公网路径丢包分不清。
     protocol::udp::tune_socket_buffers(&sock, 8 * 1024 * 1024, "server QUIC listener", false);
     sock.bind(&addr.into()).context("bind UDP socket")?;
     Ok(sock.into())
@@ -77,8 +77,8 @@ pub(crate) fn build_tcp_tls_config(
     let mut tls_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    // Advertise HTTP/1.1 ALPN so browsers hitting TCP 443 negotiate HTTP/1.1 for clean
-    // fallback to Nginx / static masquerade, while AnyTLS clients (no ALPN or http/1.1) also work.
+    // 对外宣告 HTTP/1.1 的 ALPN，这样打到 TCP 443 的浏览器会协商 HTTP/1.1，干净地
+    // 回退到 Nginx 或静态伪装；AnyTLS 客户端（没有 ALPN，或就是 http/1.1）也能用。
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(tls_config))
 }
@@ -102,7 +102,7 @@ pub(crate) fn build_server_config_from_cert(
     transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
     transport.receive_window(quinn::VarInt::from_u32(64 * 1024 * 1024));
     transport.send_window(32 * 1024 * 1024);
-    // Browsers open many parallel connections; keep concurrency far above realistic usage.
+    // 浏览器会开很多并行连接；并发上限要远高于实际用量。
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(4096));
     transport.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
     transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);

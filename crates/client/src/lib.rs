@@ -3,6 +3,8 @@ pub mod direct;
 pub(crate) mod dns_msg;
 pub mod error;
 pub(crate) mod http_proxy;
+#[cfg(any(target_os = "macos", test))]
+mod macos_helper_log;
 #[cfg(target_os = "macos")]
 pub mod macos_network;
 #[cfg(all(not(target_os = "macos"), test))]
@@ -56,32 +58,32 @@ use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
 pub struct UpstreamOptions {
-    /// Server `IP:port`, `[IPv6]:port`, or `domain:port`.
+    /// 服务端地址，形如 `IP:port`、`[IPv6]:port` 或 `domain:port`。
     pub server: String,
     pub server_name: String,
     pub token: String,
     pub protocol: NodeProtocol,
     pub game_dup: bool,
     pub insecure: bool,
-    /// Optional Brutal congestion-control rate cap in Mbps for the TCP lane only (0 = BBR).
+    /// 只给 TCP 车道用的可选 Brutal 拥塞控制速率上限，单位 Mbps（0 表示 BBR）。
     pub brutal_mbps: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
     pub primary: UpstreamOptions,
-    /// Optional domestic node. Only dialled when `domestic` is `Secondary`.
+    /// 可选的国内节点。只有 `domestic` 为 `Secondary` 时才会拨号。
     pub secondary: Option<UpstreamOptions>,
-    /// Where the domestic (CN) bucket goes: DIRECT or through the secondary tunnel.
+    /// 国内（CN）这一桶往哪走：直连，或走副隧道。
     pub domestic: DomesticEgress,
     pub listen: SocketAddr,
     pub enable_tun: bool,
-    /// Split-routing mode, shared live with the UI (applies to new connections).
+    /// 分流模式，和界面实时共享（对新连接生效）。
     pub route_mode: Arc<RouteModeCell>,
-    /// Highest-priority user custom split-routing rules, hot-reloadable from the UI.
+    /// 最高优先级的用户自定义分流规则，可从界面热更新。
     pub custom_rules: Arc<CustomRulesCell>,
-    /// Optional directory whose `direct-list.txt` / `proxy-list.txt` / `geoip-cn.txt`
-    /// override the embedded rule data.
+    /// 可选目录。里面的 `direct-list.txt` / `proxy-list.txt` / `geoip-cn.txt`
+    /// 会覆盖内嵌的规则数据。
     pub rules_dir: Option<std::path::PathBuf>,
 }
 
@@ -90,7 +92,7 @@ struct QuicUpstream {
     udp_conn: quinn::Connection,
     tcp_ep: Endpoint,
     udp_ep: Endpoint,
-    // Keep HTTP/3 control streams & uni-stream drainers alive for the session lifetime.
+    // 会话存活期间，保持 HTTP/3 控制流和单向流排空任务活着。
     _tcp_authed: AuthedConn,
     _udp_authed: AuthedConn,
     _dgram_task: AbortOnDrop,
@@ -101,8 +103,8 @@ enum UpstreamTransport {
     AnyTls { client: Arc<AnyTlsClient> },
 }
 
-/// One established node: either dual QUIC lanes or a pooled AnyTLS TCP transport,
-/// together with its tunnel session and underlying resources.
+/// 一个已建立的节点：要么是双 QUIC 车道，要么是池化的 AnyTLS TCP 传输，
+/// 外加它的隧道会话和底层资源。
 struct Upstream {
     tunnel: Arc<TunnelSession>,
     server_addr: SocketAddr,
@@ -137,8 +139,8 @@ impl RttHandle {
                 if c.is_closed() {
                     return None;
                 }
-                // Heartbeat every 3s to keep TCP control link warm and measure live RTT
-                // without unnecessary chatter on every 1s telemetry tick.
+                // 每 3 秒一次心跳，保持 TCP 控制链路温热并测量实时 RTT，
+                // 不必在每个 1 秒遥测节拍上都多说话。
                 if tick_index.is_multiple_of(3) {
                     c.refresh_rtt().await
                 } else {
@@ -228,8 +230,8 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Process-wide lock serializing local OS resources (mixed proxy listen port + Wintun adapter +
-/// Windows system routes) across overlapping sessions during rapid node/mode switches.
+/// 进程级锁，在快速切换节点或模式、会话重叠时，串行化本地操作系统资源
+///（混合代理监听端口、Wintun 适配器、Windows 系统路由）。
 fn local_session_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -247,7 +249,9 @@ async fn lock_local_session(
 
 #[cfg(target_os = "macos")]
 pub async fn wait_for_macos_network_cleanup() {
+    tracing::debug!("macOS 退出清理：等待上一个会话释放网络接管");
     let _guard = local_session_lock().lock().await;
+    tracing::debug!("macOS 退出清理：上一个会话已释放网络接管");
 }
 
 pub async fn run_client_with_shutdown(
@@ -278,6 +282,7 @@ pub async fn run_client_macos(
     mode: macos_network::Mode,
 ) -> Result<()> {
     opts.enable_tun = matches!(mode, macos_network::Mode::Tun);
+    tracing::info!(?mode, "macOS 会话：启动客户端");
     run_client(opts, stats, log_tx, ext_shutdown_rx, Some(mode)).await
 }
 
@@ -295,11 +300,10 @@ async fn run_client(
         }
     };
 
-    // Internal shutdown flag raised by the caller's signal or by the QUIC connection dying,
-    // so every data-plane task observes one consistent stop condition. `user_stopped` records
-    // whether the caller requested the stop (as opposed to the primary tunnel / TUN / netwatch
-    // tearing the session down), so callers like the CLI can tell clean user exit apart from
-    // an involuntary primary-tunnel disconnect.
+    // 内部关闭标志，由调用方信号或 QUIC 连接死亡拉起，
+    // 让每个数据面任务看到同一个停止条件。`user_stopped` 记录
+    // 是不是调用方要求停止（而不是主隧道、TUN 或网络监视把会话拆掉），
+    // 这样 CLI 这类调用方能把用户主动退出和主隧道意外断开区分开。
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let ext_shutdown_check = ext_shutdown_rx.clone();
     let user_stopped = Arc::new(std::sync::atomic::AtomicBool::new(
@@ -324,9 +328,10 @@ async fn run_client(
 
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // New macOS handshakes and DNS must wait until old TUN routes have been withdrawn.
+    // 新的 macOS 握手和 DNS 必须等到旧的 TUN 路由已经撤掉。
     #[cfg(target_os = "macos")]
     if matches!(macos_mode, Some(macos_network::Mode::SystemProxy { .. })) {
+        tracing::debug!(listen = %opts.listen, "macOS 会话：校验系统代理监听地址");
         macos_network::validate_system_proxy_bind_ip(opts.listen.ip()).map_err(|error| {
             ConnectError::NetworkControl {
                 detail: format!("{error:#}"),
@@ -337,8 +342,8 @@ async fn run_client(
     let Some(_session_guard) = lock_local_session(shutdown_rx.clone()).await else {
         return Ok(());
     };
-    // Primary and domestic-node handshakes run concurrently (only when in Dual mode).
-    // Primary is mandatory; domestic is best-effort and degrades to DIRECT on failure.
+    // 主节点和国内节点的握手同时进行（仅双节点模式）。
+    // 主节点是必须成功的；国内节点尽力而为，失败就降级成直连。
     let want_secondary = opts.route_mode.get() == crate::rules::RouteMode::Dual
         && opts.secondary.is_some()
         && opts.domestic == DomesticEgress::Secondary;
@@ -371,9 +376,8 @@ async fn run_client(
         return Ok(());
     }
 
-    // Wait for any previous session to finish tearing down its local listener, Wintun adapter,
-    // and system routes before taking ownership of them. If superseded while waiting, exit
-    // immediately without touching OS networking or emitting stale logs.
+    // 等上一个会话拆完它的本地监听、Wintun 适配器和系统路由，再接手这些资源。
+    // 等待期间若已被取代，立刻退出，不碰操作系统网络，也不打过期日志。
     #[cfg(not(target_os = "macos"))]
     let Some(_session_guard) = lock_local_session(shutdown_rx.clone()).await else {
         return Ok(());
@@ -384,7 +388,7 @@ async fn run_client(
         return Ok(());
     }
 
-    // A failed or dead domestic lane only downgrades the CN bucket to DIRECT.
+    // 国内车道失败或已死，只把中国这一桶降级成直连。
     let mut domestic = if opts.route_mode.get() == crate::rules::RouteMode::Dual {
         opts.domestic
     } else {
@@ -445,9 +449,8 @@ async fn run_client(
         ));
     }
 
-    // Primary watchdog: any lane death (idle timeout / server restart / network change noticed
-    // by the socket before the 2s route watcher) tears the whole session down and records the
-    // involuntary disconnect reason so CLI / callers never mistake it for a clean user stop.
+    // 主节点看门狗：任一车道死亡（空闲超时、服务端重启，或套接字比 2 秒路由监视更早发现的网络变化）
+    // 都会拆掉整个会话，并记下非主动断开的原因，这样 CLI 和调用方不会把它当成用户主动停止。
     let baseline_fp = netwatch::route_fingerprint(primary.server_addr);
     let tunnel_lost: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let _watchdog_guard = {
@@ -459,7 +462,7 @@ async fn run_client(
         })
     };
 
-    // Domestic lane death only downgrades NEW connections to DIRECT; the session survives.
+    // 国内车道死亡只把新连接降级成直连；会话本身还在。
     let _secondary_watchdog = secondary.as_ref().map(|sec| {
         let cell = domestic_cell.clone();
         let sec_stats = stats.clone();
@@ -478,7 +481,7 @@ async fn run_client(
         })
     });
 
-    // Periodic 1s Link Health sampler (primary + optional secondary RTT)
+    // 每 1 秒采样一次链路健康（主节点，以及可选的副节点 RTT）
     let rtt_primary = primary.rtt_handle();
     let rtt_secondary = secondary.as_ref().map(Upstream::rtt_handle);
     let rtt_stats = stats.clone();
@@ -526,8 +529,8 @@ async fn run_client(
         secondary.as_ref().map(|sec| sec.tunnel.clone()),
     );
 
-    // Split-routing tables (~140k entries) are parsed once per process, off the runtime.
-    // Built before TUN starts: the mixed proxy and the TUN share one router + dialer.
+    // 分流表（大约 14 万条）每个进程只解析一次，不占运行时。
+    // 在 TUN 启动前建好：混合代理和 TUN 共用同一个路由器和拨号器。
     let rules_dir = opts.rules_dir.clone();
     let rule_data = tokio::task::spawn_blocking(move || RuleData::shared(rules_dir.as_deref()))
         .await
@@ -547,9 +550,8 @@ async fn run_client(
         rule_data,
     ));
 
-    // Optional TUN virtual NIC mode (runs alongside the local mixed proxy).
-    // Both node server IPs are pinned to the physical gateway so node traffic
-    // never re-enters the TUN.
+    // 可选的 TUN 虚拟网卡模式（和本地混合代理一起跑）。
+    // 两个节点的服务端 IP 都绑到物理网关，节点流量不会再进 TUN。
     let mut server_ips = vec![primary.server_addr.ip()];
     if let Some(sec) = &secondary {
         server_ips.push(sec.server_addr.ip());
@@ -558,6 +560,12 @@ async fn run_client(
     let mut lease = if let Some(mode) = macos_mode {
         emit("正在等待 macOS 接管授权".to_string());
         let local_listen = listener.local_addr()?;
+        tracing::debug!(
+            ?mode,
+            %local_listen,
+            servers = ?server_ips,
+            "macOS 会话：请求网络接管"
+        );
         let Some(lease) = macos_network::acquire(
             mode,
             local_listen,
@@ -577,6 +585,7 @@ async fn run_client(
                 macos_network::normalize_system_proxy_listen(local_listen).unwrap_or(local_listen);
             emit(format!("已开启 macOS 系统代理：{proxy_addr}"));
         }
+        tracing::info!("macOS 会话：网络接管已建立");
         Some(lease)
     } else {
         None
@@ -617,8 +626,7 @@ async fn run_client(
                 if let Some(tx) = &tun_err_tx {
                     let _ = tx.send(format!("TUN 模式异常: {e:#}"));
                 }
-                // Tear down the whole session instead of leaving a half-dead zombie where
-                // the GUI stays green while TUN traffic is black-holed.
+                // 拆掉整个会话，而不是留下半死的僵尸：界面还是绿的，TUN 流量却被黑洞了。
                 let _ = tun_shutdown_tx.send(true);
             }
             res
@@ -627,10 +635,9 @@ async fn run_client(
         None
     };
 
-    // Proactive network-change watcher: a NIC switch / new local address / wake-from-sleep
-    // tears the session down right away (instead of waiting for idle timeouts or TCP
-    // keepalives on a black-holed path) and surfaces `ConnectError::NetworkChanged` so the
-    // caller reconnects immediately with a fresh backoff budget.
+    // 主动的网络变化监视：网卡切换、新的本地地址、从休眠唤醒，
+    // 都会立刻拆掉会话（而不是在黑洞路径上等空闲超时或 TCP 保活），
+    // 并抛出 `ConnectError::NetworkChanged`，让调用方用新的退避预算马上重连。
     let net_change: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let _net_watch_guard = {
         let slot = net_change.clone();
@@ -673,7 +680,10 @@ async fn run_client(
         tokio::select! {
             biased;
             result = proxy => result,
-            error = lease.unexpected_exit() => Err(ConnectError::NetworkChanged { detail: error.to_string() }.into()),
+            error = lease.unexpected_exit() => {
+                warn!("macOS 会话：网络助手已退出或网络服务已变更: {error}");
+                Err(ConnectError::NetworkChanged { detail: error.to_string() }.into())
+            }
         }
     } else {
         proxy.await
@@ -681,17 +691,16 @@ async fn run_client(
     #[cfg(not(target_os = "macos"))]
     let res = proxy.await;
 
-    // Listener bind failure or shutdown: also stop TUN before awaiting its handle,
-    // otherwise a failed mixed-proxy bind would block here forever.
+    // 监听绑定失败或关闭时，也要先停 TUN 再等它的句柄，
+    // 否则混合代理绑定失败会在这里永远堵住。
     let _ = shutdown_tx.send(true);
     let is_user_stop = user_stopped.load(Ordering::Acquire) || *ext_shutdown_check.borrow();
 
-    // Stop watchdogs before tearing down upstreams so our own `drop(primary)` never
-    // populates `tunnel_lost`.
+    // 拆上游之前先停看门狗，这样我们自己的 `drop(primary)` 不会去填 `tunnel_lost`。
     drop(_watchdog_guard);
     drop(_net_watch_guard);
 
-    // Await TUN cleanup and gather any fatal TUN error.
+    // 等 TUN 清理完，并收集致命的 TUN 错误。
     let tun_err = match tun_handle {
         Some(handle) => match handle.await {
             Ok(Err(e)) => Some(e),
@@ -707,6 +716,7 @@ async fn run_client(
                 None
             }
             Err(error) => {
+                warn!("macOS 会话：恢复网络设置失败: {error:#}");
                 emit(format!("恢复 macOS 网络设置时遇到问题：{error:#}"));
                 Some(error)
             }
@@ -732,7 +742,7 @@ async fn run_client(
     );
 
     rtt_task.abort();
-    // Dropping the upstreams aborts their datagram tasks and closes conns + endpoints.
+    // 丢掉上游会中止它们的数据报任务，并关掉连接和端点。
     drop(primary);
     drop(secondary);
     stats.reset();
@@ -762,8 +772,8 @@ pub(crate) fn resolve_session_exit(
     if let Some(detail) = net_change {
         return Err(ConnectError::NetworkChanged { detail }.into());
     }
-    // Primary tunnel death is the root cause even if TUN also reported a task-exit error while
-    // tearing down, so CLI / GUI always observe `TunnelLost` (or `NetworkChanged`).
+    // 即使拆的时候 TUN 也报了任务退出错误，主隧道死亡仍是根因，
+    // 所以 CLI 和 GUI 看到的始终是 `TunnelLost`（或 `NetworkChanged`）。
     if let Some(detail) = tunnel_lost {
         if current_fp.is_some() && current_fp != baseline_fp {
             let change = netwatch::NetChange::AddressChanged {
@@ -786,8 +796,8 @@ pub(crate) fn resolve_session_exit(
     res
 }
 
-/// Establishes upstream transport (`QUIC` dual lanes or `AnyTLS` TCP session pool) for one node.
-/// Returns `Ok(None)` when shutdown was requested while handshaking (the caller should stop silently).
+/// 为一个节点建立上游传输（`QUIC` 双车道，或 `AnyTLS` TCP 会话池）。
+/// 握手期间被要求关闭时返回 `Ok(None)`（调用方应安静停掉）。
 async fn connect_upstream(
     opts: &UpstreamOptions,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -810,15 +820,15 @@ async fn connect_upstream(
         res = resolve_server_addrs(&opts.server) => res?,
     };
 
-    // Dual-lane QUIC architecture:
-    // - `tcp_ep` / `tcp_conn`: carries bulk TCP streams (web, video, downloads)
-    // - `udp_ep` / `udp_conn`: carries ONLY game/voice UDP datagrams on its own socket & cwnd,
-    //   preventing TCP downloads or BBR ProbeRTT from bloating game ping or falsely triggering dual-send.
+    // 双车道 QUIC：
+    // - `tcp_ep` / `tcp_conn`：承载批量 TCP 流（网页、视频、下载）
+    // - `udp_ep` / `udp_conn`：只用自己的套接字和拥塞窗口承载游戏或语音 UDP 数据报，
+    //   避免 TCP 下载或 BBR 的 ProbeRTT 把游戏延迟撑大，或误触发双发。
     let tcp_config = build_client_config(opts.insecure, false, opts.brutal_mbps)?;
     let udp_config = build_client_config(opts.insecure, true, 0)?;
 
-    // Endpoints are bound per address family (an IPv4 socket cannot reach an IPv6 node), and
-    // rebuilt only when failing over to a candidate of the other family.
+    // 端点按地址族绑定（IPv4 套接字到不了 IPv6 节点），
+    // 只有故障转移到另一地址族的候选时才重建。
     let make_endpoints = |server: SocketAddr| -> Result<(Endpoint, Endpoint)> {
         let bind_addr = unspecified_bind_for(server);
         let mut tcp_ep = Endpoint::new(
@@ -857,9 +867,9 @@ async fn connect_upstream(
         cc_label
     ));
 
-    // Parallel Handshake + Auth for both lanes with 8s per-attempt timeout, instant cancel.
-    // Each timeout / network error fails over to the next resolved candidate address
-    // (IPv4 first, IPv6 fallback); a single-address node still gets one automatic retry.
+    // 两条车道并行握手和认证，每次尝试 8 秒超时，可立刻取消。
+    // 每次超时或网络错误都故障转移到下一个解析出的候选地址
+    //（先 IPv4，再回退 IPv6）；只有一个地址的节点仍会自动重试一次。
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
     let plan = attempt_plan(&candidates, 2, MAX_CONNECT_CANDIDATES);
     let total_attempts = plan.len();
@@ -965,10 +975,10 @@ async fn connect_upstream(
         return Ok(None);
     }
 
-    // Dedicated UDP duplicate pacer: samples loss ONLY on `udp_conn`, immune to TCP BBR loss
+    // 专用的 UDP 副本节拍器：只在 `udp_conn` 上采样丢包，不受 TCP 侧 BBR 丢包影响
     let pacer = UdpDupPacer::spawn(udp_conn.clone());
 
-    // Background QUIC Datagram receiver on dedicated UDP lane -> dispatch by flow_id
+    // 专用 UDP 车道上的后台 QUIC 数据报接收，按 flow_id 分发
     let udp_dispatch: UdpDispatchMap = Arc::new(DashMap::new());
     let dgram_task = {
         let dispatch = udp_dispatch.clone();
@@ -1166,14 +1176,14 @@ async fn connect_and_auth(
             })
         }
         NodeProtocol::Hysteria2 => {
-            // 1. Open HTTP/3 client control stream (empty SETTINGS) and keep it open.
+            // 1. 打开 HTTP/3 客户端控制流（空的 SETTINGS），并一直开着。
             let mut ctrl_send = conn.open_uni().await.context("打开 HTTP/3 控制流失败")?;
             ctrl_send
                 .write_all(&encode_h3_control_stream())
                 .await
                 .context("发送 HTTP/3 SETTINGS 失败")?;
 
-            // Drain server's unidirectional HTTP/3 control / QPACK streams.
+            // 排空服务端的单向 HTTP/3 控制流和 QPACK 流。
             let uni_conn = conn.clone();
             let uni_drain = AbortOnDrop(tokio::spawn(async move {
                 while let Ok(mut uni) = uni_conn.accept_uni().await {
@@ -1188,7 +1198,7 @@ async fn connect_and_auth(
                 }
             }));
 
-            // 2. Send HTTP/3 POST /auth with `hysteria-auth` header.
+            // 2. 发送带 `hysteria-auth` 头的 HTTP/3 POST /auth。
             let (mut auth_send, mut auth_recv) =
                 conn.open_bi().await.context("打开 Hy2 鉴权流失败")?;
             write_h3_auth_request(&mut auth_send, token, "game-accel-hy2-client")
@@ -1217,8 +1227,8 @@ async fn connect_and_auth(
     }
 }
 
-/// Probe a node with a real handshake + token authentication (4s timeout)
-/// and return the measured RTT in milliseconds. Supports `GACL`, `Hysteria2`, and `AnyTLS`.
+/// 用真实握手加令牌认证探测一个节点（4 秒超时），
+/// 并返回测到的 RTT，单位毫秒。支持 `GACL`、`Hysteria2` 和 `AnyTLS`。
 pub async fn probe_node_rtt(
     server: &str,
     server_name: &str,
@@ -1246,8 +1256,8 @@ pub async fn probe_node_rtt(
         .context("测速超时 (>4s)")??;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
 
-    // Same candidate list as the real connect: even after slow DNS and 3 black-holed IPs,
-    // `race_candidates_within` spaces attempts inside `remaining` so the 4th IP still runs.
+    // 候选列表和真正连接时一样：即使 DNS 很慢、前 3 个 IP 被黑洞，
+    // `race_candidates_within` 也会把尝试排进 `remaining`，第 4 个 IP 仍然会跑。
     race_candidates_within(&candidates, remaining, |server_addr| {
         let client_config = client_config.clone();
         async move {

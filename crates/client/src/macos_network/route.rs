@@ -1,4 +1,4 @@
-//! macOS routing-table mutations, pinned-route recovery journal, and `utun` device lifecycle.
+//! macOS 路由表修改、绑定路由的恢复日志，以及 `utun` 设备的生命周期。
 
 use super::settings;
 use anyhow::{Context, Result, bail, ensure};
@@ -37,6 +37,8 @@ fn route(args: &[&str]) -> Result<String> {
             "unit tests require a mock for route mutations"
         );
     }
+    let started = std::time::Instant::now();
+    tracing::debug!(args = ?args, "macOS route：执行命令");
     let mut child = Command::new("/sbin/route")
         .args(args)
         .env("LC_ALL", "C")
@@ -78,6 +80,11 @@ fn route(args: &[&str]) -> Result<String> {
             let _ = child.wait();
             let _ = stdout_task.join();
             let _ = stderr_task.join();
+            tracing::warn!(
+                args = ?args,
+                timeout_secs = ROUTE_COMMAND_TIMEOUT.as_secs(),
+                "macOS route：命令超时，已强制结束进程组"
+            );
             bail!(
                 "macOS route {} 执行超时（超过 {} 秒）",
                 args.join(" "),
@@ -88,6 +95,11 @@ fn route(args: &[&str]) -> Result<String> {
     };
     let stdout = stdout_task.join().unwrap_or_default();
     let stderr = stderr_task.join().unwrap_or_default();
+    tracing::debug!(
+        args = ?args,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "macOS route：命令已结束"
+    );
     parse_route_output(
         args,
         std::process::Output {
@@ -100,7 +112,23 @@ fn route(args: &[&str]) -> Result<String> {
 
 fn parse_route_output(args: &[&str], result: std::process::Output) -> Result<String> {
     let diagnostic = String::from_utf8_lossy(&result.stderr);
-    // Darwin route get may report a routing-socket failure with exit status zero.
+    let stdout_text = String::from_utf8_lossy(&result.stdout);
+    tracing::debug!(
+        args = ?args,
+        status = %result.status,
+        stdout = %stdout_text.trim(),
+        stderr = %diagnostic.trim(),
+        "macOS route：命令输出"
+    );
+    // Darwin 的 route get 可能用退出码 0 报告路由套接字失败。
+    if !(result.status.success() && diagnostic.trim().is_empty()) {
+        tracing::warn!(
+            args = ?args,
+            status = %result.status,
+            stderr = %diagnostic.trim(),
+            "macOS route：命令失败"
+        );
+    }
     ensure!(
         result.status.success() && diagnostic.trim().is_empty(),
         "macOS route {} ({}): {}",
@@ -159,30 +187,60 @@ fn physical_gateway(ipv6: bool) -> Result<PhysicalGateway> {
     let info = route_get("default", ipv6)?;
     let interface = get_field(&info, "interface:").context("找不到物理出口")?;
     let gateway = get_field(&info, "gateway:").context("找不到物理网关")?;
+    if interface.starts_with("utun") {
+        tracing::warn!(interface, ipv6, "macOS 物理出口：默认路由已由其他 VPN 接管");
+    }
     ensure!(!interface.starts_with("utun"), "默认路由已由其他 VPN 接管");
+    let index = interface_index(interface)?;
+    tracing::debug!(interface, gateway, index, ipv6, "macOS 物理出口");
     Ok(PhysicalGateway {
-        index: interface_index(interface)?,
+        index,
         interface: interface.to_owned(),
         gateway: gateway.to_owned(),
     })
 }
 
 pub(super) fn physical_interfaces() -> Result<(PhysicalGateway, Option<PhysicalGateway>)> {
-    // A VPN can capture traffic using two /1 prefixes while leaving default intact.
+    // VPN 可以用两条 /1 前缀把流量抢走，同时留下默认路由不动。
     for (_, _, probe) in TUN_PREFIXES {
         match route_interface(probe, probe.contains(':')) {
-            Ok(interface) => ensure!(
-                !interface.starts_with("utun"),
-                "当前有其他 VPN 正在接管流量，请先断开它再启动 GameAccel TUN"
-            ),
-            Err(error) if probe.contains(':') && error.to_string().contains("not in table") => (),
-            Err(error) => return Err(error),
+            Ok(interface) => {
+                tracing::debug!(probe, interface = %interface, "macOS 物理出口：探测路由");
+                if interface.starts_with("utun") {
+                    tracing::warn!(
+                        probe,
+                        interface = %interface,
+                        "macOS 物理出口：探测地址已被其他 VPN 接管"
+                    );
+                }
+                ensure!(
+                    !interface.starts_with("utun"),
+                    "当前有其他 VPN 正在接管流量，请先断开它再启动 GameAccel TUN"
+                );
+            }
+            Err(error) if probe.contains(':') && error.to_string().contains("not in table") => {
+                tracing::debug!(probe, "macOS 物理出口：IPv6 探测地址不在路由表中");
+            }
+            Err(error) => {
+                tracing::warn!(
+                    probe,
+                    error = %format!("{error:#}"),
+                    "macOS 物理出口：探测路由失败"
+                );
+                return Err(error);
+            }
         }
     }
     let ipv6 = match physical_gateway(true) {
         Ok(gateway) => Some(gateway),
-        Err(error) if error.to_string().contains("not in table") => None,
-        Err(error) => return Err(error),
+        Err(error) if error.to_string().contains("not in table") => {
+            tracing::debug!("macOS 物理出口：没有 IPv6 默认路由");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "macOS 物理出口：读取 IPv6 默认路由失败");
+            return Err(error);
+        }
     };
     Ok((physical_gateway(false)?, ipv6))
 }
@@ -201,13 +259,20 @@ pub(super) fn owns_tun_prefix(family: &str, prefix: &str, interface: &str) -> Re
     } else {
         "8000::"
     };
-    Ok(
-        (destination == Some(network) || (destination == Some("default") && network == "0.0.0.0"))
-            && get_field(&info, "mask:") == Some(mask)
-            && get_field(&info, "interface:") == Some(interface)
-            && get_field(&info, "flags:")
-                .is_some_and(|flags| flags.contains("STATIC") && !flags.contains("IFSCOPE")),
-    )
+    let owns = (destination == Some(network)
+        || (destination == Some("default") && network == "0.0.0.0"))
+        && get_field(&info, "mask:") == Some(mask)
+        && get_field(&info, "interface:") == Some(interface)
+        && get_field(&info, "flags:")
+            .is_some_and(|flags| flags.contains("STATIC") && !flags.contains("IFSCOPE"));
+    tracing::trace!(
+        family,
+        prefix,
+        interface,
+        owns,
+        "macOS 路由：检查 TUN 半默认路由归属"
+    );
+    Ok(owns)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -273,29 +338,65 @@ impl PinnedRoute {
 pub(super) fn restore_pinned_routes(path: &Path) -> Result<()> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            tracing::debug!(path = %path.display(), "macOS 路由：没有遗留的固定路由记录");
+            return Ok(());
+        }
         Err(error) => return Err(error.into()),
     };
     let mut entries: Vec<PinnedRoute> = serde_json::from_slice(&bytes)?;
+    tracing::info!(
+        path = %path.display(),
+        entries = entries.len(),
+        "macOS 路由：按记录撤销固定路由"
+    );
     while let Some(entry) = entries.last() {
-        // A detached interface takes its scoped routes with it.
+        // 接口被拆掉时，它范围内的路由一起走。
         if !entry.scoped_half || interface_index(&entry.interface).is_ok() {
             match entry.command("get") {
                 Ok(info) if entry.matches(&info) => {
+                    tracing::debug!(
+                        destination = %entry.destination,
+                        gateway = %entry.gateway,
+                        interface = %entry.interface,
+                        scoped_half = entry.scoped_half,
+                        "macOS 路由：撤销本会话写入的固定路由"
+                    );
                     entry.command("delete")?;
                 }
-                Ok(_) => (),
-                Err(error) if error.to_string().contains("not in table") => (),
-                Err(error) => return Err(error),
+                Ok(_) => tracing::debug!(
+                    destination = %entry.destination,
+                    interface = %entry.interface,
+                    "macOS 路由：固定路由已被外部改动，保留现状"
+                ),
+                Err(error) if error.to_string().contains("not in table") => tracing::debug!(
+                    destination = %entry.destination,
+                    "macOS 路由：固定路由已不存在"
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        destination = %entry.destination,
+                        error = %format!("{error:#}"),
+                        "macOS 路由：查询固定路由失败"
+                    );
+                    return Err(error);
+                }
             }
+        } else {
+            tracing::debug!(
+                destination = %entry.destination,
+                interface = %entry.interface,
+                "macOS 路由：网卡已消失，跳过接口限定路由"
+            );
         }
         entries.pop();
-        // Never revisit a completed entry if a subsequent deletion needs a retry.
+        // 已经完成的项不再回头看，即使后面的删除需要重试。
         if !entries.is_empty() {
             settings::write_journal(path, &serde_json::to_vec(&entries)?)?;
         }
     }
     fs::remove_file(path)?;
+    tracing::info!("macOS 路由：固定路由已全部撤销");
     Ok(())
 }
 
@@ -304,14 +405,39 @@ struct NodeRoutes(PathBuf);
 impl NodeRoutes {
     fn add(&self, pinned: &mut Vec<PinnedRoute>, entry: PinnedRoute) -> Result<()> {
         match entry.command("get") {
-            Ok(info) if entry.matches(&info) => return Ok(()),
+            Ok(info) if entry.matches(&info) => {
+                tracing::debug!(
+                    destination = %entry.destination,
+                    interface = %entry.interface,
+                    "macOS 路由：固定路由已存在，跳过"
+                );
+                return Ok(());
+            }
             Ok(_) => (),
             Err(error) if error.to_string().contains("not in table") => (),
-            Err(error) => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    destination = %entry.destination,
+                    error = %format!("{error:#}"),
+                    "macOS 路由：查询固定路由失败"
+                );
+                return Err(error);
+            }
         }
+        tracing::debug!(
+            destination = %entry.destination,
+            gateway = %entry.gateway,
+            interface = %entry.interface,
+            scoped_half = entry.scoped_half,
+            "macOS 路由：添加固定路由"
+        );
         pinned.push(entry);
         settings::write_journal(&self.0, &serde_json::to_vec(pinned)?)?;
         if let Err(error) = pinned.last().unwrap().command("add") {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "macOS 路由：添加固定路由失败，已回滚记录"
+            );
             pinned.pop();
             settings::write_journal(&self.0, &serde_json::to_vec(pinned)?)?;
             return Err(error);
@@ -322,12 +448,15 @@ impl NodeRoutes {
 
 impl Drop for NodeRoutes {
     fn drop(&mut self) {
-        let _ = restore_pinned_routes(&self.0);
+        if let Err(error) = restore_pinned_routes(&self.0) {
+            tracing::warn!(error = %format!("{error:#}"), "macOS 路由：退出时撤销固定路由失败");
+        }
     }
 }
 
 impl Routes {
     fn add(&mut self, family: &'static str, prefix: &'static str) -> Result<()> {
+        tracing::debug!(family, prefix, interface = %self.interface, "macOS 路由：添加 TUN 半默认路由");
         route(&[
             "-n",
             "add",
@@ -347,6 +476,12 @@ impl Routes {
         for (family, prefix) in self.prefixes.drain(..).rev() {
             let result = owns_tun_prefix(family, prefix, &self.interface).and_then(|ours| {
                 if ours {
+                    tracing::debug!(
+                        family,
+                        prefix,
+                        interface = %self.interface,
+                        "macOS 路由：删除 TUN 半默认路由"
+                    );
                     route(&[
                         "-n",
                         "delete",
@@ -356,12 +491,24 @@ impl Routes {
                         "-interface",
                         &self.interface,
                     ])?;
+                } else {
+                    tracing::debug!(
+                        family,
+                        prefix,
+                        "macOS 路由：半默认路由已不属于本 TUN，跳过删除"
+                    );
                 }
                 Ok(())
             });
             if let Err(error) = result
                 && !error.to_string().contains("not in table")
             {
+                tracing::warn!(
+                    family,
+                    prefix,
+                    error = %format!("{error:#}"),
+                    "macOS 路由：删除 TUN 半默认路由失败"
+                );
                 failed.push(error.to_string());
                 remaining.push((family, prefix));
             }
@@ -379,7 +526,9 @@ impl Routes {
 
 impl Drop for Routes {
     fn drop(&mut self) {
-        let _ = self.clear();
+        if let Err(error) = self.clear() {
+            tracing::warn!(error = %format!("{error:#}"), "macOS 路由：退出时删除 TUN 路由失败");
+        }
     }
 }
 
@@ -398,7 +547,14 @@ impl Tun {
             !servers.is_empty() && servers.len() <= 2 && (1280..=9000).contains(&mtu),
             "TUN 请求无效"
         );
+        tracing::info!(?servers, mtu, "macOS TUN：开始建立隧道路由");
         let (physical4, physical6) = physical_interfaces()?;
+        tracing::debug!(
+            ipv4_interface = %physical4.interface,
+            ipv4_gateway = %physical4.gateway,
+            ipv6_interface = ?physical6.as_ref().map(|gateway| gateway.interface.as_str()),
+            "macOS TUN：物理出口"
+        );
         let nodes = NodeRoutes(route_journal);
         let mut pinned = Vec::new();
         for server in servers
@@ -447,6 +603,7 @@ impl Tun {
             .build_sync()
             .context("创建 macOS utun 设备失败")?;
         let name = device.name()?;
+        tracing::info!(interface = %name, mtu, "macOS TUN：utun 设备已创建");
         let mut routes = Routes {
             interface: name.clone(),
             prefixes: Vec::new(),
@@ -476,7 +633,7 @@ impl Tun {
                     "{probe} 无法通过绑定的物理网卡直连"
                 );
             }
-            // An existing node host route legitimately wins over the half-default.
+            // 已经存在的节点主机路由合理地压过半默认路由。
             if !servers.contains(&probe.parse::<IpAddr>()?) {
                 ensure!(
                     route_interface(probe, family == "-inet6")? == name,
@@ -491,6 +648,7 @@ impl Tun {
             );
         }
         let dns = settings::TemporaryDns::install(&name)?;
+        tracing::info!(interface = %name, "macOS TUN：路由与 DNS 已就绪");
         Ok(Self {
             dns,
             routes,
@@ -502,6 +660,7 @@ impl Tun {
     }
 
     pub(super) fn finish(self) -> Result<()> {
+        tracing::info!("macOS TUN：开始撤销路由与 DNS");
         let Self {
             dns,
             mut routes,
@@ -512,7 +671,14 @@ impl Tun {
         drop(dns);
         let restore = routes.clear();
         drop(device);
-        restore.and(restore_pinned_routes(&nodes.0))
+        let result = restore.and(restore_pinned_routes(&nodes.0));
+        match &result {
+            Ok(()) => tracing::info!("macOS TUN：路由与 DNS 已撤销"),
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "macOS TUN：撤销路由或 DNS 失败");
+            }
+        }
+        result
     }
 }
 
@@ -522,8 +688,8 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
 
-    // The helper runs synchronously. Isolating scripts by thread allows parallel tests
-    // to verify real journal writes and cleanup ordering without changing host routes.
+    // 助手同步运行。按线程隔离脚本，让并行测试能验证真实的日志写入和清理顺序，
+    // 又不用改主机路由。
     type RouteStep = (String, Result<String>);
     thread_local! {
         static COMMANDS: std::cell::RefCell<Option<std::collections::VecDeque<RouteStep>>> = const { std::cell::RefCell::new(None) };

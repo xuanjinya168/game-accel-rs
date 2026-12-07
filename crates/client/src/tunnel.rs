@@ -1,9 +1,8 @@
-//! `TunnelSession` deep module (*A Philosophy of Software Design*, Ousterhout).
-//!
-//! Hides dual-lane QUIC connection separation (`tcp_conn` vs `udp_conn`), adaptive `< 200B`
-//! packet duplication pacing, AnyTLS TCP session pooling + UoT v2 UDP framing, UDP flow-ID
-//! partitioning, and `GACL` / `Hysteria2` / `AnyTLS` wire encoding behind a narrow,
-//! protocol-agnostic interface consumed by SOCKS5, HTTP proxy, and Wintun TUN.
+//! `TunnelSession` 深模块（《软件设计哲学》，Ousterhout）。
+//! 把双车道 QUIC 连接的分离（`tcp_conn` 对 `udp_conn`）、小于 200 字节的自适应
+//! 包副本节拍、AnyTLS 的 TCP 会话池加 UoT v2 UDP 组帧、UDP 流 ID 分段，
+//! 以及 `GACL` / `Hysteria2` / `AnyTLS` 的线上编码，藏在一个窄的、与协议无关的接口后面，
+//! 给 SOCKS5、HTTP 代理和 Wintun TUN 用。
 
 use crate::anytls::AnyTlsClient;
 use crate::relay::{
@@ -40,7 +39,7 @@ pub struct TunnelSession {
     game_dup: bool,
 }
 
-/// Both upstream tunnels of the session, keyed by the router's verdict.
+/// 会话的两条上游隧道，按路由器的判定来取。
 pub struct Tunnels {
     primary: Arc<TunnelSession>,
     secondary: Option<Arc<TunnelSession>>,
@@ -63,9 +62,8 @@ impl Tunnels {
         Arc::ptr_eq(&self.primary, tunnel)
     }
 
-    /// Preferred TUN interface MTU for this session: `TUN_MTU_TCP` (1400) when every
-    /// active tunnel uses TCP (`AnyTLS`), otherwise `TUN_MTU` (1120) so QUIC/Hysteria2
-    /// UDP datagrams stay safely below `DEFAULT_INITIAL_MTU`.
+    /// 这个会话偏好的 TUN 接口 MTU：每条活动隧道都是 TCP（`AnyTLS`）时用 `TUN_MTU_TCP`（1400），
+    /// 否则用 `TUN_MTU`（1120），让 QUIC/Hysteria2 的 UDP 数据报安全地低于 `DEFAULT_INITIAL_MTU`。
     pub fn preferred_tun_mtu(&self) -> u16 {
         let primary_tcp = self.primary.is_tcp_transport();
         let secondary_tcp = self.secondary.as_ref().is_none_or(|s| s.is_tcp_transport());
@@ -76,8 +74,8 @@ impl Tunnels {
         }
     }
 
-    /// Tunnel that should carry `route`. `Direct` yields `None`; a missing domestic lane also
-    /// yields `None`, so callers never send domestic traffic through the foreign node.
+    /// 应该承载 `route` 的隧道。`Direct` 得到 `None`；国内车道不在也得到 `None`，
+    /// 这样调用方绝不会把国内流量送进境外节点。
     pub fn for_route(&self, route: Route) -> Option<&Arc<TunnelSession>> {
         match route {
             Route::Primary => Some(&self.primary),
@@ -86,9 +84,8 @@ impl Tunnels {
         }
     }
 
-    /// Same as [`Self::for_route`], except a dead secondary (domestic) UDP lane immediately
-    /// returns `None` so callers degrade domestic UDP to DIRECT without waiting for the async
-    /// watchdog to flip `DomesticEgressCell`.
+    /// 和 [`Self::for_route`] 一样，但副（国内）UDP 车道已经死了就立刻返回 `None`，
+    /// 这样调用方可以把国内 UDP 降级成直连，不必等异步看门狗去改 `DomesticEgressCell`。
     pub fn for_route_live_udp(&self, route: Route) -> Option<&Arc<TunnelSession>> {
         match route {
             Route::Primary => Some(&self.primary),
@@ -143,7 +140,7 @@ impl TunnelSession {
         }
     }
 
-    /// Shared duplicate-send pacer of this tunnel's UDP lane (`Some` for QUIC, `None` for AnyTLS).
+    /// 这条隧道 UDP 车道共用的副本发送节拍器（QUIC 为 `Some`，AnyTLS 为 `None`）。
     pub fn pacer(&self) -> Option<&UdpDupPacer> {
         match &self.transport {
             TunnelTransport::Quic { pacer, .. } => Some(pacer),
@@ -151,7 +148,7 @@ impl TunnelSession {
         }
     }
 
-    /// Whether inbound UDP frames carry monotonic dedup sequence numbers (`GACL` only).
+    /// 入站 UDP 帧是否带单调的去重序号（只有 `GACL`）。
     pub fn should_dedup_rx(&self) -> bool {
         self.protocol == NodeProtocol::Gacl
     }
@@ -185,8 +182,8 @@ impl TunnelSession {
         }
     }
 
-    /// Opens a proxied TCP bidirectional stream and writes the protocol-appropriate open
-    /// header (`GACL`, `Hysteria2 0x401`, or `AnyTLS cmdSYN + SocksAddr`).
+    /// 打开一条被代理的双向 TCP 流，并写入对应协议的打开头
+    /// （`GACL`、`Hysteria2 0x401`，或 `AnyTLS cmdSYN + SocksAddr`）。
     pub async fn open_tcp(
         &self,
         target: &TargetAddr,
@@ -202,7 +199,7 @@ impl TunnelSession {
         }
     }
 
-    /// Splices `stream` with an already-opened fast-open proxy TCP stream, verifying dial status.
+    /// 把 `stream` 和一条已经打开的快开代理 TCP 流拼接起来，并核对拨号状态。
     pub async fn relay_tcp<S>(
         &self,
         stream: S,
@@ -225,9 +222,9 @@ impl TunnelSession {
         .await
     }
 
-    /// Sends a proxied UDP datagram on the dedicated low-latency UDP QUIC lane (engaging adaptive
-    /// `< 200B` dual-send on `GACL` or automatic datagram fragmentation on `Hysteria2`) or via
-    /// sing-box UoT v2 over `AnyTLS`. Returns `false` if the underlying tunnel is closed.
+    /// 在专用的低延迟 UDP QUIC 车道上发送一个被代理的 UDP 数据报（`GACL` 上对小于 200 字节开启自适应双发，
+    /// `Hysteria2` 上自动分片数据报），或经 `AnyTLS` 的 sing-box UoT v2 发送。
+    /// 底层隧道已关闭时返回 `false`。
     pub fn send_udp(
         &self,
         flow_id: u16,

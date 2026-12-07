@@ -1,10 +1,8 @@
-//! Platform-independent launch decision, fixed paths, `launchd` plist generation, and
-//! install/uninstall shell scripts for the macOS resident privileged network helper.
-//!
-//! A resident `LaunchDaemon` is only trusted and used directly when both its root-owned
-//! registration marker (regular plist file under `/Library/LaunchDaemons/`) exists and its
-//! control socket is accepting connections. Otherwise the client falls back to the one-shot
-//! `osascript` elevation path.
+//! 与平台无关的启动决策、固定路径、`launchd` plist 生成，以及
+//! macOS 游戏加速的安装和卸载 shell 脚本。
+//! 常驻 `LaunchDaemon` 只有在两件事同时成立时才被信任并直接使用：root 拥有的
+//! 注册标记（`/Library/LaunchDaemons/` 下的普通 plist 文件）存在，而且它的
+//! 控制套接字正在接受连接。否则客户端退回到一次性的 `osascript` 提权路径。
 
 use anyhow::{Result, ensure};
 #[cfg(target_os = "macos")]
@@ -12,77 +10,75 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
-/// `launchd` job label for the resident macOS network service.
+/// 常驻 macOS 网络服务的 `launchd` 任务标签。
 pub(crate) const SERVICE_LABEL: &str = "local.game-accel.network-helper";
 
-/// `launchd` service target in the system domain.
+/// 系统域里的 `launchd` 服务目标。
 pub(crate) const SERVICE_TARGET: &str = "system/local.game-accel.network-helper";
 
-/// `launchd` daemon plist path.
+/// `launchd` 守护进程的 plist 路径。
 pub(crate) const PLIST_PATH: &str = "/Library/LaunchDaemons/local.game-accel.network-helper.plist";
 
-/// Root-owned privileged helper directory.
+/// root 拥有的特权助手目录。
 pub(crate) const HELPER_BIN_DIR: &str = "/Library/PrivilegedHelperTools";
 
-/// Fixed root-owned executable copy referenced by the `launchd` plist (never the user-writable `.app`).
+/// `launchd` plist 指向的、固定的、root 拥有的可执行文件副本（绝不是用户可写的 `.app`）。
 pub(crate) const HELPER_BIN_PATH: &str =
     "/Library/PrivilegedHelperTools/local.game-accel.network-helper";
 
-/// Root-owned (`0755`) runtime directory for the resident control socket, kept separate from
-/// `/private/var/db/gameaccel-network`.
+/// 常驻控制套接字用的、root 拥有（`0755`）的运行时目录，和
+/// `/private/var/db/gameaccel-network` 分开。
 pub(crate) const SOCKET_DIR: &str = "/private/var/run/gameaccel-network";
 
-/// Fixed Unix domain socket path exposed by the resident macOS network service.
+/// 常驻 macOS 网络服务暴露的固定 Unix 域套接字路径。
 pub(crate) const SOCKET_PATH: &str = "/private/var/run/gameaccel-network/control";
 
-/// CLI flag passed to the resident service process in `ProgramArguments`.
+/// 写在 `ProgramArguments` 里、传给常驻服务进程的命令行标志。
 pub(crate) const SERVICE_ARG: &str = "--macos-network-service";
 
-/// CLI flag used during uninstall to restore leftover proxy/route state before removing files.
+/// 卸载时用的命令行标志：删文件之前先恢复残留的代理和路由状态。
 pub(crate) const RESTORE_ARG: &str = "--macos-network-restore";
 
-/// Short timeout for probing or connecting to the resident control socket.
+/// 探测或连接常驻控制套接字的短超时。
 #[cfg(target_os = "macos")]
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// Strategy chosen before connecting to the macOS privileged network helper.
+/// 连接 macOS 特权网络助手之前选定的策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HelperLaunch {
-    /// Connect directly to the already-running resident helper socket (no password prompt).
+    /// 直接连已经在跑的游戏加速套接字（不再要密码）。
     ConnectResident,
-    /// Spawn a temporary one-shot helper through `osascript` administrator authorization.
+    /// 通过 `osascript` 的管理员授权，拉起一个临时的一次性助手。
     SpawnOneshot,
 }
 
-/// High-level action taken by `acquire` after checking the LaunchDaemon marker, live socket,
-/// and installed helper SHA-256 digest.
+/// `acquire` 在检查过 LaunchDaemon 标记、活着的套接字和已安装助手的 SHA-256 摘要之后，
+/// 采取的高层动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResidentAction {
-    /// Marker, digest, and live socket all match: connect directly without prompting.
+    /// 标记、摘要和活着的套接字都一致：直接连接，不再提示。
     ConnectResident,
-    /// Marker and digest match, but the socket is not listening: fall back to one-shot
-    /// elevation without re-installing the LaunchDaemon.
+    /// 标记和摘要一致，但套接字没在监听：退回一次性提权，不重新安装 LaunchDaemon。
     SpawnOneshot,
-    /// Plist missing, installed helper unreadable, or digest differs from the running binary:
-    /// install or upgrade the LaunchDaemon first.
+    /// plist 缺失、已安装的助手读不了，或摘要和正在跑的二进制不一样：
+    /// 先安装或升级 LaunchDaemon。
     InstallAndConnect,
 }
 
-/// Observed state of the macOS resident LaunchDaemon for Settings UI display.
+/// 观察到的 macOS 常驻 LaunchDaemon 状态，给设置界面显示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResidentServiceStatus {
-    /// Registration plist is absent.
+    /// 没有注册 plist。
     NotInstalled,
-    /// Plist exists, but the installed helper binary is unreadable or its SHA-256 differs from
-    /// the running app binary.
+    /// plist 在，但已安装的助手二进制读不了，或其 SHA-256 和正在跑的应用二进制不一样。
     NeedsUpgrade,
-    /// Plist and helper digest match, and the control socket is accepting connections.
+    /// plist 和助手摘要一致，而且控制套接字正在接受连接。
     Running,
-    /// Plist and helper digest match, but the control socket is not accepting connections.
+    /// plist 和助手摘要一致，但控制套接字没有在接受连接。
     InstalledNotRunning,
 }
 
-/// Decide whether to connect to the resident helper socket or fall back to one-shot elevation.
+/// 决定是连游戏加速套接字，还是退回一次性提权。
 pub(crate) const fn decide_helper_launch(marker_exists: bool, socket_alive: bool) -> HelperLaunch {
     if marker_exists && socket_alive {
         HelperLaunch::ConnectResident
@@ -96,8 +92,8 @@ fn digest_matches(installed_digest: Option<&str>, current_digest: &str) -> bool 
         && installed_digest.is_some_and(|installed| installed.eq_ignore_ascii_case(current_digest))
 }
 
-/// Decide the full resident-service action from marker presence, socket liveness, installed
-/// helper SHA-256 digest (if readable), and current executable SHA-256 digest.
+/// 根据标记是否存在、套接字是否活着、已安装助手的 SHA-256 摘要（读得到的话），
+/// 以及当前可执行文件的 SHA-256 摘要，决定完整的常驻服务动作。
 pub(crate) fn decide_resident_action(
     marker_exists: bool,
     socket_alive: bool,
@@ -113,7 +109,7 @@ pub(crate) fn decide_resident_action(
     }
 }
 
-/// Classify the resident service state for UI display, taking SHA-256 version drift into account.
+/// 给界面显示分类常驻服务状态，把 SHA-256 版本漂移算进去。
 pub(crate) fn classify_resident_status(
     marker_exists: bool,
     socket_alive: bool,
@@ -158,7 +154,7 @@ fn normalize_sha256_hex(digest: &str) -> Result<String> {
     Ok(digest.to_ascii_lowercase())
 }
 
-/// Render the `launchd` property list XML for the resident macOS network service.
+/// 生成常驻 macOS 网络服务的 `launchd` 属性列表 XML。
 pub(crate) fn render_launchd_plist(executable: &str) -> String {
     let escaped_exe = escape_xml_text(executable);
     let escaped_socket = escape_xml_text(SOCKET_PATH);
@@ -185,16 +181,15 @@ pub(crate) fn render_launchd_plist(executable: &str) -> String {
     )
 }
 
-/// Build the root shell script that installs or upgrades the resident macOS LaunchDaemon.
-///
-/// Copies `source_exe` into `/Library/PrivilegedHelperTools`, verifies its SHA-256 against
-/// `sha256_hex`, installs the `launchd` plist pointing at the fixed root-owned copy, ensures
-/// the socket directory permissions, and enables + bootstraps the daemon.
+/// 生成安装或升级常驻 macOS LaunchDaemon 的 root shell 脚本。
+/// 把 `source_exe` 复制到 `/Library/PrivilegedHelperTools`，用 `sha256_hex` 核对 SHA-256，
+/// 安装指向这份固定的、root 拥有的副本的 `launchd` plist，保证套接字目录权限，
+/// 然后启用并 bootstrap 这个守护进程。
 pub(crate) fn build_install_script(source_exe: &str, sha256_hex: &str) -> Result<String> {
     ensure!(!source_exe.is_empty(), "源可执行文件路径不能为空");
     let digest = normalize_sha256_hex(sha256_hex)?;
     let plist = render_launchd_plist(HELPER_BIN_PATH);
-    Ok(format!(
+    let script = format!(
         "set -eu; umask 022; \
          tmp_bin=''; tmp_plist=''; \
          trap 'if [ -n \"$tmp_bin\" ]; then /bin/rm -f \"$tmp_bin\"; fi; \
@@ -241,16 +236,17 @@ pub(crate) fn build_install_script(source_exe: &str, sha256_hex: &str) -> Result
         plist = shell_quote(&plist),
         plist_path = shell_quote(PLIST_PATH),
         socket_dir = shell_quote(SOCKET_DIR),
-    ))
+    );
+    tracing::debug!(source_exe, sha256_hex, %script, "已生成 macOS 常驻服务安装脚本");
+    Ok(script)
 }
 
-/// Build the root shell script that unloads the resident macOS LaunchDaemon, runs
-/// `--macos-network-restore` on the installed root-owned binary, and only removes the plist,
-/// helper copy, and control socket once restoration succeeds.
-///
-/// Intentionally leaves `/private/var/db/gameaccel-network` intact.
+/// 生成卸载常驻 macOS LaunchDaemon 的 root shell 脚本：先卸掉守护进程，
+/// 在已安装的、root 拥有的二进制上跑 `--macos-network-restore`，
+/// 只有恢复成功才删掉 plist、助手副本和控制套接字。
+/// 故意留下 `/private/var/db/gameaccel-network`。
 pub(crate) fn build_uninstall_script() -> String {
-    format!(
+    let script = format!(
         "set -eu; \
          /bin/launchctl bootout {target} >/dev/null 2>&1 || true; \
          i=0; while /bin/launchctl print {target} >/dev/null 2>&1 && [ \"$i\" -lt 30 ]; do /bin/sleep 0.1; i=$((i + 1)); done; \
@@ -265,7 +261,9 @@ pub(crate) fn build_uninstall_script() -> String {
         restore_arg = shell_quote(RESTORE_ARG),
         plist_path = shell_quote(PLIST_PATH),
         socket_path = shell_quote(SOCKET_PATH),
-    )
+    );
+    tracing::debug!(%script, "已生成 macOS 常驻服务卸载脚本");
+    script
 }
 
 #[cfg(target_os = "macos")]
@@ -275,23 +273,36 @@ fn is_regular_marker(path: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 async fn is_socket_alive(path: &Path, timeout: Duration) -> bool {
-    tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path))
-        .await
-        .is_ok_and(|res| res.is_ok())
+    let result = tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path)).await;
+    match &result {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => {
+            tracing::debug!(path = %path.display(), %error, "macOS 常驻控制套接字连接失败");
+            false
+        }
+        Err(_) => {
+            tracing::debug!(
+                path = %path.display(),
+                timeout_ms = timeout.as_millis() as u64,
+                "macOS 常驻控制套接字连接超时"
+            );
+            false
+        }
+    }
 }
 
-/// Probe `(marker_exists, socket_alive)` for the resident macOS service.
-///
-/// Always returns `(false, false)` on non-macOS platforms without touching the filesystem or
-/// sockets.
+/// 探测常驻 macOS 服务的 `(标记是否存在, 套接字是否活着)`。
+/// 非 macOS 平台始终返回 `(false, false)`，不碰文件系统，也不碰套接字。
 pub(crate) async fn probe_resident() -> (bool, bool) {
     #[cfg(target_os = "macos")]
     {
         let marker_exists = is_regular_marker(Path::new(PLIST_PATH));
         if !marker_exists {
+            tracing::debug!(plist = PLIST_PATH, "macOS 游戏加速：未安装");
             return (false, false);
         }
         let socket_alive = is_socket_alive(Path::new(SOCKET_PATH), CONNECT_TIMEOUT).await;
+        tracing::debug!(marker_exists, socket_alive, "macOS 游戏加速：探测结果");
         (true, socket_alive)
     }
     #[cfg(not(target_os = "macos"))]
@@ -354,7 +365,7 @@ mod tests {
         let current = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let old = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
-        // Not installed (no plist marker)
+        // 没安装（没有 plist 标记）
         assert_eq!(
             decide_resident_action(false, false, None, current),
             ResidentAction::InstallAndConnect
@@ -363,12 +374,12 @@ mod tests {
             decide_resident_action(false, true, Some(current), current),
             ResidentAction::InstallAndConnect
         );
-        // Marker present, but installed helper copy cannot be read
+        // 标记在，但已安装的助手副本读不了
         assert_eq!(
             decide_resident_action(true, true, None, current),
             ResidentAction::InstallAndConnect
         );
-        // Digest mismatch (upgrade required regardless of socket liveness)
+        // 摘要不一致（不管套接字活不活，都需要升级）
         assert_eq!(
             decide_resident_action(true, true, Some(old), current),
             ResidentAction::InstallAndConnect
@@ -553,7 +564,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
         assert!(is_socket_alive(&sock_path, CONNECT_TIMEOUT).await);
 
-        // Dropping the listener leaves a stale socket file on disk that nobody listens on.
+        // 丢掉监听器后，磁盘上会留下没人听的过期套接字文件。
         drop(listener);
         assert!(sock_path.exists());
         assert!(!is_socket_alive(&sock_path, CONNECT_TIMEOUT).await);

@@ -1,4 +1,4 @@
-//! Pure link telemetry calculators: RFC 3550 jitter estimator and bounded throughput series.
+//! 纯链路遥测计算：RFC 3550 抖动估计，以及有界的吞吐序列。
 
 use crate::relay::ClientStats;
 use std::collections::VecDeque;
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_HISTORY_CAP: usize = 60;
 
-/// Stateful RFC 3550 smoothed network jitter estimator (`J = J + (|D| - J) / 16`).
+/// 有状态的 RFC 3550 平滑网络抖动估计（`J = J + (|D| - J) / 16`）。
 #[derive(Debug, Default, Clone)]
 pub struct JitterEstimator {
     prev_rtt_ms: Option<u64>,
@@ -15,8 +15,8 @@ pub struct JitterEstimator {
 }
 
 impl JitterEstimator {
-    /// Observes a new RTT sample (in ms) and returns smoothed jitter in tenths of a millisecond
-    /// (`18` represents `±1.8 ms`).
+    /// 观察一个新的 RTT 样本（毫秒），返回平滑后的抖动，单位是十分之一毫秒
+    /// （`18` 表示 `±1.8 ms`）。
     pub fn observe_rtt_ms(&mut self, rtt_ms: u64) -> u32 {
         if let Some(prev) = self.prev_rtt_ms {
             let delta = rtt_ms.abs_diff(prev) as f64;
@@ -31,7 +31,7 @@ impl JitterEstimator {
     }
 }
 
-/// Bounded 60-second throughput & RTT ring buffer decouples byte-delta sampling math from UI views.
+/// 有界的 60 秒吞吐和 RTT 环形缓冲，把字节增量采样和界面视图拆开。
 #[derive(Debug)]
 pub struct TelemetrySeries {
     last_sample_at: Instant,
@@ -40,7 +40,7 @@ pub struct TelemetrySeries {
     pub tx_speed_bps: f64,
     pub rx_speed_bps: f64,
     pub rtt_history: VecDeque<u64>,
-    /// Optional domestic (secondary) node RTT history in `Dual` mode (`None` when offline/inactive).
+    /// `Dual` 模式下可选的国内（副）节点 RTT 历史（离线或不活动时为 `None`）。
     pub secondary_rtt_history: VecDeque<Option<u64>>,
     pub speed_history: VecDeque<(f64, f64)>,
 }
@@ -81,7 +81,7 @@ impl TelemetrySeries {
         self.rx_speed_bps = 0.0;
     }
 
-    /// Samples `stats` if at least 1 second has elapsed since the previous sample.
+    /// 距上次采样至少过了 1 秒才采样 `stats`。
     pub fn tick_if_due(&mut self, stats: &ClientStats, is_connected: bool) {
         let elapsed = self.last_sample_at.elapsed();
         if elapsed < Duration::from_secs(1) {
@@ -130,9 +130,9 @@ mod tests {
     fn jitter_estimator_tracks_rfc3550_smoothing() {
         let mut est = JitterEstimator::default();
         assert_eq!(est.observe_rtt_ms(30), 0);
-        // First delta = |34 - 30| = 4.0 ms => 40 tenths
+        // 第一次差值是 |34 - 30| = 4.0 毫秒，也就是 40 个十分之一
         assert_eq!(est.observe_rtt_ms(34), 40);
-        // Steady RTT decays jitter smoothly toward zero
+        // RTT 稳定时，抖动平滑地衰减到零
         let decayed = est.observe_rtt_ms(34);
         assert!(decayed < 40 && decayed > 30);
     }

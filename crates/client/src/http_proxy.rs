@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Handle HTTP / HTTPS (CONNECT) proxy requests on the mixed port.
+/// 在混合端口上处理 HTTP 和 HTTPS（CONNECT）代理请求。
 pub(crate) async fn handle_http_proxy_client(
     mut client: TcpStream,
     tunnels: Arc<Tunnels>,
