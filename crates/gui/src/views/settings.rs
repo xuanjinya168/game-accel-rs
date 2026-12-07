@@ -114,9 +114,11 @@ impl GameAccelApp {
                 );
                 if cfg!(target_os = "macos") {
                     ui.label(
-                        RichText::new("按需授权（开启游戏 TUN 或系统代理时弹出系统密码框）")
-                            .size(FONT_SM)
-                            .color(p.text_muted),
+                        RichText::new(
+                            "未安装常驻助手时，开启加速会弹出系统密码框；装好之后由下面一行显示「已安装并运行」。",
+                        )
+                        .size(FONT_SM)
+                        .color(p.text_muted),
                     );
                 } else {
                     let (status_txt, status_col) = if self.is_admin {

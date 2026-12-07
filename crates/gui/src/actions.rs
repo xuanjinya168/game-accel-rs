@@ -939,6 +939,16 @@ impl GameAccelApp {
             self.state = ConnState::Connected;
             self.last_error = None;
             self.reconnect.connected(Instant::now());
+            // `acquire` may have installed or upgraded the resident helper during this connect;
+            // invalidate a cached `Ready` probe so Settings re-checks once when viewed, without
+            // disturbing an in-flight probe (`Pending`) or authorization (`Busy`).
+            #[cfg(target_os = "macos")]
+            if matches!(
+                self.resident_service,
+                crate::ResidentServiceUi::Ready { .. }
+            ) {
+                self.resident_service = crate::ResidentServiceUi::Unknown;
+            }
             if self.reconnect.in_progress() {
                 self.show_toast("自动重连成功");
             }
