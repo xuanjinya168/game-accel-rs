@@ -157,12 +157,24 @@ impl GameAccelApp {
         }
         #[cfg(target_os = "macos")]
         {
-            if self.state != ConnState::Disconnected {
-                self.show_toast("请先断开当前连接，再切换接管模式");
-                return;
-            }
             self.cfg.proxy_mode = mode;
             save_config(&self.cfg);
+            if self.state == ConnState::Disconnected {
+                return;
+            }
+            // Tear down the active session cleanly (so its macOS network helper restores
+            // routes / system proxy and releases `local_session_lock`) before reconnecting
+            // in the new mode.
+            let mode_label = match mode {
+                ProxyMode::Tun => "游戏 TUN",
+                ProxyMode::SystemProxy => "系统代理",
+                ProxyMode::Manual => "仅端口",
+            };
+            self.stop_connect();
+            self.state = ConnState::Connecting;
+            self.pending_mode_reconnect = Some(Instant::now() + Duration::from_millis(250));
+            self.push_log(format!("正在切换为{mode_label}模式并重新建立连接..."));
+            self.show_toast(format!("正在切换为{mode_label}模式..."));
         }
         #[cfg(not(target_os = "macos"))]
         self.switch_proxy_mode_active(mode);
@@ -610,6 +622,14 @@ impl GameAccelApp {
                 AsyncEvent::Log(line) => self.push_log(line),
                 AsyncEvent::ConnError(sid, err) => {
                     if sid != self.session_id {
+                        if should_surface_stale_conn_error(&err) {
+                            let msg = err.message();
+                            self.push_log(format!("网络恢复异常: {msg}"));
+                            self.show_toast(format!("网络恢复异常：{msg}"));
+                            if self.state == ConnState::Disconnected {
+                                self.last_error = Some(msg.to_string());
+                            }
+                        }
                         continue;
                     }
                     let msg = err.message();
@@ -674,6 +694,7 @@ impl GameAccelApp {
                             self.close_tray_popover();
                         } else {
                             let ppp = ctx.pixels_per_point().max(1.0);
+                            let monitor_size = ctx.input(|i| i.viewport().monitor_size);
                             let pop_h =
                                 crate::views::tray_popover::desired_popover_height(&self.cfg);
                             self.tray_popover_pos = crate::tray::clamp_popover_position(
@@ -682,6 +703,7 @@ impl GameAccelApp {
                                 crate::views::tray_popover::TRAY_POPOVER_W,
                                 pop_h,
                                 ppp,
+                                monitor_size,
                             );
                             self.tray_popover_stage = crate::tray::PopupStage::HiddenSetup;
                             self.tray_popover_ever_focused = false;
@@ -1132,6 +1154,10 @@ enum ConnErrorAction {
     FailAndStop,
 }
 
+fn should_surface_stale_conn_error(err: &client::ConnectError) -> bool {
+    err.is_network_cleanup()
+}
+
 fn decide_conn_error_action(
     err: &client::ConnectError,
     state: ConnState,
@@ -1177,8 +1203,26 @@ fn decide_conn_error_action(
 mod tests {
     use super::{
         ConnErrorAction, ConnState, decide_conn_error_action, is_tunnel_panel_url, local_proxy_url,
+        should_surface_stale_conn_error,
     };
     use client::ConnectError;
+
+    #[test]
+    fn stale_network_cleanup_error_is_surfaced() {
+        let cleanup = ConnectError::NetworkCleanup {
+            detail: "macOS 网络恢复未完成".into(),
+        };
+        assert!(!cleanup.is_retryable());
+        assert!(should_surface_stale_conn_error(&cleanup));
+
+        let control = ConnectError::NetworkControl {
+            detail: "已取消 macOS 管理员授权".into(),
+        };
+        assert!(!should_surface_stale_conn_error(&control));
+
+        let other = ConnectError::Other("握手超时".into());
+        assert!(!should_surface_stale_conn_error(&other));
+    }
 
     #[test]
     fn tunnel_lost_before_ui_frame_observed_connected_still_schedules_reconnect() {

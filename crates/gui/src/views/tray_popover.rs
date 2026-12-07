@@ -70,20 +70,24 @@ impl GameAccelApp {
         let mut actions: Vec<PopoverAction> = Vec::new();
         let pop_pos = self.tray_popover_pos;
 
+        let viewport = egui::ViewportBuilder::default()
+            .with_title(TRAY_POPOVER_TITLE)
+            .with_visible(false)
+            .with_decorations(false)
+            .with_minimize_button(false)
+            .with_maximize_button(false)
+            .with_close_button(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_inner_size([TRAY_POPOVER_W, pop_h])
+            .with_position([pop_pos.x, pop_pos.y]);
+        #[cfg(target_os = "macos")]
+        let viewport = viewport.with_transparent(true);
+
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("game_accel_tray_popover"),
-            egui::ViewportBuilder::default()
-                .with_title(TRAY_POPOVER_TITLE)
-                .with_visible(false)
-                .with_decorations(false)
-                .with_minimize_button(false)
-                .with_maximize_button(false)
-                .with_close_button(false)
-                .with_always_on_top()
-                .with_taskbar(false)
-                .with_resizable(false)
-                .with_inner_size([TRAY_POPOVER_W, pop_h])
-                .with_position([pop_pos.x, pop_pos.y]),
+            viewport,
             |vctx, _class| {
                 let vppp = vctx.pixels_per_point().max(1.0);
                 let prect = PopupRect {

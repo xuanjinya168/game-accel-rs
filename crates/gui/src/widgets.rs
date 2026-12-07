@@ -1046,6 +1046,29 @@ pub fn draw_traffic_sparkline(
     }
 }
 
+/// Corner radius for full-viewport overlays (modal backdrops).
+///
+/// On macOS the frameless window relies on a transparent framebuffer instead of OS region
+/// clipping, so full-window backdrops must round their corners to match the main shell.
+pub(crate) fn window_backdrop_radius(ctx: &egui::Context) -> CornerRadius {
+    #[cfg(target_os = "macos")]
+    {
+        let flat = ctx.input(|i| {
+            i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)
+        });
+        if flat {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(crate::MAIN_WINDOW_RADIUS)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ctx;
+        CornerRadius::ZERO
+    }
+}
+
 /// Renders a centered floating modal dialog with a dimmed backdrop, Esc/backdrop/close handling.
 pub fn modal_dialog(
     ctx: &egui::Context,
@@ -1058,13 +1081,14 @@ pub fn modal_dialog(
     let mut close_requested = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
     let screen = ctx.screen_rect();
+    let backdrop_radius = window_backdrop_radius(ctx);
     egui::Area::new(egui::Id::new((id, "backdrop")))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_response(screen.size(), Sense::click());
             ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+                .rect_filled(screen, backdrop_radius, Color32::from_black_alpha(120));
             if resp.clicked() {
                 close_requested = true;
             }

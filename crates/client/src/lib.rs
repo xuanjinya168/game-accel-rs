@@ -322,6 +322,14 @@ async fn run_client(
 
     // New macOS handshakes and DNS must wait until old TUN routes have been withdrawn.
     #[cfg(target_os = "macos")]
+    if matches!(macos_mode, Some(macos_network::Mode::SystemProxy)) {
+        macos_network::validate_system_proxy_bind_ip(opts.listen.ip()).map_err(|error| {
+            ConnectError::NetworkControl {
+                detail: format!("{error:#}"),
+            }
+        })?;
+    }
+    #[cfg(target_os = "macos")]
     let Some(_session_guard) = lock_local_session(shutdown_rx.clone()).await else {
         return Ok(());
     };
@@ -545,9 +553,10 @@ async fn run_client(
     #[cfg(target_os = "macos")]
     let mut lease = if let Some(mode) = macos_mode {
         emit("正在等待 macOS 接管授权".to_string());
+        let local_listen = listener.local_addr()?;
         let Some(lease) = macos_network::acquire(
             mode,
-            listener.local_addr()?,
+            local_listen,
             server_ips.clone(),
             tunnels.preferred_tun_mtu().max(1280),
             shutdown_rx.clone(),
@@ -560,7 +569,9 @@ async fn run_client(
             return Ok(());
         };
         if matches!(mode, macos_network::Mode::SystemProxy) {
-            emit(format!("已开启 macOS 系统代理：{}", listener.local_addr()?));
+            let proxy_addr =
+                macos_network::normalize_system_proxy_listen(local_listen).unwrap_or(local_listen);
+            emit(format!("已开启 macOS 系统代理：{proxy_addr}"));
         }
         Some(lease)
     } else {
@@ -724,7 +735,7 @@ async fn run_client(
     emit("连接已断开".to_string());
     #[cfg(target_os = "macos")]
     if let Some(error) = cleanup_error {
-        return Err(ConnectError::NetworkControl {
+        return Err(ConnectError::NetworkCleanup {
             detail: format!("{error:#}"),
         }
         .into());

@@ -34,6 +34,7 @@ use tokio::sync::{mpsc, watch};
 use tray::{TrayCmd, TrayHandle, init_tray};
 
 pub(crate) const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+pub(crate) const MAIN_WINDOW_RADIUS: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavTab {
@@ -545,9 +546,16 @@ impl Drop for GameAccelApp {
 
 impl eframe::App for GameAccelApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        ThemePalette::from_mode(self.cfg.theme_mode)
-            .bg_root
-            .to_normalized_gamma_f32()
+        #[cfg(target_os = "macos")]
+        {
+            Color32::TRANSPARENT.to_normalized_gamma_f32()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            ThemePalette::from_mode(self.cfg.theme_mode)
+                .bg_root
+                .to_normalized_gamma_f32()
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -654,8 +662,15 @@ impl eframe::App for GameAccelApp {
                 .frame(Frame::NONE)
                 .show(ctx, |ui| {
                     let total_rect = ui.max_rect();
-                    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    let radius = if is_maximized { 0u8 } else { 8u8 };
+                    let is_maximized = ctx.input(|i| {
+                        i.viewport().maximized.unwrap_or(false)
+                            || i.viewport().fullscreen.unwrap_or(false)
+                    });
+                    let radius = if is_maximized {
+                        0u8
+                    } else {
+                        MAIN_WINDOW_RADIUS
+                    };
 
                     // Prefer Windows 11 native DWM 8px anti-aliased rounding + soft shadow;
                     // only fall back to GDI region + egui outer stroke on Windows 10 / others.
@@ -935,7 +950,11 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([780.0, 508.0]);
     #[cfg(target_os = "macos")]
     {
-        viewport = viewport.with_icon(Arc::new(egui::IconData::default()));
+        // Borderless NSWindow on macOS has sharp corners unless the GL framebuffer itself
+        // is transparent and we paint the rounded shell against a transparent clear color.
+        viewport = viewport
+            .with_transparent(true)
+            .with_icon(Arc::new(egui::IconData::default()));
     }
     #[cfg(not(target_os = "macos"))]
     {

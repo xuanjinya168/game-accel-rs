@@ -103,19 +103,27 @@ impl GameAccelApp {
                         .strong()
                         .color(p.text_primary),
                 );
-                let (status_txt, status_col) = if self.is_admin {
-                    ("已获管理员权限（支持 TUN 全局网卡）", p.success_text)
+                if cfg!(target_os = "macos") {
+                    ui.label(
+                        RichText::new("按需授权（开启游戏 TUN 或系统代理时弹出系统密码框）")
+                            .size(FONT_SM)
+                            .color(p.text_muted),
+                    );
                 } else {
-                    ("普通权限（启用 TUN 需提权）", p.text_muted)
-                };
-                ui.label(RichText::new(status_txt).size(FONT_SM).color(status_col));
+                    let (status_txt, status_col) = if self.is_admin {
+                        ("已获管理员权限（支持 TUN 全局网卡）", p.success_text)
+                    } else {
+                        ("普通权限（启用 TUN 需提权）", p.text_muted)
+                    };
+                    ui.label(RichText::new(status_txt).size(FONT_SM).color(status_col));
 
-                if !self.is_admin {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary_btn(ui, "管理员重启", p).clicked() {
-                            self.restart_as_admin(false);
-                        }
-                    });
+                    if !self.is_admin {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_btn(ui, "管理员重启", p).clicked() {
+                                self.restart_as_admin(false);
+                            }
+                        });
+                    }
                 }
             });
         });

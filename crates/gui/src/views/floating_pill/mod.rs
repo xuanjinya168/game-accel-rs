@@ -164,16 +164,20 @@ impl GameAccelApp {
         let fs_hidden = self.floating_pill_fs_hidden;
         let own_popup_open = self.floating_menu_open || self.tray_popover_open;
 
+        let viewport = egui::ViewportBuilder::default()
+            .with_title(FLOATING_CARD_TITLE)
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_inner_size([card_w, CARD_H])
+            .with_position([init_pos.x, init_pos.y]);
+        #[cfg(target_os = "macos")]
+        let viewport = viewport.with_transparent(true);
+
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("game_accel_floating_pill"),
-            egui::ViewportBuilder::default()
-                .with_title(FLOATING_CARD_TITLE)
-                .with_decorations(false)
-                .with_always_on_top()
-                .with_taskbar(false)
-                .with_resizable(false)
-                .with_inner_size([card_w, CARD_H])
-                .with_position([init_pos.x, init_pos.y]),
+            viewport,
             |vctx, _class| {
                 let vppp = vctx.pixels_per_point().max(1.0);
                 if let Some(inner) = vctx.input(|i| i.viewport().inner_rect)
@@ -205,8 +209,13 @@ impl GameAccelApp {
                     vctx.request_repaint_after(anim_interval);
                 }
 
+                #[cfg(target_os = "macos")]
+                let card_panel_frame = Frame::NONE;
+                #[cfg(not(target_os = "macos"))]
+                let card_panel_frame = Frame::new().fill(p.bg_card);
+
                 egui::CentralPanel::default()
-                    .frame(Frame::new().fill(p.bg_card))
+                    .frame(card_panel_frame)
                     .show(vctx, |ui| {
                         let rect = ui.max_rect();
                         let resp = ui.interact(
@@ -230,7 +239,11 @@ impl GameAccelApp {
                         }
 
                         let painter = ui.painter();
-                        painter.rect_filled(rect, CornerRadius::ZERO, p.bg_card);
+                        #[cfg(target_os = "macos")]
+                        let card_fill_radius = CornerRadius::same(CARD_RADIUS as u8);
+                        #[cfg(not(target_os = "macos"))]
+                        let card_fill_radius = CornerRadius::ZERO;
+                        painter.rect_filled(rect, card_fill_radius, p.bg_card);
 
                         let border_col = if resp.hovered() {
                             p.border_strong
@@ -437,20 +450,24 @@ impl GameAccelApp {
         let menu_pos = self.floating_menu_pos;
         let menu_phys = self.floating_menu_phys_pos;
 
+        let menu_viewport = egui::ViewportBuilder::default()
+            .with_title(FLOATING_MENU_TITLE)
+            .with_visible(false)
+            .with_decorations(false)
+            .with_minimize_button(false)
+            .with_maximize_button(false)
+            .with_close_button(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_inner_size([MENU_W, MENU_H])
+            .with_position([menu_pos.x, menu_pos.y]);
+        #[cfg(target_os = "macos")]
+        let menu_viewport = menu_viewport.with_transparent(true);
+
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("game_accel_floating_card_menu"),
-            egui::ViewportBuilder::default()
-                .with_title(FLOATING_MENU_TITLE)
-                .with_visible(false)
-                .with_decorations(false)
-                .with_minimize_button(false)
-                .with_maximize_button(false)
-                .with_close_button(false)
-                .with_always_on_top()
-                .with_taskbar(false)
-                .with_resizable(false)
-                .with_inner_size([MENU_W, MENU_H])
-                .with_position([menu_pos.x, menu_pos.y]),
+            menu_viewport,
             |vctx, _class| {
                 let vppp = vctx.pixels_per_point().max(1.0);
                 let [px, py] = menu_phys.unwrap_or([
@@ -520,12 +537,14 @@ impl GameAccelApp {
                     close_menu = true;
                 }
 
+                let menu_frame = Frame::new()
+                    .fill(p.bg_card)
+                    .inner_margin(Margin::symmetric(6, 7));
+                #[cfg(target_os = "macos")]
+                let menu_frame = menu_frame.corner_radius(CornerRadius::same(MENU_RADIUS as u8));
+
                 egui::CentralPanel::default()
-                    .frame(
-                        Frame::new()
-                            .fill(p.bg_card)
-                            .inner_margin(Margin::symmetric(6, 7)),
-                    )
+                    .frame(menu_frame)
                     .show(vctx, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
 

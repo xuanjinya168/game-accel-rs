@@ -1026,96 +1026,134 @@ pub fn wake_window(ctx: &egui::Context) {
     ctx.request_repaint_of(ViewportId::ROOT);
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn clamp_top_bar_popover(
+    cursor_x: f32,
+    cursor_y: f32,
+    pop_w: f32,
+    pop_h: f32,
+    monitor_size: Option<egui::Vec2>,
+) -> Pos2 {
+    let margin = 12.0_f32;
+    let top_min = 32.0_f32;
+    let mut x = (cursor_x - pop_w * 0.5).max(margin);
+    let mut y = (cursor_y + 12.0).max(top_min);
+    if let Some(mon) = monitor_size {
+        let max_x = (mon.x - pop_w - margin).max(margin);
+        let max_y = (mon.y - pop_h - margin).max(top_min);
+        x = x.clamp(margin, max_x);
+        y = y.clamp(top_min, max_y);
+    }
+    Pos2::new(x, y)
+}
+
 /// Convert physical cursor coordinates `(px, py)` into logical coordinates clamped inside
 /// the active monitor's work area so the popover never overflows off-screen.
-pub fn clamp_popover_position(px: f64, py: f64, pop_w: f32, pop_h: f32, ppp: f32) -> Pos2 {
+pub fn clamp_popover_position(
+    px: f64,
+    py: f64,
+    pop_w: f32,
+    pop_h: f32,
+    ppp: f32,
+    monitor_size: Option<egui::Vec2>,
+) -> Pos2 {
     let ppp = ppp.max(1.0);
     let cursor_x = px as f32 / ppp;
     let cursor_y = py as f32 / ppp;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "macos")]
     {
-        #[repr(C)]
-        struct Point {
-            x: i32,
-            y: i32,
-        }
-        #[repr(C)]
-        struct Rect {
-            left: i32,
-            top: i32,
-            right: i32,
-            bottom: i32,
-        }
-        #[repr(C)]
-        struct MonitorInfo {
-            cb_size: u32,
-            rc_monitor: Rect,
-            rc_work: Rect,
-            dw_flags: u32,
-        }
+        clamp_top_bar_popover(cursor_x, cursor_y, pop_w, pop_h, monitor_size)
+    }
 
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
-            fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
-        }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = monitor_size;
 
-        const MONITOR_DEFAULTTONEAREST: u32 = 2;
-        unsafe {
-            let hmon = MonitorFromPoint(
-                Point {
-                    x: px.round() as i32,
-                    y: py.round() as i32,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            );
-            if hmon != 0 {
-                let mut info = MonitorInfo {
-                    cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                    rc_monitor: Rect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
+        #[cfg(target_os = "windows")]
+        {
+            #[repr(C)]
+            struct Point {
+                x: i32,
+                y: i32,
+            }
+            #[repr(C)]
+            struct Rect {
+                left: i32,
+                top: i32,
+                right: i32,
+                bottom: i32,
+            }
+            #[repr(C)]
+            struct MonitorInfo {
+                cb_size: u32,
+                rc_monitor: Rect,
+                rc_work: Rect,
+                dw_flags: u32,
+            }
+
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
+                fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+            }
+
+            const MONITOR_DEFAULTTONEAREST: u32 = 2;
+            unsafe {
+                let hmon = MonitorFromPoint(
+                    Point {
+                        x: px.round() as i32,
+                        y: py.round() as i32,
                     },
-                    rc_work: Rect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    },
-                    dw_flags: 0,
-                };
-                if GetMonitorInfoW(hmon, &mut info) != 0 {
-                    let margin = 10.0_f32;
-                    let work_left = info.rc_work.left as f32 / ppp + margin;
-                    let work_top = info.rc_work.top as f32 / ppp + margin;
-                    let work_right = info.rc_work.right as f32 / ppp - margin;
-                    let work_bottom = info.rc_work.bottom as f32 / ppp - margin;
-
-                    let desired_x = cursor_x - pop_w * 0.5;
-                    let desired_y = if cursor_y > (work_top + work_bottom) * 0.5 {
-                        cursor_y - pop_h - 10.0
-                    } else {
-                        cursor_y + 10.0
+                    MONITOR_DEFAULTTONEAREST,
+                );
+                if hmon != 0 {
+                    let mut info = MonitorInfo {
+                        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                        rc_monitor: Rect {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                        rc_work: Rect {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                        dw_flags: 0,
                     };
+                    if GetMonitorInfoW(hmon, &mut info) != 0 {
+                        let margin = 10.0_f32;
+                        let work_left = info.rc_work.left as f32 / ppp + margin;
+                        let work_top = info.rc_work.top as f32 / ppp + margin;
+                        let work_right = info.rc_work.right as f32 / ppp - margin;
+                        let work_bottom = info.rc_work.bottom as f32 / ppp - margin;
 
-                    let max_x = (work_right - pop_w).max(work_left);
-                    let max_y = (work_bottom - pop_h).max(work_top);
-                    return Pos2::new(
-                        desired_x.clamp(work_left, max_x),
-                        desired_y.clamp(work_top, max_y),
-                    );
+                        let desired_x = cursor_x - pop_w * 0.5;
+                        let desired_y = if cursor_y > (work_top + work_bottom) * 0.5 {
+                            cursor_y - pop_h - 10.0
+                        } else {
+                            cursor_y + 10.0
+                        };
+
+                        let max_x = (work_right - pop_w).max(work_left);
+                        let max_y = (work_bottom - pop_h).max(work_top);
+                        return Pos2::new(
+                            desired_x.clamp(work_left, max_x),
+                            desired_y.clamp(work_top, max_y),
+                        );
+                    }
                 }
             }
         }
-    }
 
-    Pos2::new(
-        (cursor_x - pop_w * 0.5).max(12.0),
-        (cursor_y - pop_h - 10.0).max(12.0),
-    )
+        Pos2::new(
+            (cursor_x - pop_w * 0.5).max(12.0),
+            (cursor_y - pop_h - 10.0).max(12.0),
+        )
+    }
 }
 
 pub fn init_tray<F, Q>(
@@ -1236,4 +1274,21 @@ where
         icon_connecting,
         icon_connected,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_top_bar_popover;
+    use eframe::egui::Vec2;
+
+    #[test]
+    fn macos_top_bar_popover_opens_below_menu_bar_and_clamps_right_edge() {
+        let pos = clamp_top_bar_popover(1420.0, 14.0, 328.0, 420.0, Some(Vec2::new(1440.0, 900.0)));
+        assert!(pos.y >= 32.0, "must stay below top menu bar, got {}", pos.y);
+        assert!(
+            pos.x + 328.0 <= 1440.0 - 12.0 + f32::EPSILON,
+            "must stay inside right monitor edge, got {}",
+            pos.x
+        );
+    }
 }

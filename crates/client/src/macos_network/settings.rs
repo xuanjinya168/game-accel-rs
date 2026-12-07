@@ -199,7 +199,46 @@ fn copy_dictionary(dictionary: &Dictionary) -> CFMutableDictionary<CFString, CFT
     copy
 }
 
-fn proxy_settings(listen: SocketAddr) -> Dictionary {
+const PROXY_BYPASS_LIST: [&str; 8] = [
+    "127.0.0.1",
+    "localhost",
+    "*.local",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "::1",
+];
+
+fn merged_exceptions(before: &Dictionary) -> CFArray<CFString> {
+    let mut entries: Vec<String> = Vec::new();
+    if let Some(existing) = before
+        .find(&CFString::new("ExceptionsList"))
+        .and_then(|value| value.downcast::<CFArray>())
+    {
+        for ptr in existing.iter() {
+            let item = unsafe { CFType::wrap_under_get_rule(*ptr) };
+            if let Some(s) = item.downcast::<CFString>() {
+                let text = s.to_string();
+                if !entries.iter().any(|e| e.eq_ignore_ascii_case(&text)) {
+                    entries.push(text);
+                }
+            }
+        }
+    }
+    for default_entry in PROXY_BYPASS_LIST {
+        if !entries
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(default_entry))
+        {
+            entries.push(default_entry.to_string());
+        }
+    }
+    let cf_entries: Vec<CFString> = entries.iter().map(|s| CFString::new(s)).collect();
+    CFArray::from_CFTypes(&cf_entries)
+}
+
+fn proxy_settings(listen: SocketAddr, before: &Dictionary) -> Dictionary {
     let mut applied = CFMutableDictionary::new();
     for kind in ["HTTP", "HTTPS", "SOCKS"] {
         applied.set(
@@ -218,6 +257,14 @@ fn proxy_settings(listen: SocketAddr) -> Dictionary {
     for key in ["ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"] {
         applied.set(CFString::new(key), CFNumber::from(0).as_CFType());
     }
+    applied.set(
+        CFString::new("ExceptionsList"),
+        merged_exceptions(before).as_CFType(),
+    );
+    applied.set(
+        CFString::new("ExcludeSimpleHostnames"),
+        CFNumber::from(1).as_CFType(),
+    );
     applied.to_immutable()
 }
 
@@ -302,7 +349,7 @@ impl State {
             .proxy_for_service(service)?
             .context("活跃的 macOS 网络服务已变更")?;
         let before = configuration(&proxy);
-        let applied = proxy_settings(listen);
+        let applied = proxy_settings(listen, &before);
         let new = merge_proxy(&before, &before, &applied, false);
         let journal = Dictionary::from_CFType_pairs(&[
             (CFString::new("service"), CFString::new(service).as_CFType()),
@@ -399,7 +446,7 @@ mod tests {
                 CFNumber::from(1).as_CFType(),
             ),
         ]);
-        let applied = proxy_settings("127.0.0.1:1080".parse().unwrap());
+        let applied = proxy_settings("127.0.0.1:1080".parse().unwrap(), &old);
         let installed = merge_proxy(&old, &old, &applied, false);
         let mut changed = copy_dictionary(&installed);
         changed.set(CFString::new("HTTPPort"), CFNumber::from(9090).as_CFType());
@@ -412,5 +459,37 @@ mod tests {
             ),
         ]);
         assert_eq!(expected, restored);
+    }
+
+    #[test]
+    fn bypass_list_preserves_existing_exceptions_and_restores_cleanly() {
+        let orig_list =
+            CFArray::from_CFTypes(&[CFString::new("*.corp.local"), CFString::new("localhost")]);
+        let old = Dictionary::from_CFType_pairs(&[(
+            CFString::new("ExceptionsList"),
+            orig_list.as_CFType(),
+        )]);
+        let applied = proxy_settings("127.0.0.1:1080".parse().unwrap(), &old);
+        let installed = merge_proxy(&old, &old, &applied, false);
+        let installed_list = installed
+            .find(&CFString::new("ExceptionsList"))
+            .and_then(|v| v.downcast::<CFArray>())
+            .unwrap();
+        let strings: Vec<String> = installed_list
+            .iter()
+            .filter_map(|ptr| unsafe { CFType::wrap_under_get_rule(*ptr) }.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .collect();
+        assert!(strings.iter().any(|s| s == "*.corp.local"));
+        assert!(strings.iter().any(|s| s == "192.168.0.0/16"));
+        assert_eq!(
+            strings
+                .iter()
+                .filter(|s| s.eq_ignore_ascii_case("localhost"))
+                .count(),
+            1
+        );
+        let restored = merge_proxy(&installed, &old, &applied, true);
+        assert_eq!(old, restored);
     }
 }

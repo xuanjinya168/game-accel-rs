@@ -128,13 +128,14 @@ impl GameAccelApp {
 
         // Dimmed backdrop
         let screen = ctx.screen_rect();
+        let backdrop_radius = crate::widgets::window_backdrop_radius(ctx);
         egui::Area::new(egui::Id::new(("custom_rules_modal", "backdrop")))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let resp = ui.allocate_response(screen.size(), Sense::click());
                 ui.painter()
-                    .rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+                    .rect_filled(screen, backdrop_radius, Color32::from_black_alpha(120));
                 if resp.clicked() {
                     close_modal = true;
                 }

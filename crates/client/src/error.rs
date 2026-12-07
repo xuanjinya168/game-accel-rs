@@ -10,6 +10,8 @@ pub enum ConnectError {
     PortInUse { detail: String },
     /// Authorization or local network setup failed and requires a user action.
     NetworkControl { detail: String },
+    /// Tearing down OS routes or system proxy failed when a session ended.
+    NetworkCleanup { detail: String },
     /// Handshake, network, or tunnel failure. Retrying may succeed.
     Other(String),
     /// An established primary tunnel disconnected without a user stop request
@@ -36,11 +38,16 @@ impl ConnectError {
         matches!(self, Self::NetworkChanged { .. })
     }
 
+    pub fn is_network_cleanup(&self) -> bool {
+        matches!(self, Self::NetworkCleanup { .. })
+    }
+
     pub fn message(&self) -> &str {
         match self {
             Self::AuthRejected { detail }
             | Self::PortInUse { detail }
             | Self::NetworkControl { detail }
+            | Self::NetworkCleanup { detail }
             | Self::Other(detail)
             | Self::TunnelLost { detail }
             | Self::NetworkChanged { detail } => detail,

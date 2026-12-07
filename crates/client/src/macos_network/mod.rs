@@ -174,6 +174,25 @@ fn receive_device(socket: &UnixStream) -> Result<OwnedFd> {
     Ok(device)
 }
 
+pub(crate) fn validate_system_proxy_bind_ip(ip: IpAddr) -> Result<()> {
+    ensure!(
+        ip.is_loopback() || ip.is_unspecified(),
+        "系统代理需要本地回环或通配监听地址（如 127.0.0.1:1080 或 0.0.0.0:1080）"
+    );
+    Ok(())
+}
+
+pub(crate) fn normalize_system_proxy_listen(listen: SocketAddr) -> Result<SocketAddr> {
+    ensure!(listen.port() != 0, "系统代理需要有效的本地监听端口");
+    validate_system_proxy_bind_ip(listen.ip())?;
+    let ip = match listen.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        other => other,
+    };
+    Ok(SocketAddr::new(ip, listen.port()))
+}
+
 pub(crate) async fn acquire(
     mode: Mode,
     listen: SocketAddr,
@@ -185,13 +204,9 @@ pub(crate) async fn acquire(
         return Ok(None);
     }
     let request = match mode {
-        Mode::SystemProxy => {
-            ensure!(
-                listen.ip().is_loopback() && listen.port() != 0,
-                "系统代理需要本地回环监听地址"
-            );
-            Request::SystemProxy { listen }
-        }
+        Mode::SystemProxy => Request::SystemProxy {
+            listen: normalize_system_proxy_listen(listen)?,
+        },
         Mode::Tun => {
             tokio::task::spawn_blocking(physical_interfaces).await??;
             Request::Tun { servers, mtu }
@@ -1167,6 +1182,24 @@ mod tests {
         helper.write_all(&reply).await.unwrap();
         let error = Lease { socket, tun: None }.finish().await.unwrap_err();
         assert!(error.to_string().contains("route delete failed"));
+    }
+
+    #[test]
+    fn normalizes_wildcard_system_proxy_listen_addrs() {
+        assert_eq!(
+            normalize_system_proxy_listen("127.0.0.1:1080".parse().unwrap()).unwrap(),
+            "127.0.0.1:1080".parse().unwrap()
+        );
+        assert_eq!(
+            normalize_system_proxy_listen("0.0.0.0:1080".parse().unwrap()).unwrap(),
+            "127.0.0.1:1080".parse().unwrap()
+        );
+        assert_eq!(
+            normalize_system_proxy_listen("[::]:1080".parse().unwrap()).unwrap(),
+            "[::1]:1080".parse().unwrap()
+        );
+        assert!(normalize_system_proxy_listen("192.168.1.5:1080".parse().unwrap()).is_err());
+        assert!(normalize_system_proxy_listen("127.0.0.1:0".parse().unwrap()).is_err());
     }
 
     #[tokio::test]
