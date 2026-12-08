@@ -786,7 +786,7 @@ fn spawn_tun_task(
     tun_log_tx: Option<mpsc::UnboundedSender<String>>,
     tun_shutdown: watch::Receiver<bool>,
     tun_shutdown_tx: watch::Sender<bool>,
-    #[cfg(target_os = "macos")] device: Option<tun_rs::AsyncDevice>,
+    #[cfg(target_os = "macos")] device: Option<crate::macos_network::TunDevice>,
     #[cfg(target_os = "macos")] ready: tokio::sync::oneshot::Sender<()>,
 ) -> tokio::task::JoinHandle<Result<()>> {
     let tun_err_tx = tun_log_tx.clone();
