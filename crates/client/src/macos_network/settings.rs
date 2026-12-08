@@ -1,5 +1,5 @@
 use super::private_file;
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::data::CFData;
@@ -142,18 +142,34 @@ struct Preferences(CFType);
 
 impl Preferences {
     fn lock() -> Result<Self> {
+        const LOCK_MAX_ATTEMPTS: usize = 10;
+        const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
         let label = CFString::new("GameAccel");
         let preferences = owned(
             unsafe { SCPreferencesCreate(ptr::null(), label.as_CFTypeRef(), ptr::null()) },
             "无法打开 macOS 网络偏好设置",
         )?;
-        let locked = unsafe { SCPreferencesLock(preferences.as_CFTypeRef(), 0) };
-        if locked == 0 {
-            tracing::warn!("macOS 网络设置：SCPreferencesLock 失败，可能被其他程序占用");
+        for attempt in 1..=LOCK_MAX_ATTEMPTS {
+            let locked = unsafe { SCPreferencesLock(preferences.as_CFTypeRef(), 0) };
+            if locked != 0 {
+                tracing::debug!(attempt, "macOS 网络设置：已锁定网络偏好设置");
+                return Ok(Self(preferences));
+            }
+            if attempt < LOCK_MAX_ATTEMPTS {
+                tracing::debug!(
+                    attempt,
+                    max_attempts = LOCK_MAX_ATTEMPTS,
+                    "macOS 网络设置：SCPreferencesLock 暂被占用，短暂重试"
+                );
+                std::thread::sleep(LOCK_RETRY_DELAY);
+            }
         }
-        ensure!(locked != 0, "macOS 网络设置正在被其他程序修改");
-        tracing::debug!("macOS 网络设置：已锁定网络偏好设置");
-        Ok(Self(preferences))
+        tracing::warn!(
+            attempts = LOCK_MAX_ATTEMPTS,
+            "macOS 网络设置：SCPreferencesLock 多次重试仍失败，可能被其他程序持续占用"
+        );
+        bail!("macOS 网络设置正在被其他程序修改");
     }
 
     fn proxy_for_service(&self, service_id: &str) -> Result<Option<CFType>> {
@@ -457,14 +473,14 @@ impl State {
         let result = preferences.set_proxy(&proxy, &new);
         drop(preferences);
         let result = result.and_then(|()| {
-            for attempt in 1..=20 {
+            for attempt in 1..=40 {
                 if proxy_is_effective(&applied) {
                     tracing::info!(attempt, "macOS 系统代理：已生效");
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            tracing::warn!("macOS 系统代理：轮询 20 次后仍未生效");
+            tracing::warn!("macOS 系统代理：轮询 40 次后仍未生效");
             Err(anyhow!("macOS 未将 GameAccel 应用为当前系统代理"))
         });
         if let Err(error) = &result {

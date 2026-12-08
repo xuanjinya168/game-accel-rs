@@ -9,6 +9,7 @@ mod macos_helper_log;
 pub mod macos_network;
 #[cfg(all(not(target_os = "macos"), test))]
 mod macos_network {
+    pub(crate) mod debounce;
     pub(crate) mod resident;
 }
 pub mod netwatch;

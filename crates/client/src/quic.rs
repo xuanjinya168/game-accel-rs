@@ -28,6 +28,50 @@ pub async fn resolve_server_addr(raw: &str) -> Result<SocketAddr> {
         .with_context(|| format!("节点域名无可用 IP: {}", raw.trim()))
 }
 
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+const DNS_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+async fn resolve_with_transient_retry<F, Fut>(
+    target: &str,
+    per_try_timeout: Duration,
+    retry_delay: Duration,
+    mut lookup: F,
+) -> Result<Vec<SocketAddr>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
+    for attempt in 0..2 {
+        match tokio::time::timeout(per_try_timeout, lookup()).await {
+            Ok(Ok(resolved)) => {
+                let ordered = order_candidates(resolved);
+                if ordered.is_empty() {
+                    anyhow::bail!("节点域名无可用 IP: {target}");
+                }
+                return Ok(ordered);
+            }
+            Ok(Err(err)) if attempt == 0 => {
+                // macOS 刚撤销 TUN 临时 DNS 或 Wi-Fi 切换瞬间，mDNSResponder 可能短暂返回瞬时失败，
+                // 短等 250ms 重试一次（超时不重试，避免拉长 4 秒阻塞）。
+                tracing::debug!(
+                    target,
+                    %err,
+                    delay_ms = retry_delay.as_millis() as u64,
+                    "节点域名首次解析失败，短暂重试一次"
+                );
+                tokio::time::sleep(retry_delay).await;
+            }
+            Ok(Err(err)) => {
+                return Err(err).with_context(|| format!("解析节点域名失败: {target}"));
+            }
+            Err(_) => {
+                anyhow::bail!("解析节点域名超时: {target}");
+            }
+        }
+    }
+    unreachable!("dns retry loop always returns on attempt 1")
+}
+
 /// 把服务端的 `IP:port` 或 `domain:port` 解析成去重后的候选列表，
 /// 先按解析器顺序排 IPv4，再排 IPv6。多条 A 记录或双栈节点在第一个地址不可达时，
 /// 可以故障转移到下一个地址。
@@ -37,17 +81,11 @@ pub async fn resolve_server_addrs(raw: &str) -> Result<Vec<SocketAddr>> {
         return Ok(vec![addr]);
     }
     validate_server_addr(s)?;
-    let resolved: Vec<SocketAddr> =
-        tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host(s))
-            .await
-            .with_context(|| format!("解析节点域名超时: {s}"))?
-            .with_context(|| format!("解析节点域名失败: {s}"))?
-            .collect();
-    let ordered = order_candidates(resolved);
-    if ordered.is_empty() {
-        anyhow::bail!("节点域名无可用 IP: {s}");
-    }
-    Ok(ordered)
+    resolve_with_transient_retry(s, DNS_LOOKUP_TIMEOUT, DNS_TRANSIENT_RETRY_DELAY, || async {
+        let iter = tokio::net::lookup_host(s).await?;
+        Ok(iter.collect())
+    })
+    .await
 }
 
 /// 去重（把 v4 映射的 IPv6 规范化）并把 IPv4 排在 IPv6 前面，
@@ -515,5 +553,51 @@ mod tests {
             resolve_server_addrs("127.0.0.1:8443").await.unwrap(),
             vec![sa("127.0.0.1:8443")]
         );
+    }
+
+    #[tokio::test]
+    async fn dns_transient_error_retries_once_while_timeout_does_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. 首次快速返回 OS 错误，短等后第二次成功
+        let calls = AtomicUsize::new(0);
+        let got = resolve_with_transient_retry(
+            "example.com:443",
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            || {
+                let n = calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if n == 0 {
+                        Err(std::io::Error::other("transient mDNSResponder reset"))
+                    } else {
+                        Ok(vec![sa("1.2.3.4:443")])
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, vec![sa("1.2.3.4:443")]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // 2. 超时不重试，避免双倍 4 秒卡顿
+        let timeout_calls = AtomicUsize::new(0);
+        let err = resolve_with_transient_retry(
+            "slow.example.com:443",
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            || {
+                timeout_calls.fetch_add(1, Ordering::Relaxed);
+                async { std::future::pending::<std::io::Result<Vec<SocketAddr>>>().await }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("超时"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(timeout_calls.load(Ordering::Relaxed), 1);
     }
 }

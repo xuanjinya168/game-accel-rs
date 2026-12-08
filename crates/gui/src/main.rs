@@ -10,6 +10,8 @@ mod icons;
 mod logger;
 #[cfg(any(target_os = "macos", test))]
 mod macos_launch_guard;
+#[cfg(target_os = "macos")]
+mod macos_power;
 mod reconnect;
 mod single_instance;
 mod storage;
@@ -199,6 +201,9 @@ pub(crate) struct GameAccelApp {
     /// 设置行用的 macOS 常驻特权助手状态。
     #[cfg(target_os = "macos")]
     pub(crate) resident_service: ResidentServiceUi,
+    /// 连接中或已连接期间抑制 macOS App Nap 与定时器合并的活动令牌。
+    #[cfg(target_os = "macos")]
+    pub(crate) app_nap_guard: Option<macos_power::AppNapGuard>,
     pub(crate) last_error: Option<String>,
     pub(crate) toast: Option<(String, Instant)>,
     pub(crate) reconnect: ReconnectPolicy,
@@ -374,6 +379,8 @@ impl GameAccelApp {
             auto_launch_busy: false,
             #[cfg(target_os = "macos")]
             resident_service: ResidentServiceUi::Unknown,
+            #[cfg(target_os = "macos")]
+            app_nap_guard: None,
             last_error: None,
             toast: None,
             reconnect: ReconnectPolicy::default(),
@@ -481,6 +488,18 @@ impl GameAccelApp {
             let speed = (self.cfg.macos_menubar_speed && self.state == ConnState::Connected)
                 .then_some((self.telemetry.tx_speed_bps, self.telemetry.rx_speed_bps));
             tray.sync_menubar_speed(self.state, speed);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_macos_app_nap(&mut self) {
+        let want_active = self.state != ConnState::Disconnected;
+        if want_active && self.app_nap_guard.is_none() {
+            self.app_nap_guard = Some(macos_power::AppNapGuard::acquire(
+                "GameAccel active tunnel session",
+            ));
+        } else if !want_active && self.app_nap_guard.is_some() {
+            self.app_nap_guard = None;
         }
     }
 
@@ -719,6 +738,8 @@ impl eframe::App for GameAccelApp {
 
         self.poll_async(ctx);
         self.sync_tray_status();
+        #[cfg(target_os = "macos")]
+        self.sync_macos_app_nap();
         // 发到这个视口的一次按下落在主窗口上，不是弹层。
         // AppKit 会在那次点击时收起原生状态栏菜单；这些自定义视口不会。
         #[cfg(target_os = "macos")]

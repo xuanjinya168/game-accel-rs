@@ -1,3 +1,4 @@
+mod debounce;
 mod ipc;
 mod resident;
 mod route;
@@ -409,6 +410,8 @@ pub(crate) async fn acquire(
     Ok(Some(lease))
 }
 
+const LEASE_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Lease {
     pub(crate) async fn unexpected_exit(&self) -> anyhow::Error {
         let _ = self
@@ -434,39 +437,57 @@ impl Lease {
         anyhow!("macOS 网络助手已退出或网络服务已变更")
     }
 
-    pub(crate) async fn finish(mut self) -> Result<()> {
+    pub(crate) async fn finish(self) -> Result<()> {
+        self.finish_with_timeout(LEASE_FINISH_TIMEOUT).await
+    }
+
+    async fn finish_with_timeout(mut self, timeout: Duration) -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         tracing::info!("macOS 网络恢复：通知网络助手还原路由与系统代理");
         self.tun.take();
-        let shutdown = self.socket.shutdown().await;
-        let len = self
-            .socket
-            .read_u32()
+        let wait_restore = async {
+            let shutdown = self.socket.shutdown().await;
+            let len = self
+                .socket
+                .read_u32()
+                .await
+                .context("未收到 macOS 网络恢复确认")? as usize;
+            ensure!(len <= 16_384, "网络助手消息过大");
+            let mut body = vec![0; len];
+            self.socket.read_exact(&mut body).await?;
+            match serde_json::from_slice(&body)? {
+                Reply::Restored => tracing::info!("macOS 网络恢复：网络助手已确认还原"),
+                Reply::Error(error) => {
+                    tracing::error!(%error, "macOS 网络恢复：网络助手还原失败");
+                    bail!("macOS 网络恢复未完成：{error}");
+                }
+                other => {
+                    tracing::error!(reply = ?other, "macOS 网络恢复：网络助手返回了无效的恢复状态");
+                    bail!("网络助手返回了无效的恢复状态");
+                }
+            }
+            if let Err(error) = shutdown
+                && !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe
+                )
+            {
+                return Err(error.into());
+            }
+            Ok(())
+        };
+        tokio::time::timeout(timeout, wait_restore)
             .await
-            .context("未收到 macOS 网络恢复确认")? as usize;
-        ensure!(len <= 16_384, "网络助手消息过大");
-        let mut body = vec![0; len];
-        self.socket.read_exact(&mut body).await?;
-        match serde_json::from_slice(&body)? {
-            Reply::Restored => tracing::info!("macOS 网络恢复：网络助手已确认还原"),
-            Reply::Error(error) => {
-                tracing::error!(%error, "macOS 网络恢复：网络助手还原失败");
-                bail!("macOS 网络恢复未完成：{error}");
-            }
-            other => {
-                tracing::error!(reply = ?other, "macOS 网络恢复：网络助手返回了无效的恢复状态");
-                bail!("网络助手返回了无效的恢复状态");
-            }
-        }
-        if let Err(error) = shutdown
-            && !matches!(
-                error.kind(),
-                io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe
-            )
-        {
-            return Err(error.into());
-        }
-        Ok(())
+            .with_context(|| {
+                tracing::error!(
+                    timeout_secs = timeout.as_secs(),
+                    "macOS 网络恢复：等待网络助手确认超时，强行释放本地会话锁"
+                );
+                format!(
+                    "等待 macOS 网络恢复确认超时（超过 {} 秒）",
+                    timeout.as_secs()
+                )
+            })?
     }
 }
 
@@ -899,6 +920,7 @@ fn wait_for_stop(
     let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
     let mut byte = [0];
     let mut guard_ticks: u8 = 0;
+    let mut watch_debounce = debounce::StopWatchDebounce::default();
     tracing::debug!(
         service,
         tun = ?tun,
@@ -913,20 +935,42 @@ fn wait_for_stop(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                if settings::primary_service().as_deref().ok() != Some(service) {
-                    tracing::info!(service, "macOS 特权网络助手：主网络服务已变更，结束接管");
-                    break;
-                }
-                if let Some(name) = tun
-                    && !TUN_PREFIXES.iter().all(|(family, prefix, _)| {
-                        owns_tun_prefix(family, prefix, name).unwrap_or(false)
-                    })
-                {
-                    tracing::warn!(
-                        interface = name,
-                        "macOS 特权网络助手：TUN 路由不再由本助手持有，结束接管"
+                let current_service = settings::primary_service().ok();
+                let service_ok = current_service.as_deref() == Some(service);
+                if watch_debounce.observe_primary_service(service_ok) {
+                    tracing::info!(
+                        service,
+                        current = ?current_service,
+                        streak = watch_debounce.service_mismatch_streak(),
+                        "macOS 特权网络助手：主网络服务连续变更，结束接管"
                     );
                     break;
+                } else if !service_ok {
+                    tracing::warn!(
+                        service,
+                        current = ?current_service,
+                        streak = watch_debounce.service_mismatch_streak(),
+                        "macOS 特权网络助手：主网络服务单次抖动，等待下一次确认"
+                    );
+                }
+                if let Some(name) = tun {
+                    let routes_ok = TUN_PREFIXES.iter().all(|(family, prefix, _)| {
+                        owns_tun_prefix(family, prefix, name).unwrap_or(false)
+                    });
+                    if watch_debounce.observe_tun_routes(routes_ok) {
+                        tracing::warn!(
+                            interface = name,
+                            streak = watch_debounce.tun_route_lost_streak(),
+                            "macOS 特权网络助手：TUN 路由连续丢失归属，结束接管"
+                        );
+                        break;
+                    } else if !routes_ok {
+                        tracing::warn!(
+                            interface = name,
+                            streak = watch_debounce.tun_route_lost_streak(),
+                            "macOS 特权网络助手：TUN 路由检查单次异常，等待下一次确认"
+                        );
+                    }
                 }
                 if let Some((state, applied)) = proxy_guard {
                     guard_ticks = guard_ticks.wrapping_add(1);
@@ -1074,5 +1118,19 @@ mod tests {
         helper.write_u32(reply.len() as u32).await.unwrap();
         helper.write_all(&reply).await.unwrap();
         finish.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ending_a_lease_times_out_if_helper_stalls() {
+        let (socket, _helper) = tokio::net::UnixStream::pair().unwrap();
+        let lease = Lease { socket, tun: None };
+        let err = lease
+            .finish_with_timeout(Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("超时"),
+            "unexpected error: {err:#}"
+        );
     }
 }
