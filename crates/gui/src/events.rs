@@ -143,114 +143,9 @@ impl GameAccelApp {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
                 AsyncEvent::Log(line) => self.push_log(line),
-                AsyncEvent::ConnError(sid, err) => {
-                    if sid != self.session_id {
-                        if should_surface_stale_conn_error(&err) {
-                            let msg = err.message();
-                            self.push_log(format!("网络恢复异常: {msg}"));
-                            self.show_toast(format!("网络恢复异常：{msg}"));
-                            if self.state == ConnState::Disconnected {
-                                self.last_error = Some(msg.to_string());
-                            }
-                        }
-                        continue;
-                    }
-                    let msg = err.message();
-                    self.last_error = Some(msg.to_string());
-                    match decide_conn_error_action(
-                        &err,
-                        self.state,
-                        self.reconnect.is_waiting(),
-                        self.reconnect.in_progress(),
-                    ) {
-                        ConnErrorAction::Ignore => {}
-                        ConnErrorAction::ImmediateNetworkReconnect => {
-                            // 网卡切换或从休眠唤醒之后的主动拆卸：用新的退避预算立刻重连，
-                            // 而不是延续之前的失败连续计数。
-                            self.push_log(format!("{msg}（已重置重连退避）"));
-                            self.reconnect.network_changed(Instant::now());
-                            self.state = ConnState::Connecting;
-                            self.telemetry.clear_instant_rates();
-                        }
-                        ConnErrorAction::AlreadyScheduled => {
-                            // 统计监视已经为同一次失败安排过了。
-                            self.push_log(format!("连接中断: {msg}"));
-                        }
-                        ConnErrorAction::ScheduleReconnect { prefix } => {
-                            self.on_tunnel_lost(&format!("{prefix}: {msg}"));
-                        }
-                        ConnErrorAction::FailAndStop => {
-                            self.fail_connect(msg);
-                        }
-                    }
-                }
-                AsyncEvent::ConnEnded(sid) => {
-                    if sid != self.session_id {
-                        continue;
-                    }
-                    // 通常由下面的统计监视处理掉线。只有会话在这一帧观察到已连接之前就死了，这里才有用。
-                    if self.state == ConnState::Connecting && !self.reconnect.is_waiting() {
-                        if self.reconnect.in_progress() {
-                            self.on_tunnel_lost("重连失败: 连接建立后立即被关闭");
-                        } else {
-                            self.fail_connect("连接建立后立即被服务端关闭");
-                        }
-                    }
-                }
-                AsyncEvent::Tray(cmd) => match cmd {
-                    TrayCmd::Show => {
-                        self.window_hidden_to_tray = false;
-                        self.close_tray_popover();
-                        crate::tray::wake_window(ctx);
-                        if self.cfg.show_floating_pill {
-                            self.floating_pill.raise_frames = 8;
-                        }
-                    }
-                    TrayCmd::ToggleConnect => match self.state {
-                        ConnState::Disconnected => self.start_connect(),
-                        ConnState::Connecting | ConnState::Connected => self.stop_connect(),
-                    },
-                    #[cfg(not(target_os = "macos"))]
-                    TrayCmd::TogglePopover(px, py) => {
-                        if self.tray_popover.open {
-                            self.close_tray_popover();
-                        } else {
-                            let ppp = ctx.pixels_per_point().max(1.0);
-                            let monitor_size = ctx.input(|i| i.viewport().monitor_size);
-                            let pop_h =
-                                crate::views::tray_popover::desired_popover_height(&self.cfg);
-                            self.tray_popover.pos = crate::tray::clamp_popover_position(
-                                px,
-                                py,
-                                crate::views::tray_popover::TRAY_POPOVER_W,
-                                pop_h,
-                                ppp,
-                                monitor_size,
-                            );
-                            self.tray_popover.stage = crate::tray::PopupStage::HiddenSetup;
-                            self.tray_popover.ever_focused = false;
-                            self.tray_popover.search.clear();
-                            self.tray_popover.open = true;
-                        }
-                    }
-                    TrayCmd::SwitchProxyMode(mode) => {
-                        self.switch_proxy_mode(mode);
-                    }
-                    TrayCmd::SwitchRouteMode(mode) => {
-                        self.switch_route_mode(mode);
-                    }
-                    TrayCmd::SwitchNode(node_id) => {
-                        self.switch_active_node(node_id);
-                    }
-                    TrayCmd::SwitchDomesticNode(node_id) => {
-                        self.switch_domestic_node(node_id);
-                    }
-                    TrayCmd::Quit => {
-                        self.stop_connect();
-                        self.really_quit = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                },
+                AsyncEvent::ConnError(sid, err) => self.handle_conn_error(sid, err),
+                AsyncEvent::ConnEnded(sid) => self.handle_conn_ended(sid),
+                AsyncEvent::Tray(cmd) => self.handle_tray_cmd(ctx, cmd),
                 AsyncEvent::SingleInstanceWake { auto_connect } => {
                     self.window_hidden_to_tray = false;
                     self.close_tray_popover();
@@ -292,36 +187,7 @@ impl GameAccelApp {
                         self.probes.insert(node_id, ProbeState::Err(e));
                     }
                 },
-                AsyncEvent::SubFetched { url, result } => {
-                    self.nodes_ui.sub_loading = false;
-                    match result {
-                        Ok(nodes) => {
-                            let total = nodes.len();
-                            let added = self.merge_imported_nodes(nodes, Some(url.clone()));
-                            let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
-                            if let Some(sub) =
-                                self.cfg.subscriptions.iter_mut().find(|s| s.url == url)
-                            {
-                                sub.last_updated = Some(now);
-                            } else {
-                                self.cfg.subscriptions.push(SubscriptionEntry {
-                                    name: format!("订阅 {}", self.cfg.subscriptions.len() + 1),
-                                    url,
-                                    last_updated: Some(now),
-                                });
-                            }
-                            save_config(&self.cfg);
-                            self.show_toast(format!(
-                                "订阅同步成功：共 {total} 个节点（新增 {added}）"
-                            ));
-                            self.push_log(format!("订阅同步成功：共 {total} 个节点"));
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("订阅拉取失败: {e}"));
-                            self.push_log(format!("订阅拉取失败: {e}"));
-                        }
-                    }
-                }
+                AsyncEvent::SubFetched { url, result } => self.handle_sub_fetched(url, result),
                 #[cfg(target_os = "macos")]
                 AsyncEvent::ResidentStatus(status) => {
                     crate::logger::log_line("INFO", &format!("macOS 游戏加速状态: {status:?}"));
@@ -349,77 +215,219 @@ impl GameAccelApp {
                     info,
                     installer,
                     result,
-                } => match result {
-                    Ok(crate::platform::updater::MacosUpdateOutcome::ReadyToRelaunch {
-                        app_path,
-                        backup_path,
-                        dmg_path,
-                    }) => {
-                        // 先释放单实例套接字，再启动新版本，避免新进程误唤醒正在退出的旧进程。
-                        self.single_instance.take();
-                        match crate::platform::updater::relaunch_macos_app(&app_path) {
-                            Ok(()) => {
-                                crate::platform::updater::cleanup_macos_update_artifacts(
-                                    backup_path.as_deref(),
-                                    &dmg_path,
-                                );
-                                crate::logger::log_line(
-                                    "INFO",
-                                    &format!(
-                                        "macOS 更新：v{} 已安装并启动，退出当前版本",
-                                        info.version
-                                    ),
-                                );
-                                self.really_quit = true;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                std::thread::spawn(|| {
-                                    std::thread::sleep(Duration::from_millis(600));
-                                    crate::hard_exit(0);
-                                });
-                            }
-                            Err(e) => {
-                                if let Some(backup) = backup_path.as_deref() {
-                                    crate::platform::updater::rollback_macos_backup(
-                                        &app_path, backup,
-                                    );
-                                }
-                                self.updater.set_status(
-                                    ctx,
-                                    crate::platform::updater::UpdateStatus::Ready {
-                                        info,
-                                        installer,
-                                    },
-                                );
-                                let msg = format!(
-                                    "自动启动新版本失败：{e:#}，请从「应用程序」手动打开 GameAccel"
-                                );
-                                self.push_log(msg.clone());
-                                self.show_toast(msg);
-                            }
-                        }
-                    }
-                    Ok(crate::platform::updater::MacosUpdateOutcome::OpenedDmg) => {
-                        self.updater.set_status(
-                            ctx,
-                            crate::platform::updater::UpdateStatus::Ready { info, installer },
-                        );
-                        let msg = "已打开安装镜像，请将 GameAccel.app 拖入「应用程序」完成更新";
-                        self.push_log(msg);
-                        self.show_toast(msg);
-                    }
-                    Err(err) => {
-                        self.updater.set_status(
-                            ctx,
-                            crate::platform::updater::UpdateStatus::Ready { info, installer },
-                        );
-                        let msg = format!("安装更新失败：{err}");
-                        self.push_log(msg.clone());
-                        self.show_toast(msg);
-                    }
-                },
+                } => self.handle_macos_update_installed(ctx, info, installer, result),
             }
         }
 
+        self.reconcile_connection_state();
+    }
+
+    fn handle_conn_error(&mut self, sid: u64, err: client::ConnectError) {
+        if sid != self.session_id {
+            if should_surface_stale_conn_error(&err) {
+                let msg = err.message();
+                self.push_log(format!("网络恢复异常: {msg}"));
+                self.show_toast(format!("网络恢复异常：{msg}"));
+                if self.state == ConnState::Disconnected {
+                    self.last_error = Some(msg.to_string());
+                }
+            }
+            return;
+        }
+        let msg = err.message();
+        self.last_error = Some(msg.to_string());
+        match decide_conn_error_action(
+            &err,
+            self.state,
+            self.reconnect.is_waiting(),
+            self.reconnect.in_progress(),
+        ) {
+            ConnErrorAction::Ignore => {}
+            ConnErrorAction::ImmediateNetworkReconnect => {
+                // 网卡切换或从休眠唤醒之后的主动拆卸：用新的退避预算立刻重连，
+                // 而不是延续之前的失败连续计数。
+                self.push_log(format!("{msg}（已重置重连退避）"));
+                self.reconnect.network_changed(Instant::now());
+                self.state = ConnState::Connecting;
+                self.telemetry.clear_instant_rates();
+            }
+            ConnErrorAction::AlreadyScheduled => {
+                // 统计监视已经为同一次失败安排过了。
+                self.push_log(format!("连接中断: {msg}"));
+            }
+            ConnErrorAction::ScheduleReconnect { prefix } => {
+                self.on_tunnel_lost(&format!("{prefix}: {msg}"));
+            }
+            ConnErrorAction::FailAndStop => {
+                self.fail_connect(msg);
+            }
+        }
+    }
+
+    fn handle_conn_ended(&mut self, sid: u64) {
+        if sid != self.session_id {
+            return;
+        }
+        // 通常由下面的统计监视处理掉线。只有会话在这一帧观察到已连接之前就死了，这里才有用。
+        if self.state == ConnState::Connecting && !self.reconnect.is_waiting() {
+            if self.reconnect.in_progress() {
+                self.on_tunnel_lost("重连失败: 连接建立后立即被关闭");
+            } else {
+                self.fail_connect("连接建立后立即被服务端关闭");
+            }
+        }
+    }
+
+    fn handle_tray_cmd(&mut self, ctx: &egui::Context, cmd: TrayCmd) {
+        match cmd {
+            TrayCmd::Show => {
+                self.window_hidden_to_tray = false;
+                self.close_tray_popover();
+                crate::tray::wake_window(ctx);
+                if self.cfg.show_floating_pill {
+                    self.floating_pill.raise_frames = 8;
+                }
+            }
+            TrayCmd::ToggleConnect => match self.state {
+                ConnState::Disconnected => self.start_connect(),
+                ConnState::Connecting | ConnState::Connected => self.stop_connect(),
+            },
+            #[cfg(not(target_os = "macos"))]
+            TrayCmd::TogglePopover(px, py) => {
+                if self.tray_popover.open {
+                    self.close_tray_popover();
+                } else {
+                    let ppp = ctx.pixels_per_point().max(1.0);
+                    let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+                    let pop_h = crate::views::tray_popover::desired_popover_height(&self.cfg);
+                    self.tray_popover.pos = crate::tray::clamp_popover_position(
+                        px,
+                        py,
+                        crate::views::tray_popover::TRAY_POPOVER_W,
+                        pop_h,
+                        ppp,
+                        monitor_size,
+                    );
+                    self.tray_popover.stage = crate::tray::PopupStage::HiddenSetup;
+                    self.tray_popover.ever_focused = false;
+                    self.tray_popover.search.clear();
+                    self.tray_popover.open = true;
+                }
+            }
+            TrayCmd::SwitchProxyMode(mode) => self.switch_proxy_mode(mode),
+            TrayCmd::SwitchRouteMode(mode) => self.switch_route_mode(mode),
+            TrayCmd::SwitchNode(node_id) => self.switch_active_node(node_id),
+            TrayCmd::SwitchDomesticNode(node_id) => self.switch_domestic_node(node_id),
+            TrayCmd::Quit => {
+                self.stop_connect();
+                self.really_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn handle_sub_fetched(
+        &mut self,
+        url: String,
+        result: Result<Vec<protocol::share::NodeProfile>, String>,
+    ) {
+        self.nodes_ui.sub_loading = false;
+        match result {
+            Ok(nodes) => {
+                let total = nodes.len();
+                let added = self.merge_imported_nodes(nodes, Some(url.clone()));
+                let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
+                if let Some(sub) = self.cfg.subscriptions.iter_mut().find(|s| s.url == url) {
+                    sub.last_updated = Some(now);
+                } else {
+                    self.cfg.subscriptions.push(SubscriptionEntry {
+                        name: format!("订阅 {}", self.cfg.subscriptions.len() + 1),
+                        url,
+                        last_updated: Some(now),
+                    });
+                }
+                save_config(&self.cfg);
+                self.show_toast(format!("订阅同步成功：共 {total} 个节点（新增 {added}）"));
+                self.push_log(format!("订阅同步成功：共 {total} 个节点"));
+            }
+            Err(e) => {
+                self.show_toast(format!("订阅拉取失败: {e}"));
+                self.push_log(format!("订阅拉取失败: {e}"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_macos_update_installed(
+        &mut self,
+        ctx: &egui::Context,
+        info: crate::platform::updater::ReleaseInfo,
+        installer: std::path::PathBuf,
+        result: Result<crate::platform::updater::MacosUpdateOutcome, String>,
+    ) {
+        match result {
+            Ok(crate::platform::updater::MacosUpdateOutcome::ReadyToRelaunch {
+                app_path,
+                backup_path,
+                dmg_path,
+            }) => {
+                // 先释放单实例套接字，再启动新版本，避免新进程误唤醒正在退出的旧进程。
+                self.single_instance.take();
+                match crate::platform::updater::relaunch_macos_app(&app_path) {
+                    Ok(()) => {
+                        crate::platform::updater::cleanup_macos_update_artifacts(
+                            backup_path.as_deref(),
+                            &dmg_path,
+                        );
+                        crate::logger::log_line(
+                            "INFO",
+                            &format!("macOS 更新：v{} 已安装并启动，退出当前版本", info.version),
+                        );
+                        self.really_quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(600));
+                            crate::hard_exit(0);
+                        });
+                    }
+                    Err(e) => {
+                        if let Some(backup) = backup_path.as_deref() {
+                            crate::platform::updater::rollback_macos_backup(&app_path, backup);
+                        }
+                        self.updater.set_status(
+                            ctx,
+                            crate::platform::updater::UpdateStatus::Ready { info, installer },
+                        );
+                        let msg = format!(
+                            "自动启动新版本失败：{e:#}，请从「应用程序」手动打开 GameAccel"
+                        );
+                        self.push_log(msg.clone());
+                        self.show_toast(msg);
+                    }
+                }
+            }
+            Ok(crate::platform::updater::MacosUpdateOutcome::OpenedDmg) => {
+                self.updater.set_status(
+                    ctx,
+                    crate::platform::updater::UpdateStatus::Ready { info, installer },
+                );
+                let msg = "已打开安装镜像，请将 GameAccel.app 拖入「应用程序」完成更新";
+                self.push_log(msg);
+                self.show_toast(msg);
+            }
+            Err(err) => {
+                self.updater.set_status(
+                    ctx,
+                    crate::platform::updater::UpdateStatus::Ready { info, installer },
+                );
+                let msg = format!("安装更新失败：{err}");
+                self.push_log(msg.clone());
+                self.show_toast(msg);
+            }
+        }
+    }
+
+    fn reconcile_connection_state(&mut self) {
         if self.state == ConnState::Connecting && self.stats.connected.load(Ordering::Relaxed) {
             self.state = ConnState::Connected;
             self.last_error = None;
@@ -517,6 +525,76 @@ mod tests {
         assert_eq!(
             decide_conn_error_action(&other, ConnState::Connecting, false, false),
             ConnErrorAction::FailAndStop
+        );
+    }
+
+    #[test]
+    fn decide_conn_error_action_covers_full_state_matrix() {
+        let net = ConnectError::NetworkChanged {
+            detail: "默认路由已切换".into(),
+        };
+        let auth = ConnectError::AuthRejected {
+            detail: "令牌无效".into(),
+        };
+        let retryable = ConnectError::Other("连接超时".into());
+        let lost = ConnectError::TunnelLost {
+            detail: "隧道中断".into(),
+        };
+
+        // 断开态一律忽略
+        assert_eq!(
+            decide_conn_error_action(&net, ConnState::Disconnected, false, false),
+            ConnErrorAction::Ignore
+        );
+        assert_eq!(
+            decide_conn_error_action(&lost, ConnState::Disconnected, true, true),
+            ConnErrorAction::Ignore
+        );
+
+        // 网络变更总是立即触发零退避重连
+        assert_eq!(
+            decide_conn_error_action(&net, ConnState::Connected, false, false),
+            ConnErrorAction::ImmediateNetworkReconnect
+        );
+        assert_eq!(
+            decide_conn_error_action(&net, ConnState::Connecting, true, true),
+            ConnErrorAction::ImmediateNetworkReconnect
+        );
+
+        // 不可重试错误（如鉴权被拒）无论已连接还是重连中均立即停止
+        assert_eq!(
+            decide_conn_error_action(&auth, ConnState::Connected, false, false),
+            ConnErrorAction::FailAndStop
+        );
+        assert_eq!(
+            decide_conn_error_action(&auth, ConnState::Connecting, false, true),
+            ConnErrorAction::FailAndStop
+        );
+
+        // 已连接时收到可重试错误 → 安排自动重连
+        assert_eq!(
+            decide_conn_error_action(&retryable, ConnState::Connected, false, false),
+            ConnErrorAction::ScheduleReconnect {
+                prefix: "连接中断"
+            }
+        );
+
+        // 重连进行中再次失败 → 延续退避并使用「重连失败」前缀
+        assert_eq!(
+            decide_conn_error_action(&retryable, ConnState::Connecting, false, true),
+            ConnErrorAction::ScheduleReconnect {
+                prefix: "重连失败"
+            }
+        );
+        assert_eq!(
+            decide_conn_error_action(&lost, ConnState::Connecting, false, true),
+            ConnErrorAction::ScheduleReconnect {
+                prefix: "重连失败"
+            }
+        );
+        assert_eq!(
+            decide_conn_error_action(&retryable, ConnState::Connecting, true, true),
+            ConnErrorAction::AlreadyScheduled
         );
     }
 }

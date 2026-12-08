@@ -96,10 +96,12 @@ impl GameAccelApp {
         // 进入双节点模式时，如果当前会话还没拨过副节点，就需要拨它。
         // 离开双节点（双节点到规则、全局或直连）是热的、立刻生效。
         let desired_secondary = self.desired_secondary_node_id();
-        if self.state != ConnState::Disconnected
-            && mode == RouteMode::Dual
-            && desired_secondary != self.session_secondary_node_id
-        {
+        if route_switch_needs_reconnect(
+            self.state,
+            mode,
+            desired_secondary.as_deref(),
+            self.session_secondary_node_id.as_deref(),
+        ) {
             self.push_log("已切换为「双节点分流」，正在建立国内节点隧道...");
             self.show_toast("已切换为「双节点分流」，正在连接国内节点...");
             self.stop_connect();
@@ -137,120 +139,102 @@ impl GameAccelApp {
     /// `Dual` 模式需要一条不同的副隧道时返回 `Some(id)`；不在 `Dual` 模式、
     /// 没选国内节点，或用户选了和主节点相同的节点时返回 `None`。
     fn desired_secondary_node_id(&self) -> Option<String> {
-        if self.cfg.route_mode != RouteMode::Dual {
-            return None;
-        }
-        let dom = self.cfg.domestic_node()?;
-        let active_id = self.cfg.active_node().map(|n| n.id.as_str())?;
-        if dom.id == active_id {
-            None
-        } else {
-            Some(dom.id.clone())
-        }
+        desired_secondary_for(
+            self.cfg.route_mode,
+            self.cfg.active_node().map(|n| n.id.as_str()),
+            self.cfg.domestic_node().map(|n| n.id.as_str()),
+        )
     }
 
     pub(crate) fn switch_proxy_mode(&mut self, mode: ProxyMode) {
-        if self.cfg.proxy_mode == mode {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.cfg.proxy_mode = mode;
-            save_config(&self.cfg);
-            if self.state == ConnState::Disconnected {
-                logger::log_line("DEBUG", "macOS 切换接管模式：当前未连接，仅保存配置");
-                return;
+        let prev = self.cfg.proxy_mode;
+        match decide_proxy_mode_switch(
+            self.state,
+            prev,
+            mode,
+            cfg!(target_os = "macos"),
+            self.is_admin,
+        ) {
+            ProxyModeSwitchPlan::Noop => {}
+            ProxyModeSwitchPlan::NeedAdminPrompt => {
+                // TUN 需要管理员权限：先问，用户同意以提升权限重启之后才切换
+                // （取消的话当前模式保持不动）。
+                self.tun_admin_prompt = Some(crate::TunAdminPrompt {
+                    auto_connect: self.state != ConnState::Disconnected,
+                    wake: true,
+                });
             }
-            // 先干净地拆掉当前会话（让它的 macOS 网络助手恢复路由和系统代理，
-            // 并放开 `local_session_lock`），再按新模式重连。
-            let mode_label = match mode {
-                ProxyMode::Tun => "游戏 TUN",
-                ProxyMode::SystemProxy => "系统代理",
-                ProxyMode::Manual => "仅端口",
-            };
-            logger::log_line(
-                "INFO",
-                &format!("macOS 切换接管模式：{mode_label}（先断开旧会话，等待网络恢复后重连）"),
-            );
-            self.stop_connect();
-            self.state = ConnState::Connecting;
-            self.pending_mode_reconnect = Some(Instant::now() + Duration::from_millis(250));
-            self.push_log(format!("正在切换为{mode_label}模式并重新建立连接..."));
-            self.show_toast(format!("正在切换为{mode_label}模式..."));
+            ProxyModeSwitchPlan::SaveOnly => {
+                self.cfg.proxy_mode = mode;
+                save_config(&self.cfg);
+                #[cfg(target_os = "macos")]
+                logger::log_line("DEBUG", "macOS 切换接管模式：当前未连接，仅保存配置");
+            }
+            #[cfg(not(target_os = "macos"))]
+            ProxyModeSwitchPlan::HotToggleSystemProxy => {
+                self.cfg.proxy_mode = mode;
+                save_config(&self.cfg);
+                self.hot_toggle_windows_system_proxy(mode);
+            }
+            #[cfg(target_os = "macos")]
+            ProxyModeSwitchPlan::HotToggleSystemProxy => unreachable!(),
+            ProxyModeSwitchPlan::ReconnectAfter(delay) => {
+                self.cfg.proxy_mode = mode;
+                save_config(&self.cfg);
+                let mode_label = proxy_mode_switch_label(mode, cfg!(target_os = "macos"));
+                #[cfg(target_os = "macos")]
+                logger::log_line(
+                    "INFO",
+                    &format!(
+                        "macOS 切换接管模式：{mode_label}（先断开旧会话，等待网络恢复后重连）"
+                    ),
+                );
+                self.stop_connect();
+                self.state = ConnState::Connecting;
+                self.pending_mode_reconnect = Some(Instant::now() + delay);
+                self.push_log(format!("正在切换为{mode_label}模式并重新建立连接..."));
+                self.show_toast(format!("正在切换为{mode_label}模式..."));
+            }
         }
-        #[cfg(not(target_os = "macos"))]
-        self.switch_proxy_mode_active(mode);
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn switch_proxy_mode_active(&mut self, mode: ProxyMode) {
-        // TUN 需要管理员权限：先问，用户同意以提升权限重启之后才切换
-        // （取消的话当前模式保持不动）。
-        if mode == ProxyMode::Tun && !self.is_admin {
-            self.tun_admin_prompt = Some(crate::TunAdminPrompt {
-                auto_connect: self.state != ConnState::Disconnected,
-                wake: true,
-            });
-            return;
-        }
-        let prev = self.cfg.proxy_mode;
-        self.cfg.proxy_mode = mode;
-        save_config(&self.cfg);
-
-        if self.state == ConnState::Disconnected {
-            return;
-        }
-
+    fn hot_toggle_windows_system_proxy(&mut self, mode: ProxyMode) {
         // 系统代理和手动模式共用同一条 QUIC 加本地混合代理会话：
         // 热切换 Windows 系统代理，不拆隧道。
-        if prev != ProxyMode::Tun && mode != ProxyMode::Tun {
-            match mode {
-                ProxyMode::SystemProxy => {
-                    let listen = self.cfg.listen_addr.trim().to_string();
-                    match sys_proxy::enable_system_proxy(&listen, self.cfg.proxy_guard) {
+        match mode {
+            ProxyMode::SystemProxy => {
+                let listen = self.cfg.listen_addr.trim().to_string();
+                match sys_proxy::enable_system_proxy(&listen, self.cfg.proxy_guard) {
+                    Ok(()) => {
+                        self.sys_proxy_flag.store(true, Ordering::SeqCst);
+                        self.push_log(format!("已热切换为系统代理模式: {listen}"));
+                        self.show_toast("已切换为系统代理模式");
+                    }
+                    Err(e) => {
+                        self.push_log(format!("开启系统代理失败: {e:#}"));
+                        self.show_toast("开启系统代理失败");
+                    }
+                }
+            }
+            ProxyMode::Manual => {
+                if self.sys_proxy_flag.swap(false, Ordering::SeqCst) {
+                    match sys_proxy::disable_system_proxy() {
                         Ok(()) => {
-                            self.sys_proxy_flag.store(true, Ordering::SeqCst);
-                            self.push_log(format!("已热切换为系统代理模式: {listen}"));
-                            self.show_toast("已切换为系统代理模式");
+                            self.push_log("已热切换为本地端口模式（已关闭系统代理）");
+                            self.show_toast("已切换为本地端口模式");
                         }
                         Err(e) => {
-                            self.push_log(format!("开启系统代理失败: {e:#}"));
-                            self.show_toast("开启系统代理失败");
+                            self.push_log(format!("关闭系统代理失败: {e:#}"));
+                            self.show_toast("关闭系统代理失败");
                         }
                     }
+                } else {
+                    self.show_toast("已切换为本地端口模式");
                 }
-                ProxyMode::Manual => {
-                    if self.sys_proxy_flag.swap(false, Ordering::SeqCst) {
-                        match sys_proxy::disable_system_proxy() {
-                            Ok(()) => {
-                                self.push_log("已热切换为本地端口模式（已关闭系统代理）");
-                                self.show_toast("已切换为本地端口模式");
-                            }
-                            Err(e) => {
-                                self.push_log(format!("关闭系统代理失败: {e:#}"));
-                                self.show_toast("关闭系统代理失败");
-                            }
-                        }
-                    } else {
-                        self.show_toast("已切换为本地端口模式");
-                    }
-                }
-                ProxyMode::Tun => unreachable!(),
             }
-            return;
+            ProxyMode::Tun => unreachable!(),
         }
-
-        // 涉及 TUN 的切换必须先拆掉旧会话，让本地监听端口和 Wintun 适配器释放完再重连。
-        let mode_label = match mode {
-            ProxyMode::Tun => "TUN 全局",
-            ProxyMode::SystemProxy => "系统代理",
-            ProxyMode::Manual => "本地端口",
-        };
-        self.stop_connect();
-        self.state = ConnState::Connecting;
-        self.pending_mode_reconnect = Some(Instant::now() + Duration::from_millis(450));
-        self.push_log(format!("正在切换为{mode_label}模式并重新建立连接..."));
-        self.show_toast(format!("正在切换为{mode_label}模式..."));
     }
 
     /// 重连等待中或进行中时，返回（第几次尝试，还有多少秒触发）。
@@ -862,6 +846,80 @@ impl GameAccelApp {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyModeSwitchPlan {
+    Noop,
+    NeedAdminPrompt,
+    SaveOnly,
+    HotToggleSystemProxy,
+    ReconnectAfter(Duration),
+}
+
+fn decide_proxy_mode_switch(
+    state: ConnState,
+    prev: ProxyMode,
+    next: ProxyMode,
+    is_macos: bool,
+    is_admin: bool,
+) -> ProxyModeSwitchPlan {
+    if prev == next {
+        return ProxyModeSwitchPlan::Noop;
+    }
+    if !is_macos && next == ProxyMode::Tun && !is_admin {
+        return ProxyModeSwitchPlan::NeedAdminPrompt;
+    }
+    if state == ConnState::Disconnected {
+        return ProxyModeSwitchPlan::SaveOnly;
+    }
+    if is_macos {
+        // 先干净地拆掉当前会话（让 macOS 网络助手恢复路由与系统代理），再按新模式重连。
+        return ProxyModeSwitchPlan::ReconnectAfter(Duration::from_millis(250));
+    }
+    if prev != ProxyMode::Tun && next != ProxyMode::Tun {
+        return ProxyModeSwitchPlan::HotToggleSystemProxy;
+    }
+    // 涉及 TUN 的切换必须先拆掉旧会话，让本地监听端口和 Wintun 适配器释放完再重连。
+    ProxyModeSwitchPlan::ReconnectAfter(Duration::from_millis(450))
+}
+
+fn proxy_mode_switch_label(mode: ProxyMode, is_macos: bool) -> &'static str {
+    match (mode, is_macos) {
+        (ProxyMode::Tun, true) => "游戏 TUN",
+        (ProxyMode::Tun, false) => "TUN 全局",
+        (ProxyMode::SystemProxy, _) => "系统代理",
+        (ProxyMode::Manual, true) => "仅端口",
+        (ProxyMode::Manual, false) => "本地端口",
+    }
+}
+
+fn desired_secondary_for(
+    route_mode: RouteMode,
+    active_id: Option<&str>,
+    domestic_id: Option<&str>,
+) -> Option<String> {
+    if route_mode != RouteMode::Dual {
+        return None;
+    }
+    let dom = domestic_id?;
+    let active = active_id?;
+    if dom == active {
+        None
+    } else {
+        Some(dom.to_string())
+    }
+}
+
+fn route_switch_needs_reconnect(
+    state: ConnState,
+    new_mode: RouteMode,
+    desired_secondary: Option<&str>,
+    session_secondary: Option<&str>,
+) -> bool {
+    state != ConnState::Disconnected
+        && new_mode == RouteMode::Dual
+        && desired_secondary != session_secondary
+}
+
 /// 正在跑的会话是否把被删的节点当作国内出口在拨。
 fn session_dials_deleted_domestic(
     state: ConnState,
@@ -1058,8 +1116,9 @@ impl GameAccelApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnState, ProxyMode, is_tunnel_panel_url, local_proxy_url, resolve_admin_panel_url,
-        session_dials_deleted_domestic,
+        ConnState, Duration, ProxyMode, ProxyModeSwitchPlan, RouteMode, decide_proxy_mode_switch,
+        desired_secondary_for, is_tunnel_panel_url, local_proxy_url, resolve_admin_panel_url,
+        route_switch_needs_reconnect, session_dials_deleted_domestic,
     };
 
     #[test]
@@ -1192,5 +1251,130 @@ mod tests {
             None,
             "cn-01"
         ));
+    }
+
+    #[test]
+    fn desired_secondary_skips_non_dual_or_same_as_active() {
+        assert_eq!(
+            desired_secondary_for(RouteMode::Rule, Some("hk-1"), Some("cn-1")),
+            None
+        );
+        assert_eq!(
+            desired_secondary_for(RouteMode::Dual, Some("hk-1"), Some("hk-1")),
+            None
+        );
+        assert_eq!(
+            desired_secondary_for(RouteMode::Dual, Some("hk-1"), None),
+            None
+        );
+        assert_eq!(
+            desired_secondary_for(RouteMode::Dual, Some("hk-1"), Some("cn-1")),
+            Some("cn-1".to_string())
+        );
+    }
+
+    #[test]
+    fn route_switch_only_reconnects_when_entering_dual_with_new_secondary() {
+        assert!(route_switch_needs_reconnect(
+            ConnState::Connected,
+            RouteMode::Dual,
+            Some("cn-1"),
+            None
+        ));
+        assert!(route_switch_needs_reconnect(
+            ConnState::Connecting,
+            RouteMode::Dual,
+            Some("cn-2"),
+            Some("cn-1")
+        ));
+        // 已经拨着同一个国内节点，或者离开 Dual，或者未连接，都无需重连
+        assert!(!route_switch_needs_reconnect(
+            ConnState::Connected,
+            RouteMode::Dual,
+            Some("cn-1"),
+            Some("cn-1")
+        ));
+        assert!(!route_switch_needs_reconnect(
+            ConnState::Connected,
+            RouteMode::Rule,
+            None,
+            Some("cn-1")
+        ));
+        assert!(!route_switch_needs_reconnect(
+            ConnState::Disconnected,
+            RouteMode::Dual,
+            Some("cn-1"),
+            None
+        ));
+    }
+
+    #[test]
+    fn decide_proxy_mode_switch_handles_windows_and_macos_policies() {
+        // 同模式空操作
+        assert_eq!(
+            decide_proxy_mode_switch(
+                ConnState::Connected,
+                ProxyMode::SystemProxy,
+                ProxyMode::SystemProxy,
+                false,
+                false
+            ),
+            ProxyModeSwitchPlan::Noop
+        );
+        // Windows 非管理员切 TUN 必须先弹提权确认（无论是否连接）
+        assert_eq!(
+            decide_proxy_mode_switch(
+                ConnState::Disconnected,
+                ProxyMode::SystemProxy,
+                ProxyMode::Tun,
+                false,
+                false
+            ),
+            ProxyModeSwitchPlan::NeedAdminPrompt
+        );
+        // Windows 系统代理 <-> 仅端口热切换不拆隧道
+        assert_eq!(
+            decide_proxy_mode_switch(
+                ConnState::Connected,
+                ProxyMode::SystemProxy,
+                ProxyMode::Manual,
+                false,
+                false
+            ),
+            ProxyModeSwitchPlan::HotToggleSystemProxy
+        );
+        // Windows 管理员涉及 TUN 的切换走 450ms 延迟重连
+        assert_eq!(
+            decide_proxy_mode_switch(
+                ConnState::Connected,
+                ProxyMode::SystemProxy,
+                ProxyMode::Tun,
+                false,
+                true
+            ),
+            ProxyModeSwitchPlan::ReconnectAfter(Duration::from_millis(450))
+        );
+        // macOS 连接态任意接管模式切换均先恢复网络，250ms 后重连
+        assert_eq!(
+            decide_proxy_mode_switch(
+                ConnState::Connected,
+                ProxyMode::SystemProxy,
+                ProxyMode::Manual,
+                true,
+                false
+            ),
+            ProxyModeSwitchPlan::ReconnectAfter(Duration::from_millis(250))
+        );
+        // macOS 未连接切 TUN 仅保存配置，不弹 Windows UAC 框
+        assert_eq!(
+            decide_proxy_mode_switch(
+                ConnState::Disconnected,
+                ProxyMode::Manual,
+                ProxyMode::Tun,
+                true,
+                false
+            ),
+            ProxyModeSwitchPlan::SaveOnly
+        );
     }
 }

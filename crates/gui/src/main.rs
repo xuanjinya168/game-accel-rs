@@ -694,6 +694,47 @@ impl eframe::App for GameAccelApp {
         }
         self.tick_updater(ctx);
 
+        self.handle_main_window_close_request(ctx);
+
+        let p = ThemePalette::from_mode(self.cfg.theme_mode);
+        self.schedule_next_repaint(ctx, pill_animating);
+
+        let mut toast_workspace_rect = egui::Rect::NOTHING;
+
+        // 收到托盘（停在屏幕外）或最小化时主窗口看不见，但浮动卡片的动画还在推动根帧。
+        // 跳过（很贵的）主界面。用窗口的真实位置，而不是 `window_hidden_to_tray`：
+        // 托盘线程会在那个标志清掉之前先把窗口恢复回来，否则会露出一帧空白。
+        // 屏幕外探测只给 Windows 停到托盘的窗口用；macOS 上窗口从不停到屏幕外，
+        // 所以一个不可靠的 `outer_rect` 不能把界面藏起来。
+        #[cfg(target_os = "macos")]
+        let main_offscreen = false;
+        #[cfg(not(target_os = "macos"))]
+        let main_offscreen = ctx.input(|i| {
+            i.viewport()
+                .outer_rect
+                .is_some_and(|r| r.min.x < -8000.0 || r.min.y < -8000.0)
+        });
+        let main_visible = !(is_minimized || main_offscreen);
+        self.main_window_visible = main_visible;
+        self.step_brand_logo_anim(ctx, main_visible || self.tray_popover.open);
+        if main_visible {
+            toast_workspace_rect = self.render_main_window_shell(ctx, p);
+        }
+
+        if toast_workspace_rect.is_positive() {
+            self.draw_toast(ctx, toast_workspace_rect, p, "main");
+        }
+
+        self.render_tun_admin_prompt(ctx, p);
+        self.render_custom_rules_modal(ctx, p);
+
+        self.render_tray_popover(ctx, p);
+        self.render_floating_pill(ctx, p);
+    }
+}
+
+impl GameAccelApp {
+    fn handle_main_window_close_request(&mut self, ctx: &egui::Context) {
         if !cfg!(target_os = "macos")
             && ctx.input(|i| i.viewport().close_requested())
             && !self.really_quit
@@ -706,9 +747,9 @@ impl eframe::App for GameAccelApp {
                 self.floating_pill.raise_frames = 8;
             }
         }
+    }
 
-        let p = ThemePalette::from_mode(self.cfg.theme_mode);
-
+    fn schedule_next_repaint(&self, ctx: &egui::Context, pill_animating: bool) {
         let any_probing = self
             .probes
             .values()
@@ -742,160 +783,128 @@ impl eframe::App for GameAccelApp {
         {
             ctx.request_repaint_after(delay);
         }
+    }
 
+    fn render_main_window_shell(&mut self, ctx: &egui::Context, p: ThemePalette) -> egui::Rect {
         let mut toast_workspace_rect = egui::Rect::NOTHING;
-
-        // 收到托盘（停在屏幕外）或最小化时主窗口看不见，但浮动卡片的动画还在推动根帧。
-        // 跳过（很贵的）主界面。用窗口的真实位置，而不是 `window_hidden_to_tray`：
-        // 托盘线程会在那个标志清掉之前先把窗口恢复回来，否则会露出一帧空白。
-        // 屏幕外探测只给 Windows 停到托盘的窗口用；macOS 上窗口从不停到屏幕外，
-        // 所以一个不可靠的 `outer_rect` 不能把界面藏起来。
-        #[cfg(target_os = "macos")]
-        let main_offscreen = false;
-        #[cfg(not(target_os = "macos"))]
-        let main_offscreen = ctx.input(|i| {
-            i.viewport()
-                .outer_rect
-                .is_some_and(|r| r.min.x < -8000.0 || r.min.y < -8000.0)
-        });
-        let main_visible = !(is_minimized || main_offscreen);
-        self.main_window_visible = main_visible;
-        self.step_brand_logo_anim(ctx, main_visible || self.tray_popover.open);
-        if main_visible {
-            // 无边框圆角窗口容器，只有一条清晰的 1 像素外框（不画双线）
-            egui::CentralPanel::default()
-                .frame(Frame::NONE)
-                .show(ctx, |ui| {
-                    let total_rect = ui.max_rect();
-                    let is_maximized = ctx.input(|i| {
-                        i.viewport().maximized.unwrap_or(false)
-                            || i.viewport().fullscreen.unwrap_or(false)
-                    });
-                    let radius = if is_maximized {
-                        0u8
-                    } else {
-                        MAIN_WINDOW_RADIUS
-                    };
-
-                    // 优先用 Windows 11 原生 DWM 的 8 像素抗锯齿圆角和软阴影；
-                    // 只在 Windows 10 或其他系统上回退到 GDI 区域加 egui 外描边。
-                    let native_dwm_round = tray::ensure_main_window_region(
-                        is_maximized,
-                        radius as f32,
-                        p.border_strong,
-                        p.bg_root,
-                        ctx.pixels_per_point(),
-                    );
-                    let paint_radius = if native_dwm_round { 0u8 } else { radius };
-
-                    // winit 0.30 的 `drag_resize_window` 在 macOS 上不支持（它只会记一条
-                    // `NotSupported`）。Clash Verge 在那边保留原生标题栏，让 AppKit
-                    // 去改窗口大小；这个无边框外壳做不到，所以干脆不提供这个无效的缩放手势，
-                    // 而不是显示一个点了没反应的光标。
-                    #[cfg(not(target_os = "macos"))]
-                    if !is_maximized {
-                        handle_frameless_resize(ctx, total_rect);
-                    }
-
-                    let sidebar_w = 68.0;
-                    let split_x = total_rect.min.x + sidebar_w;
-
-                    // 把 68 像素图标栏和右侧工作室舞台画成两块互不重叠的半边
-                    let sidebar_rect = egui::Rect::from_min_max(
-                        total_rect.min,
-                        Pos2::new(split_x, total_rect.max.y),
-                    );
-                    let right_rect = egui::Rect::from_min_max(
-                        Pos2::new(split_x, total_rect.min.y),
-                        total_rect.max,
-                    );
-                    toast_workspace_rect = right_rect;
-                    ui.painter().rect_filled(
-                        sidebar_rect,
-                        CornerRadius {
-                            nw: paint_radius,
-                            sw: paint_radius,
-                            ne: 0,
-                            se: 0,
-                        },
-                        p.bg_sidebar,
-                    );
-                    ui.painter().rect_filled(
-                        right_rect,
-                        CornerRadius {
-                            nw: 0,
-                            sw: 0,
-                            ne: paint_radius,
-                            se: paint_radius,
-                        },
-                        p.bg_root,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(split_x, total_rect.min.y + 1.0),
-                            Pos2::new(split_x, total_rect.max.y - 1.0),
-                        ],
-                        Stroke::new(1.0_f32, p.border_subtle),
-                    );
-
-                    // 分成 68 像素图标栏和右侧便当舞台
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(sidebar_w, total_rect.height()),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                Frame::new().inner_margin(Margin::symmetric(8, 14)).show(
-                                    ui,
-                                    |ui| {
-                                        ui.set_width(52.0);
-                                        ui.set_min_height((total_rect.height() - 28.0).max(200.0));
-                                        self.render_sidebar_contents(ui, ctx, p);
-                                    },
-                                );
-                            },
-                        );
-
-                        let right_w = (total_rect.width() - sidebar_w).max(460.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(right_w, total_rect.height()),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                Frame::new().inner_margin(Margin::symmetric(20, 14)).show(
-                                    ui,
-                                    |ui| {
-                                        ui.set_width((right_w - 40.0).max(400.0));
-                                        ui.set_min_height((total_rect.height() - 28.0).max(200.0));
-                                        self.render_right_workspace(ui, ctx, p);
-                                    },
-                                );
-                            },
-                        );
-                    });
-
-                    // 最上面一条清晰的 1 像素外框（最大化时跳过，Windows 11 的 DWM
-                    // 已经画了原生 1 像素圆角边时也跳过）。
-                    if !is_maximized && !native_dwm_round {
-                        ui.painter().rect_stroke(
-                            total_rect,
-                            CornerRadius::same(radius),
-                            Stroke::new(1.0_f32, p.border_strong),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
+        // 无边框圆角窗口容器，只有一条清晰的 1 像素外框（不画双线）
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| {
+                let total_rect = ui.max_rect();
+                let is_maximized = ctx.input(|i| {
+                    i.viewport().maximized.unwrap_or(false)
+                        || i.viewport().fullscreen.unwrap_or(false)
                 });
-        }
+                let radius = if is_maximized {
+                    0u8
+                } else {
+                    MAIN_WINDOW_RADIUS
+                };
 
-        if toast_workspace_rect.is_positive() {
-            self.draw_toast(ctx, toast_workspace_rect, p, "main");
-        }
+                // 优先用 Windows 11 原生 DWM 的 8 像素抗锯齿圆角和软阴影；
+                // 只在 Windows 10 或其他系统上回退到 GDI 区域加 egui 外描边。
+                let native_dwm_round = tray::ensure_main_window_region(
+                    is_maximized,
+                    radius as f32,
+                    p.border_strong,
+                    p.bg_root,
+                    ctx.pixels_per_point(),
+                );
+                let paint_radius = if native_dwm_round { 0u8 } else { radius };
 
-        self.render_tun_admin_prompt(ctx, p);
-        self.render_custom_rules_modal(ctx, p);
+                // winit 0.30 的 `drag_resize_window` 在 macOS 上不支持（它只会记一条
+                // `NotSupported`）。Clash Verge 在那边保留原生标题栏，让 AppKit
+                // 去改窗口大小；这个无边框外壳做不到，所以干脆不提供这个无效的缩放手势，
+                // 而不是显示一个点了没反应的光标。
+                #[cfg(not(target_os = "macos"))]
+                if !is_maximized {
+                    handle_frameless_resize(ctx, total_rect);
+                }
 
-        self.render_tray_popover(ctx, p);
-        self.render_floating_pill(ctx, p);
+                let sidebar_w = 68.0;
+                let split_x = total_rect.min.x + sidebar_w;
+
+                // 把 68 像素图标栏和右侧工作室舞台画成两块互不重叠的半边
+                let sidebar_rect =
+                    egui::Rect::from_min_max(total_rect.min, Pos2::new(split_x, total_rect.max.y));
+                let right_rect =
+                    egui::Rect::from_min_max(Pos2::new(split_x, total_rect.min.y), total_rect.max);
+                toast_workspace_rect = right_rect;
+                ui.painter().rect_filled(
+                    sidebar_rect,
+                    CornerRadius {
+                        nw: paint_radius,
+                        sw: paint_radius,
+                        ne: 0,
+                        se: 0,
+                    },
+                    p.bg_sidebar,
+                );
+                ui.painter().rect_filled(
+                    right_rect,
+                    CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: paint_radius,
+                        se: paint_radius,
+                    },
+                    p.bg_root,
+                );
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(split_x, total_rect.min.y + 1.0),
+                        Pos2::new(split_x, total_rect.max.y - 1.0),
+                    ],
+                    Stroke::new(1.0_f32, p.border_subtle),
+                );
+
+                // 分成 68 像素图标栏和右侧便当舞台
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(sidebar_w, total_rect.height()),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(8, 14))
+                                .show(ui, |ui| {
+                                    ui.set_width(52.0);
+                                    ui.set_min_height((total_rect.height() - 28.0).max(200.0));
+                                    self.render_sidebar_contents(ui, ctx, p);
+                                });
+                        },
+                    );
+
+                    let right_w = (total_rect.width() - sidebar_w).max(460.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, total_rect.height()),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(20, 14))
+                                .show(ui, |ui| {
+                                    ui.set_width((right_w - 40.0).max(400.0));
+                                    ui.set_min_height((total_rect.height() - 28.0).max(200.0));
+                                    self.render_right_workspace(ui, ctx, p);
+                                });
+                        },
+                    );
+                });
+
+                // 最上面一条清晰的 1 像素外框（最大化时跳过，Windows 11 的 DWM
+                // 已经画了原生 1 像素圆角边时也跳过）。
+                if !is_maximized && !native_dwm_round {
+                    ui.painter().rect_stroke(
+                        total_rect,
+                        CornerRadius::same(radius),
+                        Stroke::new(1.0_f32, p.border_strong),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            });
+        toast_workspace_rect
     }
 }
 
