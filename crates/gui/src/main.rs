@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use storage::{AppConfig, PillLightStyle, load_config};
+use storage::{AppConfig, PillLightStyle, load_config_with_notice};
 #[cfg(not(target_os = "macos"))]
 use theme::build_app_icon;
 use theme::{ThemePalette, apply_theme, configure_fonts};
@@ -269,7 +269,7 @@ impl GameAccelApp {
         instance_guard: single_instance::InstanceGuard,
     ) -> Self {
         configure_fonts(&cc.egui_ctx);
-        let cfg = load_config();
+        let (cfg, config_notice) = load_config_with_notice();
         let palette = ThemePalette::from_mode(cfg.theme_mode);
         apply_theme(&cc.egui_ctx, palette);
 
@@ -374,6 +374,10 @@ impl GameAccelApp {
         } else {
             "客户端已就绪，点击「开启加速」启动加速通道"
         });
+        if let Some(notice) = config_notice {
+            app.push_log(notice.clone());
+            app.show_toast(notice);
+        }
         // 由 `restart_as_admin(auto_connect = true)` 拉起：等上一个实例
         // 放开监听和系统代理之后，再把 TUN 拉起来。
         let launched_via_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);

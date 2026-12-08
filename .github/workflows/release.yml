@@ -64,7 +64,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -p protocol -p server -- -D warnings
+        run: cargo clippy --locked --all-targets -p protocol -p server -- -D warnings
 
       # Win32 两个坑的静态守卫，记录在
       # docs/troubleshooting/windows-popup-caption-flash.md。纯 Node，无依赖。
@@ -105,7 +105,7 @@ jobs:
 
       - name: Clippy
         shell: pwsh
-        run: cargo clippy --all-targets -p client -p game-accel-gui -- -D warnings
+        run: cargo clippy --locked --all-targets -p client -p game-accel-gui -- -D warnings
 
   # 平台无关 crate 的 debug 测试，只在拉取请求上跑。
   # 推送和 tag 继续用 `build-linux-server` 里的 `--release` 测试，
@@ -129,7 +129,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
-        run: cargo test -p protocol -p server
+        run: cargo test --locked -p protocol -p server
 
   build-windows:
     name: Build Windows x64 (GUI + CLI + Installer)
@@ -153,11 +153,11 @@ jobs:
       # 平台无关 crate（protocol、server）在更快的 Linux runner 上测。
       - name: Run tests
         shell: pwsh
-        run: cargo test --release -p client -p game-accel-gui
+        run: cargo test --locked --release -p client -p game-accel-gui
 
       - name: Build release binaries
         shell: pwsh
-        run: cargo build --release -p game-accel-gui -p client
+        run: cargo build --locked --release -p game-accel-gui -p client
 
       - name: Package Windows portable zip and Inno Setup installer
         if: env.IS_RELEASE == 'true'
@@ -200,7 +200,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
-        run: cargo test --release -p protocol -p server
+        run: cargo test --locked --release -p protocol -p server
 
       - name: Build and package Linux server
         shell: bash
@@ -215,7 +215,7 @@ jobs:
           fi
           VER="${VER#v}"
 
-          cargo build --release -p server
+          cargo build --locked --release -p server
           mkdir -p dist/server-stage
           cp target/release/server dist/server-stage/
           cp scripts/install.sh dist/server-stage/
@@ -248,11 +248,7 @@ jobs:
       - name: Test protocol and GUI
         run: cargo test --locked --release -p protocol -p game-accel-gui
       - name: Test client
-        run: |
-          # 有两个 client 测试在 macOS 上和其他测试一起跑时会偶发失败。
-          # main 和 PR 保持并行覆盖；打包时把 libtest 用例隔离开。
-          if [[ "$IS_RELEASE" == true ]]; then export RUST_TEST_THREADS=1; fi
-          cargo test --locked --release -p client
+        run: cargo test --locked --release -p client
       - name: Package and verify disk image
         if: env.IS_RELEASE == 'true'
         run: bash scripts/package-macos.sh

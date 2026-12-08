@@ -3,8 +3,36 @@ use protocol::{ALPN_PROTOCOL, DATAGRAM_RECV_BUFFER};
 use quinn::TransportConfig;
 use rustls::pki_types::CertificateDer;
 
+/// `run_client_with_shutdown` 内部会持有进程级 `local_session_lock()`（生产中用于串行化
+/// TUN / macOS 网络接管 / 同端口监听的切换）。测试里并发调用它的 4 个用例如果在同一进程内
+/// 同时启动，后进来的用例会卡在全局锁上导致各自的 2 秒连接等待超时；用此异步测试锁显式串行化
+/// 这 4 个端到端会话用例，同时保持其余 70+ 单测完全并行。
+async fn serial_client_session_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    static GUARD: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GUARD
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
+async fn wait_for_client_ready(stats: &ClientStats, listen: SocketAddr) {
+    for _ in 0..100 {
+        if stats.connected.load(Ordering::Relaxed)
+            && tokio::net::TcpStream::connect(listen).await.is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        stats.connected.load(Ordering::Relaxed),
+        "client did not become ready within 5s on {listen}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_during_handshake_returns_without_blocking_sender() {
+    let _serial = serial_client_session_test_guard().await;
     let stats = Arc::new(ClientStats::default());
     let (tx, rx) = watch::channel(false);
     let opts = ClientOptions {
@@ -62,6 +90,7 @@ async fn server_addr_accepts_ip_ipv6_and_domain() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
+    let _serial = serial_client_session_test_guard().await;
     use protocol::hy2::{
         HY2_TCP_STREAM_TYPE, decode_hy2_udp_message, encode_hy2_udp_datagrams, read_varint,
         write_h3_response,
@@ -237,15 +266,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
     let client_task = tokio::spawn(run_client_with_shutdown(opts, client_stats, None, shut_rx));
 
     // 等到已连接并且在监听
-    for _ in 0..40 {
-        if stats.connected.load(Ordering::Relaxed)
-            && tokio::net::TcpStream::connect(free_port).await.is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(stats.connected.load(Ordering::Relaxed));
+    wait_for_client_ready(&stats, free_port).await;
 
     // 3a. SOCKS5 TCP CONNECT，经 Hysteria2 的 0x401 流回显
     let mut s5 = tokio::net::TcpStream::connect(free_port).await.unwrap();
@@ -306,6 +327,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
+    let _serial = serial_client_session_test_guard().await;
     use protocol::anytls::{
         CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS,
         CMD_SYN, CMD_SYNACK, CMD_WASTE, UotRequest, encode_frame, encode_string_map,
@@ -541,15 +563,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
     let client_stats = stats.clone();
     let client_task = tokio::spawn(run_client_with_shutdown(opts, client_stats, None, shut_rx));
 
-    for _ in 0..40 {
-        if stats.connected.load(Ordering::Relaxed)
-            && tokio::net::TcpStream::connect(free_port).await.is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(stats.connected.load(Ordering::Relaxed));
+    wait_for_client_ready(&stats, free_port).await;
 
     // 3a. 两次串行的 SOCKS5 TCP CONNECT 回显，同时验证中继和会话复用
     for msg in [b"hello-anytls-1", b"hello-anytls-2"] {
@@ -648,6 +662,7 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
 /// 必须返回 `Err(ConnectError::TunnelLost)`，而不是 `Ok(())`，这样 CLI 会进入重连恢复，而不是干净退出。
 #[tokio::test(flavor = "multi_thread")]
 async fn primary_tunnel_drop_without_user_shutdown_returns_tunnel_lost() {
+    let _serial = serial_client_session_test_guard().await;
     use protocol::anytls::{
         CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_SERVER_SETTINGS, CMD_SETTINGS, encode_frame,
         encode_string_map, read_frame,
@@ -749,15 +764,7 @@ async fn primary_tunnel_drop_without_user_shutdown_returns_tunnel_lost() {
         None,
         user_shut_rx,
     ));
-    for _ in 0..40 {
-        if stats.connected.load(Ordering::Relaxed)
-            && tokio::net::TcpStream::connect(free_port).await.is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(stats.connected.load(Ordering::Relaxed));
+    wait_for_client_ready(&stats, free_port).await;
 
     // 立刻丢掉服务端那一侧的隧道（远早于 netwatch 的 2 乘 2 秒窗口），
     // 同时保持 `_user_shut_tx` 活着并且为 `false`。
