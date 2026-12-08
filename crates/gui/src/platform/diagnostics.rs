@@ -213,16 +213,23 @@ pub(crate) fn redact_log_text(raw: &str, known_secrets: &[String]) -> String {
 
 fn redact_line_credentials(line: &str) -> String {
     let mut out = line.to_string();
-    // 脱敏 URL 中的 user:pass@
-    if let Some(scheme_idx) = out.find("://") {
-        let after_scheme = scheme_idx + 3;
+    // 脱敏同一行内可能出现的全部 URL `user:pass@` 凭据（含 gacl:// / hy2:// / http://）
+    let mut scan = 0usize;
+    while scan < out.len() {
+        let Some(rel_scheme) = out[scan..].find("://") else {
+            break;
+        };
+        let after_scheme = scan + rel_scheme + 3;
         if let Some(rel_at) = out[after_scheme..].find('@') {
             let at_idx = after_scheme + rel_at;
             let between = &out[after_scheme..at_idx];
             if !between.contains(['/', ' ', '\t']) {
                 out.replace_range(after_scheme..at_idx, REDACTED);
+                scan = after_scheme + REDACTED.len() + 1;
+                continue;
             }
         }
+        scan = after_scheme;
     }
     for key in ["token=", "password=", "pass=", "authorization:", "bearer "] {
         let mut search_from = 0usize;
@@ -418,10 +425,11 @@ mod tests {
 
     #[test]
     fn redact_log_text_strips_known_tokens_and_auth_headers() {
-        let raw = "connecting with my-real-secret-42\nGET https://alice:hunter2@host/api?token=abc123&token=def456&x=1\nAuthorization: Basic dXNlcjpwYXNz\nAuthorization: Bearer eyJhbGciOi\n";
+        let raw = "connecting with my-real-secret-42\nGET https://alice:hunter2@host/api?token=abc123&token=def456&x=1 -> gacl://secondsecret@node:443\nAuthorization: Basic dXNlcjpwYXNz\nAuthorization: Bearer eyJhbGciOi\n";
         let redacted = redact_log_text(raw, &["my-real-secret-42".to_string()]);
         assert!(!redacted.contains("my-real-secret-42"));
         assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("secondsecret"));
         assert!(!redacted.contains("abc123"));
         assert!(!redacted.contains("def456"));
         assert!(!redacted.contains("dXNlcjpwYXNz"));
