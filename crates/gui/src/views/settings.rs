@@ -700,6 +700,9 @@ impl GameAccelApp {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        if soft_btn(ui, "导出诊断包", p).clicked() {
+                            self.export_diagnostic_bundle();
+                        }
                         if soft_btn(ui, "打开日志", p).clicked() {
                             self.open_log_file();
                         }

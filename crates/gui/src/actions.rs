@@ -657,6 +657,48 @@ impl GameAccelApp {
             let _ = std::process::Command::new("/usr/bin/open").arg(dir).spawn();
         }
     }
+
+    /// 导出脱敏诊断包（summary + 脱敏配置 + 日志尾部）到配置目录下的 `diagnostics/` 并定位该文件。
+    pub(crate) fn export_diagnostic_bundle(&mut self) {
+        let snapshot = crate::platform::diagnostics::DiagnosticSnapshot {
+            conn_state: self.state,
+            is_admin: self.is_admin,
+            last_error: self.last_error.clone(),
+            recent_ui_logs: self.logs.clone(),
+        };
+        let out_dir = storage::config_dir().join("diagnostics");
+        let log_path = logger::log_file_path();
+        match crate::platform::diagnostics::export_diagnostic_zip(
+            &self.cfg, &snapshot, &log_path, &out_dir,
+        ) {
+            Ok(zip_path) => {
+                let name = zip_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| zip_path.display().to_string());
+                self.push_log(format!("已导出脱敏诊断包: {}", zip_path.display()));
+                self.show_toast(format!("已导出脱敏诊断包：{name}"));
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", zip_path.display()))
+                        .spawn();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(&zip_path)
+                        .spawn();
+                }
+            }
+            Err(err) => {
+                let msg = format!("导出诊断包失败: {err}");
+                self.push_log(msg.clone());
+                self.show_toast(msg);
+            }
+        }
+    }
 }
 
 impl GameAccelApp {
