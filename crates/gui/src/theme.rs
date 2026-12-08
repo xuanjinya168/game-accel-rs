@@ -6,11 +6,18 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// 严格的字号阶梯，按 Windows DPI 缩放下的微软雅黑和 Consolas 调过。
+pub const FONT_XXS: f32 = 10.5;
 pub const FONT_XS: f32 = 11.0;
+pub const FONT_COMPACT: f32 = 11.5;
 pub const FONT_SM: f32 = 12.0;
 pub const FONT_BODY: f32 = 13.0;
 pub const FONT_SUB: f32 = 15.0;
 pub const FONT_TITLE: f32 = 18.0;
+
+/// 统一的基础圆角令牌（按钮/标签/卡片）。
+pub const RADIUS_SM: u8 = 6;
+pub const RADIUS_MD: u8 = 8;
+pub const RADIUS_CARD: u8 = 14;
 
 /// 比例界面字体（`msyh.ttc` 常规体，避免 `msyhbd.ttc` 在 egui 灰度图集里笔画发胖）。
 pub fn font_bold(size: f32) -> FontId {

@@ -1,7 +1,10 @@
 use crate::ConnState;
 use crate::icons;
 use crate::storage::format_speed;
-use crate::theme::{FONT_BODY, FONT_SM, FONT_SUB, FONT_XS, ThemePalette, font_bold};
+use crate::theme::{
+    FONT_BODY, FONT_SM, FONT_SUB, FONT_XS, RADIUS_CARD, RADIUS_MD, RADIUS_SM, ThemePalette,
+    font_bold,
+};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Sense, Stroke,
     StrokeKind, Vec2,
@@ -12,7 +15,7 @@ pub fn card_frame(p: ThemePalette) -> Frame {
     Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0_f32, p.border_subtle))
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::symmetric(20, 16))
         .shadow(p.card_shadow)
 }
@@ -283,7 +286,7 @@ pub fn primary_btn(ui: &mut egui::Ui, text: &str, p: ThemePalette) -> egui::Resp
     };
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_filled(rect, CornerRadius::same(RADIUS_MD), fill);
     let ty = galley_center_y(rect, &galley);
     painter.galley(
         Pos2::new(rect.center().x - galley.size().x * 0.5, ty),
@@ -430,18 +433,60 @@ pub fn accent_chip_btn(
     resp
 }
 
-pub fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
+pub fn pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
     let font = FontId::proportional(FONT_XS);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, fg));
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 14.0, 20.0), Sense::hover());
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 14.0, 20.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), bg);
+    painter.rect_filled(rect, CornerRadius::same(RADIUS_SM), bg);
     let ty = galley_center_y(rect, &galley);
     painter.galley(
         Pos2::new(rect.center().x - galley.size().x * 0.5, ty),
         galley,
         fg,
     );
+    resp
+}
+
+/// 统一的方形关闭图标按钮（用于模态框标题栏与紧凑列表删除图标）。
+pub fn icon_close_btn(
+    ui: &mut egui::Ui,
+    size: f32,
+    bordered: bool,
+    danger_on_hover: bool,
+    p: ThemePalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let radius = if size <= 22.0 { RADIUS_SM } else { 7 };
+    let (bg, border, icon_col) = if resp.hovered() {
+        if danger_on_hover {
+            (p.danger_soft, p.danger_text, p.danger_text)
+        } else {
+            (p.bg_nav_hover, p.border_strong, p.text_primary)
+        }
+    } else if bordered {
+        (p.bg_card, p.border_subtle, p.text_secondary)
+    } else {
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, p.text_secondary)
+    };
+    if bordered {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(radius),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+    } else if bg != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(radius), bg);
+    }
+    icons::draw_win_close_icon(ui.painter(), rect.center(), icon_col);
+    resp
 }
 
 pub fn draw_status_pill(
@@ -794,6 +839,66 @@ fn draw_idle_chart_grid(
     );
 }
 
+fn draw_sparkline_grid(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    inner: egui::Rect,
+    labels: [&str; 3],
+    p: ThemePalette,
+) {
+    let grid_col = if p.is_dark {
+        Color32::from_white_alpha(14)
+    } else {
+        Color32::from_black_alpha(12)
+    };
+    for (frac, lbl) in [
+        (0.0_f32, labels[0]),
+        (0.5_f32, labels[1]),
+        (1.0_f32, labels[2]),
+    ] {
+        let y = inner.top() + frac * inner.height();
+        painter.line_segment(
+            [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],
+            Stroke::new(1.0_f32, grid_col),
+        );
+        paint_text_optical_y(
+            ui,
+            painter,
+            Pos2::new(inner.left() - 6.0, y),
+            Align::Max,
+            lbl,
+            FontId::monospace(FONT_XS),
+            p.text_muted,
+        );
+    }
+}
+
+fn draw_area_gradient(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    bottom_y: f32,
+    col: Color32,
+    fill_alpha: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    let top_col = col.gamma_multiply(fill_alpha);
+    let bot_col = col.gamma_multiply(0.0);
+    for (i, pt) in pts.iter().enumerate() {
+        let base_idx = (i * 2) as u32;
+        mesh.colored_vertex(*pt, top_col);
+        mesh.colored_vertex(Pos2::new(pt.x, bottom_y), bot_col);
+        if i > 0 {
+            let prev = base_idx - 2;
+            mesh.add_triangle(prev, prev + 1, base_idx);
+            mesh.add_triangle(prev + 1, base_idx + 1, base_idx);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 pub fn draw_rtt_sparkline(
     ui: &mut egui::Ui,
     history: &VecDeque<u64>,
@@ -840,27 +945,7 @@ pub fn draw_rtt_sparkline(
     );
     let step_x = inner.width() / (history.len().saturating_sub(1).max(1) as f32);
 
-    let grid_col = if p.is_dark {
-        Color32::from_white_alpha(14)
-    } else {
-        Color32::from_black_alpha(12)
-    };
-    for (frac, lbl) in [(0.0_f32, lbl_top), (0.5_f32, lbl_mid), (1.0_f32, lbl_bot)] {
-        let y = inner.top() + frac * inner.height();
-        painter.line_segment(
-            [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],
-            Stroke::new(1.0_f32, grid_col),
-        );
-        paint_text_optical_y(
-            ui,
-            &painter,
-            Pos2::new(inner.left() - 6.0, y),
-            Align::Max,
-            lbl,
-            FontId::monospace(FONT_XS),
-            p.text_muted,
-        );
-    }
+    draw_sparkline_grid(ui, &painter, inner, [&lbl_top, &lbl_mid, &lbl_bot], p);
 
     let map_pt = |i: usize, val: u64| -> Pos2 {
         let x = inner.left() + i as f32 * step_x;
@@ -873,20 +958,7 @@ pub fn draw_rtt_sparkline(
         if pts.len() < 2 {
             return;
         }
-        let mut mesh = egui::Mesh::default();
-        let top_col = col.gamma_multiply(fill_alpha);
-        let bot_col = col.gamma_multiply(0.0);
-        for (i, pt) in pts.iter().enumerate() {
-            let base_idx = (i * 2) as u32;
-            mesh.colored_vertex(*pt, top_col);
-            mesh.colored_vertex(Pos2::new(pt.x, inner.bottom()), bot_col);
-            if i > 0 {
-                let prev = base_idx - 2;
-                mesh.add_triangle(prev, prev + 1, base_idx);
-                mesh.add_triangle(prev + 1, base_idx + 1, base_idx);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
+        draw_area_gradient(&painter, pts, inner.bottom(), col, fill_alpha);
         painter.add(egui::Shape::line(pts.to_vec(), Stroke::new(width, col)));
     };
 
@@ -977,27 +1049,7 @@ pub fn draw_traffic_sparkline(
     );
     let step_x = inner.width() / (history.len().saturating_sub(1).max(1) as f32);
 
-    let grid_col = if p.is_dark {
-        Color32::from_white_alpha(14)
-    } else {
-        Color32::from_black_alpha(12)
-    };
-    for (frac, lbl) in [(0.0_f32, lbl_top), (0.5_f32, lbl_mid), (1.0_f32, lbl_bot)] {
-        let y = inner.top() + frac * inner.height();
-        painter.line_segment(
-            [Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)],
-            Stroke::new(1.0_f32, grid_col),
-        );
-        paint_text_optical_y(
-            ui,
-            &painter,
-            Pos2::new(inner.left() - 6.0, y),
-            Align::Max,
-            lbl,
-            FontId::monospace(FONT_XS),
-            p.text_muted,
-        );
-    }
+    draw_sparkline_grid(ui, &painter, inner, [&lbl_top, &lbl_mid, &lbl_bot], p);
 
     let rx_points: Vec<Pos2> = history
         .iter()
@@ -1021,22 +1073,13 @@ pub fn draw_traffic_sparkline(
         })
         .collect();
 
-    let mut mesh = egui::Mesh::default();
-    let top_col = p
-        .data_primary
-        .gamma_multiply(if p.is_dark { 0.22 } else { 0.14 });
-    let bot_col = p.data_primary.gamma_multiply(0.0);
-    for (i, pt) in rx_points.iter().enumerate() {
-        let base_idx = (i * 2) as u32;
-        mesh.colored_vertex(*pt, top_col);
-        mesh.colored_vertex(Pos2::new(pt.x, inner.bottom()), bot_col);
-        if i > 0 {
-            let prev = base_idx - 2;
-            mesh.add_triangle(prev, prev + 1, base_idx);
-            mesh.add_triangle(prev + 1, base_idx + 1, base_idx);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
+    draw_area_gradient(
+        &painter,
+        &rx_points,
+        inner.bottom(),
+        p.data_primary,
+        if p.is_dark { 0.22 } else { 0.14 },
+    );
 
     painter.add(egui::Shape::line(
         tx_points,
@@ -1074,13 +1117,16 @@ pub(crate) fn window_backdrop_radius(ctx: &egui::Context) -> CornerRadius {
     }
 }
 
-/// 画一个居中的浮动模态对话框，带变暗背景，并处理 Esc、点背景和关闭。
-pub fn modal_dialog(
+/// 画一个居中的浮动模态对话框，带变暗背景、Esc/点遮罩关闭，以及可选的标题栏左右扩展槽。
+#[allow(clippy::too_many_arguments)]
+pub fn modal_dialog_with_header(
     ctx: &egui::Context,
     id: &str,
     title: &str,
     width: f32,
     p: ThemePalette,
+    header_left: impl FnOnce(&mut egui::Ui),
+    header_right: impl FnOnce(&mut egui::Ui),
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let mut close_requested = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1100,12 +1146,14 @@ pub fn modal_dialog(
         });
 
     let modal_frame = card_frame(p)
-        .inner_margin(Margin::same(20))
+        .corner_radius(CornerRadius::same(12))
+        .stroke(Stroke::new(1.0_f32, p.border_strong))
+        .inner_margin(Margin::symmetric(18, 16))
         .shadow(egui::Shadow {
             offset: [0, 8],
             blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(70),
+            color: Color32::from_black_alpha(if p.is_dark { 120 } else { 70 }),
         });
 
     egui::Window::new(title)
@@ -1120,35 +1168,36 @@ pub fn modal_dialog(
         .show(ctx, |ui| {
             ui.set_width(width);
             aligned_row(ui, 28.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
                     egui::RichText::new(title)
                         .font(font_bold(FONT_SUB))
                         .color(p.text_primary),
                 );
+                header_left(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (x_rect, x_resp) =
-                        ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                    if x_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(x_rect, CornerRadius::same(7), p.bg_nav_hover);
-                    }
-                    icons::draw_win_close_icon(
-                        ui.painter(),
-                        x_rect.center(),
-                        if x_resp.hovered() {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        },
-                    );
-                    if x_resp.clicked() {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if icon_close_btn(ui, 26.0, false, false, p).clicked() {
                         close_requested = true;
                     }
+                    header_right(ui);
                 });
             });
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             add_contents(ui);
         });
 
     close_requested
+}
+
+/// 画一个标准居中的浮动模态对话框，带变暗背景，并处理 Esc、点背景和关闭。
+pub fn modal_dialog(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    p: ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    modal_dialog_with_header(ctx, id, title, width, p, |_| {}, |_| {}, add_contents)
 }

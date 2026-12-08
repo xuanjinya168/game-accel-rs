@@ -590,6 +590,89 @@ impl GameAccelApp {
         save_config(&self.cfg);
         added
     }
+
+    pub(crate) fn save_node(&mut self, saved: NodeProfile) {
+        let saved_id = saved.id.clone();
+        if let Some(existing) = self.cfg.nodes.iter_mut().find(|n| n.id == saved.id) {
+            *existing = saved;
+        } else {
+            self.cfg.nodes.push(saved);
+        }
+        if self.cfg.active_node().is_none() {
+            self.cfg.active_node_id = saved_id;
+        }
+        save_config(&self.cfg);
+        self.nodes_ui.editor = None;
+        self.show_toast("节点已保存");
+    }
+
+    pub(crate) fn delete_node(&mut self, id: &str) {
+        let was_domestic = self.cfg.domestic_node_id.as_deref() == Some(id);
+        let was_active = self.cfg.active_node_id == id;
+        self.cfg.nodes.retain(|n| n.id != id);
+        if was_domestic {
+            self.cfg.domestic_node_id = None;
+        }
+        if was_active {
+            self.cfg.active_node_id = self
+                .cfg
+                .nodes
+                .first()
+                .map(|n| n.id.clone())
+                .unwrap_or_default();
+        }
+        save_config(&self.cfg);
+        // 会话还在拿这个节点当国内出口：必须重连，否则界面显示「尚未选择国内出口」，
+        // 国内流量却还在走已经删掉的节点。
+        if session_dials_deleted_domestic(self.state, self.session_secondary_node_id.as_deref(), id)
+        {
+            self.push_log("国内出口节点已删除，正在重新建立连接...");
+            self.stop_connect();
+            self.start_connect();
+            if self.state != ConnState::Disconnected {
+                self.show_toast("节点已删除，正在重新建立加速");
+            } else {
+                self.show_toast("节点已删除");
+            }
+        } else {
+            self.show_toast("节点已删除");
+        }
+    }
+
+    pub(crate) fn delete_subscription(&mut self, url: &str) {
+        self.cfg.subscriptions.retain(|s| s.url != url);
+        self.nodes_ui.sub_delete_confirm = None;
+        save_config(&self.cfg);
+        self.show_toast("已删除订阅");
+    }
+
+    pub(crate) fn open_log_file(&self) {
+        let log_path = logger::log_file_path();
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("notepad").arg(log_path).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .args(["-t"])
+                .arg(log_path)
+                .spawn();
+        }
+    }
+
+    pub(crate) fn open_config_dir(&self) {
+        let dir = storage::config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("/usr/bin/open").arg(dir).spawn();
+        }
+    }
 }
 
 impl GameAccelApp {
@@ -779,6 +862,15 @@ impl GameAccelApp {
     }
 }
 
+/// 正在跑的会话是否把被删的节点当作国内出口在拨。
+fn session_dials_deleted_domestic(
+    state: ConnState,
+    session_secondary: Option<&str>,
+    deleted_id: &str,
+) -> bool {
+    state != ConnState::Disconnected && session_secondary == Some(deleted_id)
+}
+
 fn upstream_options(node: &NodeProfile) -> UpstreamOptions {
     UpstreamOptions {
         server: node.server.trim().to_string(),
@@ -965,7 +1057,10 @@ impl GameAccelApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProxyMode, is_tunnel_panel_url, local_proxy_url, resolve_admin_panel_url};
+    use super::{
+        ConnState, ProxyMode, is_tunnel_panel_url, local_proxy_url, resolve_admin_panel_url,
+        session_dials_deleted_domestic,
+    };
 
     #[test]
     fn detects_tunnel_panel_subscription_urls() {
@@ -1068,5 +1163,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn deleting_the_dialed_domestic_node_requires_reconnect() {
+        assert!(session_dials_deleted_domestic(
+            ConnState::Connected,
+            Some("cn-01"),
+            "cn-01"
+        ));
+        assert!(session_dials_deleted_domestic(
+            ConnState::Connecting,
+            Some("cn-01"),
+            "cn-01"
+        ));
+        assert!(!session_dials_deleted_domestic(
+            ConnState::Disconnected,
+            Some("cn-01"),
+            "cn-01"
+        ));
+        assert!(!session_dials_deleted_domestic(
+            ConnState::Connected,
+            Some("cn-02"),
+            "cn-01"
+        ));
+        assert!(!session_dials_deleted_domestic(
+            ConnState::Connected,
+            None,
+            "cn-01"
+        ));
     }
 }

@@ -1,10 +1,9 @@
 use crate::GameAccelApp;
-use crate::icons;
 use crate::storage::{CustomRule, CustomRuleAction, RouteMode, config_dir};
-use crate::theme::{FONT_SM, FONT_SUB, FONT_XS, ThemePalette, font_bold};
+use crate::theme::{FONT_SM, FONT_XS, FONT_XXS, ThemePalette, font_bold};
 use crate::widgets::{
-    aligned_row, card_frame, elide_text, galley_center_y, pill, primary_btn, segmented_control,
-    soft_btn, styled_input_exact, styled_multiline,
+    aligned_row, elide_text, galley_center_y, icon_close_btn, modal_dialog_with_header, pill,
+    primary_btn, segmented_control, soft_btn, styled_input_exact, styled_multiline,
 };
 use client::rules::{
     RoutePreview, RuleData, format_bulk_custom_rules, parse_bulk_custom_rules_checked,
@@ -122,138 +121,47 @@ impl GameAccelApp {
             return;
         };
 
-        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close_modal = false;
         let mut save_requested = false;
         let route_mode = self.cfg.route_mode;
 
-        // 变暗的背景
-        let screen = ctx.screen_rect();
-        let backdrop_radius = crate::widgets::window_backdrop_radius(ctx);
-        egui::Area::new(egui::Id::new(("custom_rules_modal", "backdrop")))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let resp = ui.allocate_response(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, backdrop_radius, Color32::from_black_alpha(120));
-                if resp.clicked() {
-                    close_modal = true;
-                }
-            });
-
-        let modal_frame = card_frame(p)
-            .corner_radius(CornerRadius::same(12))
-            .stroke(Stroke::new(1.0_f32, p.border_strong))
-            .inner_margin(Margin::symmetric(18, 16))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if p.is_dark { 120 } else { 70 }),
-            });
-
-        egui::Window::new("自定义分流规则")
-            .id(egui::Id::new(("custom_rules_modal", "window")))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .collapsible(false)
-            .resizable(false)
-            .auto_sized()
-            .title_bar(false)
-            .frame(modal_frame)
-            .show(ctx, |ui| {
-                ui.set_width(INNER_W);
-                ui.spacing_mut().item_spacing.y = 10.0;
-
-                // 1. 单行标题：标题 + 数量胶囊（非空时）| [列表 | 批量文本] + [×]
-                aligned_row(ui, 28.0, |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        RichText::new("自定义分流规则")
-                            .font(font_bold(FONT_SUB))
-                            .color(p.text_primary),
+        let enabled_cnt = modal.draft_rules.iter().filter(|r| r.enabled).count();
+        let current_tab = modal.tab;
+        let mut tab_switch: Option<EditorTab> = None;
+        let dismissed = modal_dialog_with_header(
+            ctx,
+            "custom_rules_modal",
+            "自定义分流规则",
+            INNER_W,
+            p,
+            |ui| {
+                if enabled_cnt > 0 {
+                    pill(
+                        ui,
+                        &format!("{enabled_cnt} 条生效"),
+                        p.success_soft,
+                        p.success_text,
                     );
-                    let enabled_cnt = modal.draft_rules.iter().filter(|r| r.enabled).count();
-                    if enabled_cnt > 0 {
-                        pill(
-                            ui,
-                            &format!("{enabled_cnt} 条生效"),
-                            p.success_soft,
-                            p.success_text,
-                        );
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let (x_rect, x_resp) =
-                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                        if x_resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        ui.painter().rect(
-                            x_rect,
-                            CornerRadius::same(7),
-                            if x_resp.hovered() {
-                                p.bg_nav_hover
-                            } else {
-                                p.bg_card
-                            },
-                            Stroke::new(
-                                1.0_f32,
-                                if x_resp.hovered() {
-                                    p.border_strong
-                                } else {
-                                    p.border_subtle
-                                },
-                            ),
-                            StrokeKind::Inside,
-                        );
-                        icons::draw_win_close_icon(
-                            ui.painter(),
-                            x_rect.center(),
-                            if x_resp.hovered() {
-                                p.text_primary
-                            } else {
-                                p.text_secondary
-                            },
-                        );
-                        if x_resp.on_hover_text("关闭（不保存草稿）").clicked() {
-                            close_modal = true;
-                        }
-
-                        if let Some(next_tab) = segmented_control(
-                            ui,
-                            "custom_rules_tab_seg",
-                            modal.tab,
-                            &[
-                                (EditorTab::List, "列表", None),
-                                (EditorTab::Bulk, "批量文本", None),
-                            ],
-                            Vec2::new(132.0, 26.0),
-                            FONT_XS,
-                            p,
-                        ) {
-                            if next_tab == EditorTab::Bulk {
-                                modal.bulk_text = format_bulk_custom_rules(&modal.draft_rules);
-                                modal.bulk_error = None;
-                                modal.tab = EditorTab::Bulk;
-                            } else {
-                                match parse_bulk_custom_rules_checked(&modal.bulk_text) {
-                                    Ok(parsed) => {
-                                        modal.draft_rules = parsed;
-                                        modal.draft_rev = modal.draft_rev.wrapping_add(1);
-                                        modal.bulk_error = None;
-                                        modal.list_error = None;
-                                        modal.tab = EditorTab::List;
-                                    }
-                                    Err(err) => {
-                                        modal.bulk_error = Some(err);
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
+                }
+            },
+            |ui| {
+                if let Some(next_tab) = segmented_control(
+                    ui,
+                    "custom_rules_tab_seg",
+                    current_tab,
+                    &[
+                        (EditorTab::List, "列表", None),
+                        (EditorTab::Bulk, "批量文本", None),
+                    ],
+                    Vec2::new(132.0, 26.0),
+                    FONT_XS,
+                    p,
+                ) {
+                    tab_switch = Some(next_tab);
+                }
+            },
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
 
                 if matches!(route_mode, RouteMode::Global | RouteMode::Direct) {
                     Frame::new()
@@ -279,8 +187,7 @@ impl GameAccelApp {
                         let mut do_add = false;
                         let has_input = !modal.new_pattern.trim().is_empty();
                         let kind_badge = has_input.then(|| {
-                            let valid =
-                                CustomRule::normalize_pattern(&modal.new_pattern).is_some();
+                            let valid = CustomRule::normalize_pattern(&modal.new_pattern).is_some();
                             let lbl = if valid {
                                 CustomRule::kind_label(&modal.new_pattern)
                             } else {
@@ -302,7 +209,7 @@ impl GameAccelApp {
                                 let g = ui.fonts(|f| {
                                     f.layout_no_wrap(
                                         lbl.to_string(),
-                                        FontId::proportional(10.5),
+                                        FontId::proportional(FONT_XXS),
                                         fg,
                                     )
                                 });
@@ -331,10 +238,8 @@ impl GameAccelApp {
                             }
 
                             if let Some((g, w, valid, fg)) = inline_kind {
-                                let (kr, _) = ui.allocate_exact_size(
-                                    Vec2::new(w, 22.0),
-                                    Sense::hover(),
-                                );
+                                let (kr, _) =
+                                    ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
                                 let (bg, bd) = if valid {
                                     (p.bg_card, p.border_subtle)
                                 } else {
@@ -379,10 +284,8 @@ impl GameAccelApp {
                         if do_add {
                             if let Some(pattern) = CustomRule::normalize_pattern(&modal.new_pattern)
                             {
-                                if let Some(existing) = modal
-                                    .draft_rules
-                                    .iter_mut()
-                                    .find(|r| r.pattern == pattern)
+                                if let Some(existing) =
+                                    modal.draft_rules.iter_mut().find(|r| r.pattern == pattern)
                                 {
                                     existing.action = modal.new_action;
                                     existing.enabled = true;
@@ -526,7 +429,7 @@ impl GameAccelApp {
                                                     let kind_galley = ui.fonts(|f| {
                                                         f.layout_no_wrap(
                                                             kind.to_string(),
-                                                            FontId::proportional(10.5),
+                                                            FontId::proportional(FONT_XXS),
                                                             kind_fg,
                                                         )
                                                     });
@@ -583,45 +486,11 @@ impl GameAccelApp {
                                                         Layout::right_to_left(Align::Center),
                                                         |ui| {
                                                             ui.spacing_mut().item_spacing.x = 6.0;
-                                                            let (del_r, del_resp) =
-                                                                ui.allocate_exact_size(
-                                                                    Vec2::splat(22.0),
-                                                                    Sense::click(),
-                                                                );
-                                                            if del_resp.hovered() {
-                                                                ui.ctx().set_cursor_icon(
-                                                                    egui::CursorIcon::PointingHand,
-                                                                );
-                                                            }
-                                                            let (d_bg, d_bd, x_col) =
-                                                                if del_resp.hovered() {
-                                                                    (
-                                                                        p.danger_soft,
-                                                                        p.danger_text,
-                                                                        p.danger_text,
-                                                                    )
-                                                                } else {
-                                                                    (
-                                                                        p.bg_card,
-                                                                        p.border_subtle,
-                                                                        p.text_muted,
-                                                                    )
-                                                                };
-                                                            ui.painter().rect(
-                                                                del_r,
-                                                                CornerRadius::same(6),
-                                                                d_bg,
-                                                                Stroke::new(1.0_f32, d_bd),
-                                                                StrokeKind::Inside,
-                                                            );
-                                                            icons::draw_win_close_icon(
-                                                                ui.painter(),
-                                                                del_r.center(),
-                                                                x_col,
-                                                            );
-                                                            if del_resp
-                                                                .on_hover_text("删除规则")
-                                                                .clicked()
+                                                            if icon_close_btn(
+                                                                ui, 22.0, true, true, p,
+                                                            )
+                                                            .on_hover_text("删除规则")
+                                                            .clicked()
                                                             {
                                                                 delete_idx = Some(idx);
                                                             }
@@ -685,7 +554,7 @@ impl GameAccelApp {
                                                             {
                                                                 ui.label(
                                                                     RichText::new("→ 直连")
-                                                                        .size(10.5)
+                                                                        .size(FONT_XXS)
                                                                         .color(p.warn_text),
                                                                 )
                                                                 .on_hover_text(
@@ -784,13 +653,9 @@ impl GameAccelApp {
                                     };
                                     let head = format!("→ {lbl}");
                                     let head_w = ui.fonts(|f| {
-                                        f.layout_no_wrap(
-                                            head.clone(),
-                                            font_bold(FONT_XS),
-                                            col,
-                                        )
-                                        .size()
-                                        .x
+                                        f.layout_no_wrap(head.clone(), font_bold(FONT_XS), col)
+                                            .size()
+                                            .x
                                     });
                                     let tail_raw = format!(" · {}", res.source);
                                     let tail_shown = elide_text(
@@ -813,8 +678,7 @@ impl GameAccelApp {
                                             p.text_secondary,
                                         ),
                                     );
-                                    ui.label(job)
-                                        .on_hover_text(format!("{head}{tail_raw}"));
+                                    ui.label(job).on_hover_text(format!("{head}{tail_raw}"));
                                 }
                                 Ok(None) => {
                                     ui.label(
@@ -846,7 +710,31 @@ impl GameAccelApp {
                         }
                     });
                 });
-            });
+            },
+        );
+        if dismissed {
+            close_modal = true;
+        }
+        if let Some(next_tab) = tab_switch {
+            if next_tab == EditorTab::Bulk {
+                modal.bulk_text = format_bulk_custom_rules(&modal.draft_rules);
+                modal.bulk_error = None;
+                modal.tab = EditorTab::Bulk;
+            } else {
+                match parse_bulk_custom_rules_checked(&modal.bulk_text) {
+                    Ok(parsed) => {
+                        modal.draft_rules = parsed;
+                        modal.draft_rev = modal.draft_rev.wrapping_add(1);
+                        modal.bulk_error = None;
+                        modal.list_error = None;
+                        modal.tab = EditorTab::List;
+                    }
+                    Err(err) => {
+                        modal.bulk_error = Some(err);
+                    }
+                }
+            }
+        }
 
         if save_requested {
             let commit_res = if modal.tab == EditorTab::Bulk {

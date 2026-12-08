@@ -1,8 +1,7 @@
 use crate::icons;
-use crate::logger;
+use crate::storage::save_config;
 #[cfg(not(target_os = "macos"))]
 use crate::storage::{PillLightStyle, TrayStyle};
-use crate::storage::{config_dir, save_config};
 use crate::theme::{FONT_BODY, FONT_SM, FONT_XS, ThemeMode, ThemePalette, apply_theme};
 use crate::widgets::{
     aligned_row, card_frame, elide_text, hairline_divider, pill, primary_btn, segmented_control,
@@ -687,31 +686,10 @@ impl GameAccelApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if soft_btn(ui, "打开日志", p).clicked() {
-                            let log_path = logger::log_file_path();
-                            #[cfg(target_os = "windows")]
-                            {
-                                let _ = std::process::Command::new("notepad").arg(log_path).spawn();
-                            }
-                            #[cfg(target_os = "macos")]
-                            {
-                                let _ = std::process::Command::new("/usr/bin/open")
-                                    .args(["-t"])
-                                    .arg(log_path)
-                                    .spawn();
-                            }
+                            self.open_log_file();
                         }
                         if soft_btn(ui, "配置目录", p).clicked() {
-                            let dir = config_dir();
-                            let _ = std::fs::create_dir_all(&dir);
-                            #[cfg(target_os = "windows")]
-                            {
-                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                            }
-                            #[cfg(target_os = "macos")]
-                            {
-                                let _ =
-                                    std::process::Command::new("/usr/bin/open").arg(dir).spawn();
-                            }
+                            self.open_config_dir();
                         }
                     });
                 });

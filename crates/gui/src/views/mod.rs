@@ -8,7 +8,7 @@ pub(crate) mod tray_popover;
 
 use crate::icons;
 use crate::storage::save_config;
-use crate::theme::{FONT_XS, ThemeMode, ThemePalette, apply_theme, font_bold};
+use crate::theme::{FONT_COMPACT, FONT_XS, ThemeMode, ThemePalette, apply_theme, font_bold};
 use crate::widgets::{aligned_row, draw_status_pill, galley_center_y, galley_center_y_at};
 use crate::{APP_VERSION, ConnState, GameAccelApp, NavTab};
 use eframe::egui::{
@@ -234,7 +234,11 @@ impl GameAccelApp {
             // 柔和内凹的端口徽章（`127.0.0.1:1080`，点击复制）
             let addr_str = self.cfg.listen_addr.clone();
             let port_galley = ui.fonts(|f| {
-                f.layout_no_wrap(addr_str.clone(), FontId::monospace(11.5), p.text_muted)
+                f.layout_no_wrap(
+                    addr_str.clone(),
+                    FontId::monospace(FONT_COMPACT),
+                    p.text_muted,
+                )
             });
             let (p_rect, p_resp) = ui
                 .allocate_exact_size(Vec2::new(port_galley.size().x + 16.0, 22.0), Sense::click());

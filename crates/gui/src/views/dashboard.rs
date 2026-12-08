@@ -3,7 +3,9 @@
 
 use crate::icons;
 use crate::storage::{ProxyMode, RouteMode, format_bytes, format_speed};
-use crate::theme::{FONT_SM, FONT_TITLE, FONT_XS, ThemePalette, font_bold, font_mono_bold};
+use crate::theme::{
+    FONT_COMPACT, FONT_SM, FONT_TITLE, FONT_XS, FONT_XXS, ThemePalette, font_bold, font_mono_bold,
+};
 use crate::widgets::{
     aligned_row, bento_card_exact, chip_btn, draw_hero_action_button, draw_rtt_sparkline,
     draw_traffic_sparkline, elide_text, galley_center_y, galley_center_y_at, hairline_divider,
@@ -499,7 +501,7 @@ impl GameAccelApp {
                         Pos2::new(cell_rect.left() + pad_x, cell_rect.top() + 7.5),
                         Align::Min,
                         *title,
-                        FontId::proportional(11.5),
+                        FontId::proportional(FONT_COMPACT),
                         p.text_muted,
                     );
                     // 中英混合标签（`TCP 复用`、`0.5% 双发`）用 14.5px 比例字体，
@@ -535,7 +537,7 @@ impl GameAccelApp {
                             (ChartMode::Rtt, "延迟曲线", None),
                         ],
                         Vec2::new(138.0, 25.0),
-                        11.5,
+                        FONT_COMPACT,
                         p,
                     ) {
                         self.chart_mode = cm;
@@ -561,7 +563,11 @@ impl GameAccelApp {
                                      text: String,
                                      tip: String| {
                                         let galley = ui.fonts(|f| {
-                                            f.layout_no_wrap(text, FontId::monospace(11.5), txt_col)
+                                            f.layout_no_wrap(
+                                                text,
+                                                FontId::monospace(FONT_COMPACT),
+                                                txt_col,
+                                            )
                                         });
                                         let w = 9.0 + 4.0 + galley.size().x;
                                         let (r, resp) = ui.allocate_exact_size(
@@ -615,7 +621,7 @@ impl GameAccelApp {
                                             let galley = ui.fonts(|f| {
                                                 f.layout_no_wrap(
                                                     text,
-                                                    FontId::monospace(11.5),
+                                                    FontId::monospace(FONT_COMPACT),
                                                     p.text_secondary,
                                                 )
                                             });
@@ -657,7 +663,7 @@ impl GameAccelApp {
                                     };
                                     ui.label(
                                         RichText::new(summary)
-                                            .size(11.5)
+                                            .size(FONT_COMPACT)
                                             .monospace()
                                             .color(p.text_muted),
                                     );
@@ -784,7 +790,7 @@ impl GameAccelApp {
                             ),
                         ],
                         Vec2::new(seg_w, 28.0),
-                        11.5,
+                        FONT_COMPACT,
                         p,
                     );
                 });
@@ -954,7 +960,7 @@ impl GameAccelApp {
                                             let rtt_galley = ui.fonts(|f| {
                                                 f.layout_no_wrap(
                                                     rtt_txt,
-                                                    FontId::monospace(10.5),
+                                                    FontId::monospace(FONT_XXS),
                                                     rtt_col,
                                                 )
                                             });
@@ -1050,7 +1056,7 @@ impl GameAccelApp {
                         let all_resp = ui.add(
                             egui::Label::new(
                                 RichText::new("全部线路 ›")
-                                    .font(font_bold(11.5))
+                                    .font(font_bold(FONT_COMPACT))
                                     .color(p.accent_text),
                             )
                             .sense(Sense::click()),
@@ -1070,7 +1076,9 @@ impl GameAccelApp {
                             };
                             let pr = ui.add(
                                 egui::Label::new(
-                                    RichText::new(probe_lbl).size(11.5).color(p.text_muted),
+                                    RichText::new(probe_lbl)
+                                        .size(FONT_COMPACT)
+                                        .color(p.text_muted),
                                 )
                                 .sense(if any_probing {
                                     Sense::hover()
@@ -1177,7 +1185,11 @@ impl GameAccelApp {
                                 };
 
                                 let rtt_galley = ui.fonts(|f| {
-                                    f.layout_no_wrap(rtt_txt, FontId::monospace(11.5), rtt_col)
+                                    f.layout_no_wrap(
+                                        rtt_txt,
+                                        FontId::monospace(FONT_COMPACT),
+                                        rtt_col,
+                                    )
                                 });
                                 let rtt_y = galley_center_y(rect, &rtt_galley);
                                 painter.galley(
@@ -1255,7 +1267,7 @@ impl GameAccelApp {
 }
 
 fn draw_state_capsule(ui: &mut egui::Ui, text: &str, dot_col: Color32, bg: Color32, fg: Color32) {
-    let font = font_bold(11.5);
+    let font = font_bold(FONT_COMPACT);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, fg));
     let w = galley.size().x + 25.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());

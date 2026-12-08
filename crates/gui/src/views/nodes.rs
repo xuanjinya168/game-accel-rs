@@ -1,9 +1,8 @@
 use crate::icons;
-use crate::storage::save_config;
 use crate::theme::{FONT_BODY, FONT_SM, FONT_SUB, FONT_XS, ThemePalette};
 use crate::widgets::{
-    accent_chip_btn, aligned_row, card_frame, chip_btn, elide_text, galley_center_y, modal_dialog,
-    pill, primary_btn, primary_btn_width, soft_btn, soft_btn_width, styled_input, styled_multiline,
+    accent_chip_btn, aligned_row, card_frame, chip_btn, elide_text, modal_dialog, pill,
+    primary_btn, primary_btn_width, soft_btn, soft_btn_width, styled_input, styled_multiline,
 };
 use crate::{ConnState, GameAccelApp, NodeEditorState, ProbeState};
 use chrono::Local;
@@ -232,10 +231,7 @@ impl GameAccelApp {
                 });
             });
             if let Some(url) = delete_url {
-                self.cfg.subscriptions.retain(|s| s.url != url);
-                self.nodes_ui.sub_delete_confirm = None;
-                save_config(&self.cfg);
-                self.show_toast("已删除订阅");
+                self.delete_subscription(&url);
             }
             if let Some(url) = fetch_url {
                 self.fetch_subscription(url);
@@ -460,18 +456,7 @@ impl GameAccelApp {
         }
 
         if let Some(saved) = editor_save {
-            let saved_id = saved.id.clone();
-            if let Some(existing) = self.cfg.nodes.iter_mut().find(|n| n.id == saved.id) {
-                *existing = saved;
-            } else {
-                self.cfg.nodes.push(saved);
-            }
-            if self.cfg.active_node().is_none() {
-                self.cfg.active_node_id = saved_id;
-            }
-            save_config(&self.cfg);
-            self.nodes_ui.editor = None;
-            self.show_toast("节点已保存");
+            self.save_node(saved);
         } else if editor_cancel {
             self.nodes_ui.editor = None;
         }
@@ -593,33 +578,8 @@ impl GameAccelApp {
                                         pill(ui, &format!("{ms} ms"), bg, fg);
                                     }
                                     ProbeState::Err(err_msg) => {
-                                        let galley = ui.fonts(|f| {
-                                            f.layout_no_wrap(
-                                                "超时".to_string(),
-                                                FontId::proportional(FONT_XS),
-                                                p.danger_text,
-                                            )
-                                        });
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            Vec2::new(galley.size().x + 14.0, 20.0),
-                                            Sense::hover(),
-                                        );
-                                        let painter = ui.painter();
-                                        painter.rect_filled(
-                                            rect,
-                                            CornerRadius::same(6),
-                                            p.danger_soft,
-                                        );
-                                        let ty = galley_center_y(rect, &galley);
-                                        painter.galley(
-                                            egui::Pos2::new(
-                                                rect.center().x - galley.size().x * 0.5,
-                                                ty,
-                                            ),
-                                            galley,
-                                            p.danger_text,
-                                        );
-                                        resp.on_hover_text(err_msg);
+                                        pill(ui, "超时", p.danger_soft, p.danger_text)
+                                            .on_hover_text(err_msg);
                                     }
                                 }
                             }
@@ -704,39 +664,7 @@ impl GameAccelApp {
             self.switch_active_node(id);
         }
         if let Some(id) = delete_id {
-            let was_domestic = self.cfg.domestic_node_id.as_deref() == Some(id.as_str());
-            let was_active = self.cfg.active_node_id == id;
-            self.cfg.nodes.retain(|n| n.id != id);
-            if was_domestic {
-                self.cfg.domestic_node_id = None;
-            }
-            if was_active {
-                self.cfg.active_node_id = self
-                    .cfg
-                    .nodes
-                    .first()
-                    .map(|n| n.id.clone())
-                    .unwrap_or_default();
-            }
-            save_config(&self.cfg);
-            // 会话还在拿这个节点当国内出口：必须重连，否则界面显示「尚未选择国内出口」，
-            // 国内流量却还在走已经删掉的节点。
-            if session_dials_deleted_domestic(
-                self.state,
-                self.session_secondary_node_id.as_deref(),
-                &id,
-            ) {
-                self.push_log("国内出口节点已删除，正在重新建立连接...");
-                self.stop_connect();
-                self.start_connect();
-                if self.state != ConnState::Disconnected {
-                    self.show_toast("节点已删除，正在重新建立加速");
-                } else {
-                    self.show_toast("节点已删除");
-                }
-            } else {
-                self.show_toast("节点已删除");
-            }
+            self.delete_node(&id);
         }
         if let Some(n) = probe_node {
             self.probe_single_node(n);
@@ -811,15 +739,6 @@ fn parse_brutal_mbps(raw: &str) -> Result<u32, String> {
     }
 }
 
-/// 正在跑的会话是否把被删的节点当作国内出口在拨。
-fn session_dials_deleted_domestic(
-    state: ConnState,
-    session_secondary: Option<&str>,
-    deleted_id: &str,
-) -> bool {
-    state != ConnState::Disconnected && session_secondary == Some(deleted_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,34 +784,5 @@ mod tests {
         let fields = validate_node_editor(NodeProtocol::AnyTls, "1.2.3.4:443", "tok", "abc")
             .expect("tcp ignores brutal");
         assert_eq!(fields.brutal_mbps, 0);
-    }
-
-    #[test]
-    fn deleting_the_dialed_domestic_node_requires_reconnect() {
-        assert!(session_dials_deleted_domestic(
-            ConnState::Connected,
-            Some("cn-01"),
-            "cn-01"
-        ));
-        assert!(session_dials_deleted_domestic(
-            ConnState::Connecting,
-            Some("cn-01"),
-            "cn-01"
-        ));
-        assert!(!session_dials_deleted_domestic(
-            ConnState::Disconnected,
-            Some("cn-01"),
-            "cn-01"
-        ));
-        assert!(!session_dials_deleted_domestic(
-            ConnState::Connected,
-            Some("cn-02"),
-            "cn-01"
-        ));
-        assert!(!session_dials_deleted_domestic(
-            ConnState::Connected,
-            None,
-            "cn-01"
-        ));
     }
 }
