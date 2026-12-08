@@ -13,26 +13,38 @@ use eframe::egui::{
 };
 use protocol::share::{NodeProfile, NodeProtocol, parse_import_text};
 
+#[derive(Default)]
+pub(crate) struct NodesUiState {
+    pub(crate) editor: Option<NodeEditorState>,
+    pub(crate) import_panel_open: bool,
+    pub(crate) import_text: String,
+    pub(crate) sub_panel_open: bool,
+    pub(crate) sub_url_input: String,
+    pub(crate) sub_loading: bool,
+    /// 订阅管理里点了「删除」、还没确认的订阅 URL。
+    pub(crate) sub_delete_confirm: Option<String>,
+}
+
 impl GameAccelApp {
     pub(super) fn render_nodes(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
         // 统一的顶部操作工具条（锁定高度 32px；导出从设置挪到这里）
         aligned_row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if primary_btn(ui, "+ 新建节点", p).clicked() {
-                self.node_editor = Some(NodeEditorState::new_blank());
-                self.import_panel_open = false;
-                self.sub_panel_open = false;
+                self.nodes_ui.editor = Some(NodeEditorState::new_blank());
+                self.nodes_ui.import_panel_open = false;
+                self.nodes_ui.sub_panel_open = false;
             }
             if soft_btn(ui, "导入链接", p).clicked() {
-                self.import_panel_open = !self.import_panel_open;
-                self.sub_panel_open = false;
-                self.node_editor = None;
+                self.nodes_ui.import_panel_open = !self.nodes_ui.import_panel_open;
+                self.nodes_ui.sub_panel_open = false;
+                self.nodes_ui.editor = None;
             }
             if soft_btn(ui, "订阅管理", p).clicked() {
-                self.sub_panel_open = !self.sub_panel_open;
-                self.import_panel_open = false;
-                self.node_editor = None;
-                self.sub_delete_confirm = None;
+                self.nodes_ui.sub_panel_open = !self.nodes_ui.sub_panel_open;
+                self.nodes_ui.import_panel_open = false;
+                self.nodes_ui.editor = None;
+                self.nodes_ui.sub_delete_confirm = None;
             }
             ui.add_enabled_ui(!self.cfg.nodes.is_empty(), |ui| {
                 if soft_btn(ui, "全部测速", p).clicked() {
@@ -63,7 +75,7 @@ impl GameAccelApp {
         ui.add_space(6.0);
 
         // 弹层 A：导入分享链接或 JSON
-        if self.import_panel_open {
+        if self.nodes_ui.import_panel_open {
             let ctx = ui.ctx().clone();
             let mut close_import = false;
             let mut do_import = false;
@@ -76,7 +88,7 @@ impl GameAccelApp {
                 |ui| {
                     styled_multiline(
                         ui,
-                        &mut self.import_text,
+                        &mut self.nodes_ui.import_text,
                         "粘贴 gacl://、hysteria2://、anytls:// 分享链接（支持多行）或订阅 JSON…",
                         5,
                         p,
@@ -95,12 +107,12 @@ impl GameAccelApp {
                 },
             );
             if do_import {
-                match parse_import_text(&self.import_text) {
+                match parse_import_text(&self.nodes_ui.import_text) {
                     Ok(nodes) => {
                         let total = nodes.len();
                         let added = self.merge_imported_nodes(nodes, None);
-                        self.import_text.clear();
-                        self.import_panel_open = false;
+                        self.nodes_ui.import_text.clear();
+                        self.nodes_ui.import_panel_open = false;
                         self.show_toast(format!("导入成功：解析 {total} 个节点（新增 {added}）"));
                     }
                     Err(e) => {
@@ -108,18 +120,18 @@ impl GameAccelApp {
                     }
                 }
             } else if dismissed || close_import {
-                self.import_panel_open = false;
+                self.nodes_ui.import_panel_open = false;
             }
         }
 
         // 弹层 B：订阅地址管理
-        if self.sub_panel_open {
+        if self.nodes_ui.sub_panel_open {
             let ctx = ui.ctx().clone();
             let mut fetch_url: Option<String> = None;
             let mut delete_url: Option<String> = None;
             let mut close_sub = false;
-            let sub_loading = self.sub_loading;
-            let confirm_delete = self.sub_delete_confirm.clone();
+            let sub_loading = self.nodes_ui.sub_loading;
+            let confirm_delete = self.nodes_ui.sub_delete_confirm.clone();
             let dismissed = modal_dialog(&ctx, "sub_url_modal", "订阅管理", 480.0, p, |ui| {
                 aligned_row(ui, 32.0, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -130,13 +142,13 @@ impl GameAccelApp {
                                 "同步订阅"
                             };
                             if primary_btn(ui, lbl, p).clicked() {
-                                fetch_url = Some(self.sub_url_input.clone());
+                                fetch_url = Some(self.nodes_ui.sub_url_input.clone());
                             }
                         });
                         let w = ui.available_width().max(200.0);
                         styled_input(
                             ui,
-                            &mut self.sub_url_input,
+                            &mut self.nodes_ui.sub_url_input,
                             "https://panel.example.com:9090/sub/token",
                             w,
                             false,
@@ -173,7 +185,8 @@ impl GameAccelApp {
                                             if confirming {
                                                 delete_url = Some(sub.url.clone());
                                             } else {
-                                                self.sub_delete_confirm = Some(sub.url.clone());
+                                                self.nodes_ui.sub_delete_confirm =
+                                                    Some(sub.url.clone());
                                             }
                                         }
                                         ui.add_enabled_ui(!sub_loading, |ui| {
@@ -220,7 +233,7 @@ impl GameAccelApp {
             });
             if let Some(url) = delete_url {
                 self.cfg.subscriptions.retain(|s| s.url != url);
-                self.sub_delete_confirm = None;
+                self.nodes_ui.sub_delete_confirm = None;
                 save_config(&self.cfg);
                 self.show_toast("已删除订阅");
             }
@@ -228,15 +241,15 @@ impl GameAccelApp {
                 self.fetch_subscription(url);
             }
             if dismissed || close_sub {
-                self.sub_panel_open = false;
-                self.sub_delete_confirm = None;
+                self.nodes_ui.sub_panel_open = false;
+                self.nodes_ui.sub_delete_confirm = None;
             }
         }
 
         // 弹层 C：添加或编辑节点对话框
         let mut editor_save: Option<NodeProfile> = None;
         let mut editor_cancel = false;
-        if let Some(ed) = &mut self.node_editor {
+        if let Some(ed) = &mut self.nodes_ui.editor {
             let ctx = ui.ctx().clone();
             let title = if ed.editing_id.is_some() {
                 "编辑节点"
@@ -457,10 +470,10 @@ impl GameAccelApp {
                 self.cfg.active_node_id = saved_id;
             }
             save_config(&self.cfg);
-            self.node_editor = None;
+            self.nodes_ui.editor = None;
             self.show_toast("节点已保存");
         } else if editor_cancel {
-            self.node_editor = None;
+            self.nodes_ui.editor = None;
         }
 
         // 简洁的空状态卡片，带直接的行动按钮
@@ -483,10 +496,10 @@ impl GameAccelApp {
                         let pad = ((ui.available_width() - total_btn_w) * 0.5).max(0.0);
                         ui.add_space(pad);
                         if soft_btn(ui, "导入链接", p).clicked() {
-                            self.import_panel_open = true;
+                            self.nodes_ui.import_panel_open = true;
                         }
                         if primary_btn(ui, "+ 新建节点", p).clicked() {
-                            self.node_editor = Some(NodeEditorState::new_blank());
+                            self.nodes_ui.editor = Some(NodeEditorState::new_blank());
                         }
                     });
                 });
@@ -497,8 +510,9 @@ impl GameAccelApp {
 
         // 节点列表卡片（整张卡片一点就选中；当前已连接时会热重连）
         let nodes = self.cfg.nodes.clone();
-        let modal_open =
-            self.node_editor.is_some() || self.import_panel_open || self.sub_panel_open;
+        let modal_open = self.nodes_ui.editor.is_some()
+            || self.nodes_ui.import_panel_open
+            || self.nodes_ui.sub_panel_open;
         let mut select_id: Option<String> = None;
         let mut delete_id: Option<String> = None;
         let mut probe_node: Option<NodeProfile> = None;
@@ -728,9 +742,9 @@ impl GameAccelApp {
             self.probe_single_node(n);
         }
         if let Some(n) = edit_node {
-            self.node_editor = Some(NodeEditorState::from_node(&n));
-            self.import_panel_open = false;
-            self.sub_panel_open = false;
+            self.nodes_ui.editor = Some(NodeEditorState::from_node(&n));
+            self.nodes_ui.import_panel_open = false;
+            self.nodes_ui.sub_panel_open = false;
         }
         if let Some(n) = share_node {
             ui.ctx().copy_text(n.to_share_uri());

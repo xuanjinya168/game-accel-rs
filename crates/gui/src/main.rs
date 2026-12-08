@@ -175,6 +175,25 @@ impl NodeEditorState {
     }
 }
 
+/// 品牌闪电图标的填充与脉动动画状态（`0.0` 为空闲线框，`1.0` 为实心）。
+pub(crate) struct BrandLogoAnim {
+    pub(crate) fill_t: f32,
+    pub(crate) pulse: f32,
+    pub(crate) last_state: ConnState,
+    pub(crate) last_time: f64,
+}
+
+impl Default for BrandLogoAnim {
+    fn default() -> Self {
+        Self {
+            fill_t: 0.0,
+            pulse: 0.0,
+            last_state: ConnState::Disconnected,
+            last_time: 0.0,
+        }
+    }
+}
+
 pub(crate) struct GameAccelApp {
     pub(crate) rt: Arc<tokio::runtime::Runtime>,
     pub(crate) cfg: AppConfig,
@@ -186,8 +205,7 @@ pub(crate) struct GameAccelApp {
     pub(crate) event_rx: mpsc::UnboundedReceiver<AsyncEvent>,
     pub(crate) event_tx: mpsc::UnboundedSender<AsyncEvent>,
     pub(crate) logs: Vec<String>,
-    pub(crate) log_filter: LogFilter,
-    pub(crate) log_search: String,
+    pub(crate) logs_ui: views::logs::LogsUiState,
     pub(crate) is_admin: bool,
     pub(crate) auto_launch_busy: bool,
     /// 设置行用的 macOS 常驻特权助手状态。
@@ -216,16 +234,9 @@ pub(crate) struct GameAccelApp {
     pub(crate) telemetry: TelemetrySeries,
     pub(crate) chart_mode: ChartMode,
 
-    // 节点和导入界面的状态
+    // 节点页和测速状态
     pub(crate) probes: HashMap<String, ProbeState>,
-    pub(crate) node_editor: Option<NodeEditorState>,
-    pub(crate) import_panel_open: bool,
-    pub(crate) import_text: String,
-    pub(crate) sub_panel_open: bool,
-    pub(crate) sub_url_input: String,
-    pub(crate) sub_loading: bool,
-    /// 订阅管理里点了「删除」、还没确认的订阅 URL。
-    pub(crate) sub_delete_confirm: Option<String>,
+    pub(crate) nodes_ui: views::nodes::NodesUiState,
 
     // 系统托盘和浮动弹层
     pub(crate) tray: Option<TrayHandle>,
@@ -234,36 +245,9 @@ pub(crate) struct GameAccelApp {
     /// 这一帧主窗口是否真的画出来了（没收到托盘、没最小化）。
     /// 主窗口看不见时，toast 改画在托盘弹层里。
     pub(crate) main_window_visible: bool,
-    pub(crate) tray_popover_open: bool,
-    pub(crate) tray_popover_pos: Pos2,
-    pub(crate) tray_popover_stage: tray::PopupStage,
-    pub(crate) tray_popover_ever_focused: bool,
-    pub(crate) tray_popover_search: String,
-    pub(crate) floating_pill_pos_dirty: Option<Instant>,
-    pub(crate) floating_pill_raise_frames: u8,
-    pub(crate) floating_menu_open: bool,
-    pub(crate) floating_menu_pos: Pos2,
-    pub(crate) floating_menu_phys_pos: Option<[i32; 2]>,
-    pub(crate) floating_menu_stage: tray::PopupStage,
-    pub(crate) floating_menu_ever_focused: bool,
-    pub(crate) floating_pill_fs_hidden: bool,
-    pub(crate) floating_pill_last_fs_check: Instant,
-    pub(crate) floating_pill_edge_tucked: bool,
-    pub(crate) floating_pill_last_hover: Instant,
-    /// 交给浮动卡片 `ViewportBuilder` 的位置。窗口存活期间保持不变：
-    /// egui 会把任何变化变成 `OuterPosition` 命令，
-    /// 那会和系统拖动、贴边移动打架，让卡片闪烁。
-    pub(crate) floating_pill_spawn_pos: Option<Pos2>,
-    /// 随速度变化的指示灯状态：平滑后的活跃度（0 到 1）、呼吸和波纹相位，
-    /// 以及上次推进的时间戳。
-    pub(crate) floating_pill_led_k: f32,
-    pub(crate) floating_pill_led_phase: f64,
-    pub(crate) floating_pill_led_last: f64,
-    /// 品牌闪电图标从镂空到实心的过渡（`0.0` 为空闲线框，`1.0` 为实心）。
-    pub(crate) brand_logo_fill_t: f32,
-    pub(crate) brand_logo_pulse: f32,
-    pub(crate) brand_logo_last_state: ConnState,
-    pub(crate) brand_logo_last_time: f64,
+    pub(crate) tray_popover: views::tray_popover::TrayPopoverState,
+    pub(crate) floating_pill: views::floating_pill::FloatingPillState,
+    pub(crate) brand_logo: BrandLogoAnim,
     /// 基于 GitHub Releases 的自动更新。
     pub(crate) updater: updater::Updater,
     /// 已经提示过的版本，这样「有新版本」的提示只出现一次。
@@ -353,8 +337,7 @@ impl GameAccelApp {
             event_rx,
             event_tx,
             logs: Vec::new(),
-            log_filter: LogFilter::All,
-            log_search: String::new(),
+            logs_ui: views::logs::LogsUiState::default(),
             is_admin,
             auto_launch_busy: false,
             #[cfg(target_os = "macos")]
@@ -370,41 +353,14 @@ impl GameAccelApp {
             telemetry: TelemetrySeries::new(),
             chart_mode: ChartMode::Traffic,
             probes: HashMap::new(),
-            node_editor: None,
-            import_panel_open: false,
-            import_text: String::new(),
-            sub_panel_open: false,
-            sub_url_input: String::new(),
-            sub_loading: false,
-            sub_delete_confirm: None,
+            nodes_ui: views::nodes::NodesUiState::default(),
             tray,
             single_instance: Some(instance_guard),
             window_hidden_to_tray: false,
             main_window_visible: true,
-            tray_popover_open: false,
-            tray_popover_pos: Pos2::new(800.0, 300.0),
-            tray_popover_stage: tray::PopupStage::Closed,
-            tray_popover_ever_focused: false,
-            tray_popover_search: String::new(),
-            floating_pill_pos_dirty: None,
-            floating_pill_raise_frames: 0,
-            floating_menu_open: false,
-            floating_menu_pos: Pos2::new(600.0, 200.0),
-            floating_menu_phys_pos: None,
-            floating_menu_stage: tray::PopupStage::Closed,
-            floating_menu_ever_focused: false,
-            floating_pill_fs_hidden: false,
-            floating_pill_last_fs_check: Instant::now(),
-            floating_pill_edge_tucked: false,
-            floating_pill_last_hover: Instant::now(),
-            floating_pill_spawn_pos: None,
-            floating_pill_led_k: 0.0,
-            floating_pill_led_phase: 0.0,
-            floating_pill_led_last: 0.0,
-            brand_logo_fill_t: 0.0,
-            brand_logo_pulse: 0.0,
-            brand_logo_last_state: ConnState::Disconnected,
-            brand_logo_last_time: 0.0,
+            tray_popover: views::tray_popover::TrayPopoverState::default(),
+            floating_pill: views::floating_pill::FloatingPillState::default(),
+            brand_logo: BrandLogoAnim::default(),
             updater: updater::Updater::default(),
             update_notified: None,
             tun_admin_prompt: None,
@@ -484,21 +440,21 @@ impl GameAccelApp {
 
     fn step_brand_logo_anim(&mut self, ctx: &egui::Context, visible: bool) {
         let now = ctx.input(|i| i.time);
-        let dt = if self.brand_logo_last_time > 0.0 {
-            (now - self.brand_logo_last_time).clamp(0.0, 0.05) as f32
+        let dt = if self.brand_logo.last_time > 0.0 {
+            (now - self.brand_logo.last_time).clamp(0.0, 0.05) as f32
         } else {
             0.016
         };
-        self.brand_logo_last_time = now;
+        self.brand_logo.last_time = now;
 
-        if self.state != self.brand_logo_last_state {
+        if self.state != self.brand_logo.last_state {
             if let Some(tray) = self.tray.as_mut() {
                 tray.set_conn_state(self.state);
             }
             if self.state == ConnState::Connected && visible {
-                self.brand_logo_pulse = 1.0;
+                self.brand_logo.pulse = 1.0;
             }
-            self.brand_logo_last_state = self.state;
+            self.brand_logo.last_state = self.state;
         }
 
         let target_fill = match self.state {
@@ -508,27 +464,27 @@ impl GameAccelApp {
         };
 
         if !visible {
-            self.brand_logo_fill_t = if self.state == ConnState::Connected {
+            self.brand_logo.fill_t = if self.state == ConnState::Connected {
                 1.0
             } else {
                 0.0
             };
-            self.brand_logo_pulse = 0.0;
+            self.brand_logo.pulse = 0.0;
             return;
         }
 
         let lerp_k = (dt * 11.0).min(1.0);
-        self.brand_logo_fill_t += (target_fill - self.brand_logo_fill_t) * lerp_k;
+        self.brand_logo.fill_t += (target_fill - self.brand_logo.fill_t) * lerp_k;
         if self.state != ConnState::Connecting
-            && (target_fill - self.brand_logo_fill_t).abs() < 0.003
+            && (target_fill - self.brand_logo.fill_t).abs() < 0.003
         {
-            self.brand_logo_fill_t = target_fill;
+            self.brand_logo.fill_t = target_fill;
         }
-        self.brand_logo_pulse = (self.brand_logo_pulse - dt * 2.4).max(0.0);
+        self.brand_logo.pulse = (self.brand_logo.pulse - dt * 2.4).max(0.0);
 
         let animating = self.state == ConnState::Connecting
-            || (target_fill - self.brand_logo_fill_t).abs() > 0.002
-            || self.brand_logo_pulse > 0.002;
+            || (target_fill - self.brand_logo.fill_t).abs() > 0.002
+            || self.brand_logo.pulse > 0.002;
         if animating {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -708,10 +664,14 @@ impl eframe::App for GameAccelApp {
         }
         let pill_animating = !cfg!(target_os = "macos")
             && self.cfg.show_floating_pill
-            && !self.floating_pill_fs_hidden
+            && !self.floating_pill.fs_hidden
             && self.state != ConnState::Disconnected
             && self.cfg.floating_pill_light != PillLightStyle::Off;
-        if is_background && !self.tray_popover_open && !self.floating_menu_open && !pill_animating {
+        if is_background
+            && !self.tray_popover.open
+            && !self.floating_pill.menu_open
+            && !pill_animating
+        {
             std::thread::sleep(Duration::from_millis(24));
         }
 
@@ -722,7 +682,7 @@ impl eframe::App for GameAccelApp {
         // 发到这个视口的一次按下落在主窗口上，不是弹层。
         // AppKit 会在那次点击时收起原生状态栏菜单；这些自定义视口不会。
         #[cfg(target_os = "macos")]
-        if (self.tray_popover_open || self.floating_menu_open)
+        if (self.tray_popover.open || self.floating_pill.menu_open)
             && ctx.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed())
         {
             self.close_tray_popover();
@@ -739,7 +699,7 @@ impl eframe::App for GameAccelApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             tray::hide_window_to_tray();
             if self.cfg.show_floating_pill {
-                self.floating_pill_raise_frames = 8;
+                self.floating_pill.raise_frames = 8;
             }
         }
 
@@ -764,12 +724,12 @@ impl eframe::App for GameAccelApp {
             || resident_busy
             || updater_busy
             || self.auto_launch_busy
-            || self.sub_loading
+            || self.nodes_ui.sub_loading
             || self.toast.is_some()
-            || self.tray_popover_open
-            || self.floating_menu_open
+            || self.tray_popover.open
+            || self.floating_pill.menu_open
             || (!cfg!(target_os = "macos") && self.cfg.show_floating_pill)
-            || self.floating_pill_pos_dirty.is_some()
+            || self.floating_pill.pos_dirty.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else if let Some(delay) = self
@@ -796,7 +756,7 @@ impl eframe::App for GameAccelApp {
         });
         let main_visible = !(is_minimized || main_offscreen);
         self.main_window_visible = main_visible;
-        self.step_brand_logo_anim(ctx, main_visible || self.tray_popover_open);
+        self.step_brand_logo_anim(ctx, main_visible || self.tray_popover.open);
         if main_visible {
             // 无边框圆角窗口容器，只有一条清晰的 1 像素外框（不画双线）
             egui::CentralPanel::default()

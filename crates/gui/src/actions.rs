@@ -530,7 +530,7 @@ impl GameAccelApp {
             return;
         }
         let proxy_url = is_connected.then(|| local_proxy_url(&self.cfg.listen_addr));
-        self.sub_loading = true;
+        self.nodes_ui.sub_loading = true;
         let ev_tx = self.event_tx.clone();
         self.rt.spawn(async move {
             let res: Result<Vec<NodeProfile>, String> = async {

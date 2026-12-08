@@ -5,6 +5,20 @@ use crate::widgets::{
 use crate::{GameAccelApp, LogFilter};
 use eframe::egui::{self, Align, FontId, Layout, ScrollArea};
 
+pub(crate) struct LogsUiState {
+    pub(crate) filter: LogFilter,
+    pub(crate) search: String,
+}
+
+impl Default for LogsUiState {
+    fn default() -> Self {
+        Self {
+            filter: LogFilter::All,
+            search: String::new(),
+        }
+    }
+}
+
 impl GameAccelApp {
     pub(super) fn render_logs(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
         aligned_row(ui, 28.0, |ui| {
@@ -14,19 +28,19 @@ impl GameAccelApp {
                 (LogFilter::Success, "连接"),
                 (LogFilter::Error, "异常"),
             ] {
-                let active = self.log_filter == f;
+                let active = self.logs_ui.filter == f;
                 let clicked = if active {
                     accent_chip_btn(ui, lbl, p, true).clicked()
                 } else {
                     chip_btn(ui, lbl, p, false).clicked()
                 };
                 if clicked {
-                    self.log_filter = f;
+                    self.logs_ui.filter = f;
                 }
             }
 
             let search_w = (ui.available_width() - 160.0).clamp(140.0, 280.0);
-            styled_search_input(ui, &mut self.log_search, "搜索日志…", search_w, p);
+            styled_search_input(ui, &mut self.logs_ui.search, "搜索日志…", search_w, p);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -46,7 +60,7 @@ impl GameAccelApp {
             ui.set_width(ui.available_width());
             let avail_h = (ui.available_height() - 4.0).max(240.0);
             ui.set_min_height(avail_h);
-            let q = self.log_search.trim().to_lowercase();
+            let q = self.logs_ui.search.trim().to_lowercase();
             let filtered: Vec<(&String, bool, bool)> = self
                 .logs
                 .iter()
@@ -55,7 +69,7 @@ impl GameAccelApp {
                         line.contains("异常") || line.contains("失败") || line.contains("无效");
                     let is_ok =
                         line.contains("成功") || line.contains("已开启") || line.contains("已启动");
-                    let pass_level = match self.log_filter {
+                    let pass_level = match self.logs_ui.filter {
                         LogFilter::All => true,
                         LogFilter::Success => is_ok,
                         LogFilter::Error => is_err,

@@ -1,8 +1,8 @@
 pub(crate) mod custom_rules;
 mod dashboard;
 pub(crate) mod floating_pill;
-mod logs;
-mod nodes;
+pub(crate) mod logs;
+pub(crate) mod nodes;
 mod settings;
 pub(crate) mod tray_popover;
 
@@ -34,7 +34,7 @@ impl GameAccelApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         if brand_resp.clicked() {
-            self.brand_logo_pulse = 1.0;
+            self.brand_logo.pulse = 1.0;
             ctx.request_repaint();
         }
         let hover_t = ctx.animate_bool_responsive(brand_resp.id, brand_resp.hovered());
@@ -44,8 +44,8 @@ impl GameAccelApp {
             logo_rect,
             p,
             icons::BrandLogoVisual {
-                fill_t: self.brand_logo_fill_t,
-                pulse: self.brand_logo_pulse,
+                fill_t: self.brand_logo.fill_t,
+                pulse: self.brand_logo.pulse,
                 hover: hover_t,
             },
         );

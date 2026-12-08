@@ -50,25 +50,45 @@ enum PopoverAction {
 const TRAY_POPOVER_TITLE: &str = "GameAccel 托盘面板";
 const TRAY_POPOVER_RADIUS: f32 = 8.0;
 
+pub(crate) struct TrayPopoverState {
+    pub(crate) open: bool,
+    pub(crate) pos: Pos2,
+    pub(crate) stage: PopupStage,
+    pub(crate) ever_focused: bool,
+    pub(crate) search: String,
+}
+
+impl Default for TrayPopoverState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            pos: Pos2::new(800.0, 300.0),
+            stage: PopupStage::Closed,
+            ever_focused: false,
+            search: String::new(),
+        }
+    }
+}
+
 impl GameAccelApp {
     pub(crate) fn close_tray_popover(&mut self) {
-        if self.tray_popover_open {
+        if self.tray_popover.open {
             hide_popup_window(TRAY_POPOVER_TITLE);
         }
-        self.tray_popover_open = false;
-        self.tray_popover_stage = PopupStage::Closed;
-        self.tray_popover_ever_focused = false;
+        self.tray_popover.open = false;
+        self.tray_popover.stage = PopupStage::Closed;
+        self.tray_popover.ever_focused = false;
     }
 
     pub(crate) fn render_tray_popover(&mut self, ctx: &egui::Context, p: ThemePalette) {
-        if !self.tray_popover_open {
+        if !self.tray_popover.open {
             return;
         }
 
         let pop_h = desired_popover_height(&self.cfg);
         let mut close_popover = false;
         let mut actions: Vec<PopoverAction> = Vec::new();
-        let pop_pos = self.tray_popover_pos;
+        let pop_pos = self.tray_popover.pos;
 
         let viewport = egui::ViewportBuilder::default()
             .with_title(TRAY_POPOVER_TITLE)
@@ -99,49 +119,49 @@ impl GameAccelApp {
                 };
 
                 let focused = vctx.input(|i| i.viewport().focused);
-                match self.tray_popover_stage {
+                match self.tray_popover.stage {
                     PopupStage::Closed => {}
                     PopupStage::HiddenSetup => {
                         prepare_popup_window(TRAY_POPOVER_TITLE, prect);
-                        self.tray_popover_stage = PopupStage::HiddenPaint;
+                        self.tray_popover.stage = PopupStage::HiddenPaint;
                         vctx.request_repaint();
                         ctx.request_repaint();
                     }
                     PopupStage::HiddenPaint => {
-                        self.tray_popover_stage = PopupStage::Reveal;
+                        self.tray_popover.stage = PopupStage::Reveal;
                         vctx.request_repaint();
                         ctx.request_repaint();
                     }
                     PopupStage::Reveal => {
                         reveal_popup_window(TRAY_POPOVER_TITLE, prect, vctx, pop_pos);
-                        self.tray_popover_stage = PopupStage::VisibleWaitRelease;
+                        self.tray_popover.stage = PopupStage::VisibleWaitRelease;
                         vctx.request_repaint();
                         ctx.request_repaint();
                     }
                     PopupStage::VisibleWaitRelease => {
                         if focused == Some(true) {
-                            self.tray_popover_ever_focused = true;
-                        } else if self.tray_popover_ever_focused && focused == Some(false) {
+                            self.tray_popover.ever_focused = true;
+                        } else if self.tray_popover.ever_focused && focused == Some(false) {
                             close_popover = true;
                         }
                         if !any_mouse_button_down() {
-                            self.tray_popover_stage = PopupStage::VisibleArmed;
+                            self.tray_popover.stage = PopupStage::VisibleArmed;
                         } else {
                             vctx.request_repaint_after(Duration::from_millis(16));
                         }
                     }
                     PopupStage::VisibleArmed => {
                         if focused == Some(true) {
-                            self.tray_popover_ever_focused = true;
-                        } else if self.tray_popover_ever_focused && focused == Some(false) {
+                            self.tray_popover.ever_focused = true;
+                        } else if self.tray_popover.ever_focused && focused == Some(false) {
                             close_popover = true;
                         }
                         if is_popup_dismissed(
                             TRAY_POPOVER_TITLE,
-                            &mut self.tray_popover_ever_focused,
+                            &mut self.tray_popover.ever_focused,
                         ) {
                             close_popover = true;
-                        } else if !self.tray_popover_ever_focused {
+                        } else if !self.tray_popover.ever_focused {
                             vctx.request_repaint_after(Duration::from_millis(50));
                         }
                     }
@@ -169,7 +189,7 @@ impl GameAccelApp {
                             let (logo_rect, logo_resp) =
                                 ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                             if logo_resp.clicked() {
-                                self.brand_logo_pulse = 1.0;
+                                self.brand_logo.pulse = 1.0;
                                 vctx.request_repaint();
                             }
                             let logo_hover =
@@ -179,8 +199,8 @@ impl GameAccelApp {
                                 logo_rect,
                                 p,
                                 icons::BrandLogoVisual {
-                                    fill_t: self.brand_logo_fill_t,
-                                    pulse: self.brand_logo_pulse,
+                                    fill_t: self.brand_logo.fill_t,
+                                    pulse: self.brand_logo.pulse,
                                     hover: logo_hover,
                                 },
                             );
@@ -559,7 +579,7 @@ impl GameAccelApp {
                         if node_count > 5 {
                             styled_input_exact(
                                 ui,
-                                &mut self.tray_popover_search,
+                                &mut self.tray_popover.search,
                                 "筛选节点…",
                                 Vec2::new(ui.available_width(), 28.0),
                                 FONT_SM,
@@ -574,7 +594,7 @@ impl GameAccelApp {
                             1..=5 => node_count as f32 * 30.0 + (node_count - 1) as f32 * 5.0,
                             _ => 145.0,
                         };
-                        let filter_q = self.tray_popover_search.trim().to_lowercase();
+                        let filter_q = self.tray_popover.search.trim().to_lowercase();
                         let active_id = self.cfg.active_node_id.clone();
 
                         ui.allocate_ui_with_layout(

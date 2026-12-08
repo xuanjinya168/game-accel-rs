@@ -291,7 +291,7 @@ impl GameAccelApp {
 
         if jump_to_nodes {
             self.active_tab = NavTab::Nodes;
-            self.import_panel_open = true;
+            self.nodes_ui.import_panel_open = true;
         }
         if open_rules_modal {
             self.open_custom_rules_modal();
@@ -299,7 +299,7 @@ impl GameAccelApp {
         if toggle_clicked {
             if !has_nodes && self.state == ConnState::Disconnected {
                 self.active_tab = NavTab::Nodes;
-                self.import_panel_open = true;
+                self.nodes_ui.import_panel_open = true;
                 self.show_toast("请先导入节点链接或新建节点");
             } else {
                 match self.state {
@@ -1249,7 +1249,7 @@ impl GameAccelApp {
         }
         if open_import {
             self.active_tab = NavTab::Nodes;
-            self.import_panel_open = true;
+            self.nodes_ui.import_panel_open = true;
         }
     }
 }

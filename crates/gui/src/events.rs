@@ -203,7 +203,7 @@ impl GameAccelApp {
                         self.close_tray_popover();
                         crate::tray::wake_window(ctx);
                         if self.cfg.show_floating_pill {
-                            self.floating_pill_raise_frames = 8;
+                            self.floating_pill.raise_frames = 8;
                         }
                     }
                     TrayCmd::ToggleConnect => match self.state {
@@ -212,14 +212,14 @@ impl GameAccelApp {
                     },
                     #[cfg(not(target_os = "macos"))]
                     TrayCmd::TogglePopover(px, py) => {
-                        if self.tray_popover_open {
+                        if self.tray_popover.open {
                             self.close_tray_popover();
                         } else {
                             let ppp = ctx.pixels_per_point().max(1.0);
                             let monitor_size = ctx.input(|i| i.viewport().monitor_size);
                             let pop_h =
                                 crate::views::tray_popover::desired_popover_height(&self.cfg);
-                            self.tray_popover_pos = crate::tray::clamp_popover_position(
+                            self.tray_popover.pos = crate::tray::clamp_popover_position(
                                 px,
                                 py,
                                 crate::views::tray_popover::TRAY_POPOVER_W,
@@ -227,10 +227,10 @@ impl GameAccelApp {
                                 ppp,
                                 monitor_size,
                             );
-                            self.tray_popover_stage = crate::tray::PopupStage::HiddenSetup;
-                            self.tray_popover_ever_focused = false;
-                            self.tray_popover_search.clear();
-                            self.tray_popover_open = true;
+                            self.tray_popover.stage = crate::tray::PopupStage::HiddenSetup;
+                            self.tray_popover.ever_focused = false;
+                            self.tray_popover.search.clear();
+                            self.tray_popover.open = true;
                         }
                     }
                     TrayCmd::SwitchProxyMode(mode) => {
@@ -256,7 +256,7 @@ impl GameAccelApp {
                     self.close_tray_popover();
                     crate::tray::wake_window(ctx);
                     if self.cfg.show_floating_pill {
-                        self.floating_pill_raise_frames = 8;
+                        self.floating_pill.raise_frames = 8;
                     }
                     if auto_connect && self.state == ConnState::Disconnected {
                         self.start_connect();
@@ -293,7 +293,7 @@ impl GameAccelApp {
                     }
                 },
                 AsyncEvent::SubFetched { url, result } => {
-                    self.sub_loading = false;
+                    self.nodes_ui.sub_loading = false;
                     match result {
                         Ok(nodes) => {
                             let total = nodes.len();

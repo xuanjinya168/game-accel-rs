@@ -46,10 +46,56 @@ fn led_activity(bytes_per_sec: f64) -> f32 {
     }
 }
 
+/// 桌面浮动网速胶囊及其右键菜单的运行时状态。
+pub(crate) struct FloatingPillState {
+    pub(crate) pos_dirty: Option<Instant>,
+    pub(crate) raise_frames: u8,
+    pub(crate) menu_open: bool,
+    pub(crate) menu_pos: Pos2,
+    pub(crate) menu_phys_pos: Option<[i32; 2]>,
+    pub(crate) menu_stage: PopupStage,
+    pub(crate) menu_ever_focused: bool,
+    pub(crate) fs_hidden: bool,
+    pub(crate) last_fs_check: Instant,
+    pub(crate) edge_tucked: bool,
+    pub(crate) last_hover: Instant,
+    /// 交给浮动卡片 `ViewportBuilder` 的位置。窗口存活期间保持不变：
+    /// egui 会把任何变化变成 `OuterPosition` 命令，
+    /// 那会和系统拖动、贴边移动打架，让卡片闪烁。
+    pub(crate) spawn_pos: Option<Pos2>,
+    /// 随速度变化的指示灯状态：平滑后的活跃度（0 到 1）、呼吸和波纹相位，
+    /// 以及上次推进的时间戳。
+    pub(crate) led_k: f32,
+    pub(crate) led_phase: f64,
+    pub(crate) led_last: f64,
+}
+
+impl Default for FloatingPillState {
+    fn default() -> Self {
+        Self {
+            pos_dirty: None,
+            raise_frames: 0,
+            menu_open: false,
+            menu_pos: Pos2::new(600.0, 200.0),
+            menu_phys_pos: None,
+            menu_stage: PopupStage::Closed,
+            menu_ever_focused: false,
+            fs_hidden: false,
+            last_fs_check: Instant::now(),
+            edge_tucked: false,
+            last_hover: Instant::now(),
+            spawn_pos: None,
+            led_k: 0.0,
+            led_phase: 0.0,
+            led_last: 0.0,
+        }
+    }
+}
+
 impl GameAccelApp {
     /// 指示灯重绘间隔：呼吸很快时提到大约 30 帧每秒，保持平滑。
     pub(crate) fn pill_anim_interval(&self) -> Duration {
-        if self.floating_pill_led_k > 0.5 {
+        if self.floating_pill.led_k > 0.5 {
             Duration::from_millis(33)
         } else {
             PILL_ANIM_INTERVAL
@@ -74,13 +120,13 @@ const FLOATING_MENU_TITLE: &str = "GameAccel 悬浮窗菜单";
 
 impl GameAccelApp {
     pub(crate) fn close_floating_menu(&mut self) {
-        if self.floating_menu_open {
+        if self.floating_pill.menu_open {
             hide_popup_window(FLOATING_MENU_TITLE);
         }
-        self.floating_menu_open = false;
-        self.floating_menu_phys_pos = None;
-        self.floating_menu_stage = PopupStage::Closed;
-        self.floating_menu_ever_focused = false;
+        self.floating_pill.menu_open = false;
+        self.floating_pill.menu_phys_pos = None;
+        self.floating_pill.menu_stage = PopupStage::Closed;
+        self.floating_pill.menu_ever_focused = false;
     }
 
     pub(crate) fn render_floating_pill(&mut self, ctx: &egui::Context, p: ThemePalette) {
@@ -88,30 +134,30 @@ impl GameAccelApp {
         // 而不是桌面上的浮动小部件。
         if cfg!(target_os = "macos") || !self.cfg.show_floating_pill {
             self.close_floating_menu();
-            self.floating_pill_fs_hidden = false;
-            self.floating_pill_edge_tucked = false;
-            self.floating_pill_spawn_pos = None;
+            self.floating_pill.fs_hidden = false;
+            self.floating_pill.edge_tucked = false;
+            self.floating_pill.spawn_pos = None;
             set_taskbar_guard(false);
             return;
         }
 
         // 开启时每 500 毫秒查一次全屏状态
         if self.cfg.floating_pill_hide_fullscreen {
-            if self.floating_pill_last_fs_check.elapsed() >= Duration::from_millis(500) {
-                self.floating_pill_last_fs_check = Instant::now();
+            if self.floating_pill.last_fs_check.elapsed() >= Duration::from_millis(500) {
+                self.floating_pill.last_fs_check = Instant::now();
                 let fs = is_another_app_fullscreen();
-                if fs != self.floating_pill_fs_hidden {
-                    self.floating_pill_fs_hidden = fs;
+                if fs != self.floating_pill.fs_hidden {
+                    self.floating_pill.fs_hidden = fs;
                     if fs {
                         self.close_floating_menu();
                     } else {
-                        self.floating_pill_raise_frames = 6;
+                        self.floating_pill.raise_frames = 6;
                     }
                 }
             }
-        } else if self.floating_pill_fs_hidden {
-            self.floating_pill_fs_hidden = false;
-            self.floating_pill_raise_frames = 6;
+        } else if self.floating_pill.fs_hidden {
+            self.floating_pill.fs_hidden = false;
+            self.floating_pill.raise_frames = 6;
         }
 
         let ppp = ctx.pixels_per_point().max(1.0);
@@ -123,7 +169,7 @@ impl GameAccelApp {
         };
         // 只在窗口（重新）创建时用；之后必须保持不变。
         let saved_pos = self.cfg.floating_pill_pos;
-        let init_pos = *self.floating_pill_spawn_pos.get_or_insert_with(|| {
+        let init_pos = *self.floating_pill.spawn_pos.get_or_insert_with(|| {
             saved_pos
                 .map(|[x, y]| Pos2::new(x, y))
                 .unwrap_or_else(|| default_card_pos(ppp, card_w))
@@ -134,27 +180,27 @@ impl GameAccelApp {
         // 随速度变化的呼吸灯。用 `dt * rate` 推进相位，而不是算 `sin(t * rate)`，
         // 这样速率变化时指示灯会平滑加快或放慢，不会跳。
         let (activity, phase) = if light_animated {
-            let dt = (now_secs - self.floating_pill_led_last).clamp(0.0, 0.25);
-            self.floating_pill_led_last = now_secs;
+            let dt = (now_secs - self.floating_pill.led_last).clamp(0.0, 0.25);
+            self.floating_pill.led_last = now_secs;
             let target_k = led_activity(self.telemetry.tx_speed_bps + self.telemetry.rx_speed_bps);
             // 大约 0.6 秒缓动活跃度，这样 1 秒一次的速度采样不会让速率台阶式跳变。
             let ease = 1.0 - (-dt / 0.6).exp();
-            self.floating_pill_led_k += (target_k - self.floating_pill_led_k) * ease as f32;
-            let activity = self.floating_pill_led_k;
+            self.floating_pill.led_k += (target_k - self.floating_pill.led_k) * ease as f32;
+            let activity = self.floating_pill.led_k;
             let period = if self.state == ConnState::Connecting {
                 1.15
             } else {
                 3.0 - 1.5 * f64::from(activity)
             };
-            self.floating_pill_led_phase = (self.floating_pill_led_phase + dt / period).fract();
-            (activity, self.floating_pill_led_phase as f32)
+            self.floating_pill.led_phase = (self.floating_pill.led_phase + dt / period).fract();
+            (activity, self.floating_pill.led_phase as f32)
         } else {
-            self.floating_pill_led_last = now_secs;
+            self.floating_pill.led_last = now_secs;
             (0.0, 0.0)
         };
         let anim_interval = self.pill_anim_interval();
-        let force_raise = if self.floating_pill_raise_frames > 0 {
-            self.floating_pill_raise_frames -= 1;
+        let force_raise = if self.floating_pill.raise_frames > 0 {
+            self.floating_pill.raise_frames -= 1;
             ctx.request_repaint_after(Duration::from_millis(33));
             true
         } else {
@@ -169,8 +215,8 @@ impl GameAccelApp {
 
         let always_on_top = self.cfg.floating_pill_always_on_top;
         let locked = self.cfg.floating_pill_locked;
-        let fs_hidden = self.floating_pill_fs_hidden;
-        let own_popup_open = self.floating_menu_open || self.tray_popover_open;
+        let fs_hidden = self.floating_pill.fs_hidden;
+        let own_popup_open = self.floating_pill.menu_open || self.tray_popover.open;
 
         let viewport = egui::ViewportBuilder::default()
             .with_title(FLOATING_CARD_TITLE)
@@ -347,8 +393,8 @@ impl GameAccelApp {
         );
 
         // 贴边自动隐藏（停靠并收进屏幕左、右或上边缘）
-        if is_hovered || is_dragging || self.floating_menu_open {
-            self.floating_pill_last_hover = Instant::now();
+        if is_hovered || is_dragging || self.floating_pill.menu_open {
+            self.floating_pill.last_hover = Instant::now();
         }
         // 这一帧是我们自己挪的窗口时置上：`latest_outer_pos` 是移动之前采样的，
         // 已经过期（例如还是收进去的位置），所以不要把它存下来。
@@ -357,32 +403,32 @@ impl GameAccelApp {
             if cfg!(target_os = "windows") && self.cfg.floating_pill_edge_hide {
                 let want_tuck = !is_hovered
                     && !is_dragging
-                    && !self.floating_menu_open
-                    && self.floating_pill_last_hover.elapsed() >= Duration::from_millis(420);
-                if want_tuck && !self.floating_pill_edge_tucked {
+                    && !self.floating_pill.menu_open
+                    && self.floating_pill.last_hover.elapsed() >= Duration::from_millis(420);
+                if want_tuck && !self.floating_pill.edge_tucked {
                     if let Some([tx, ty]) = compute_tucked_pos(ppp, card_w) {
                         move_floating_card_physical(ppp, card_w, tx, ty);
-                        self.floating_pill_edge_tucked = true;
+                        self.floating_pill.edge_tucked = true;
                         moved_this_frame = true;
                     }
-                } else if !want_tuck && self.floating_pill_edge_tucked {
+                } else if !want_tuck && self.floating_pill.edge_tucked {
                     if let Some([ux, uy]) = compute_untucked_pos(ppp, card_w) {
                         move_floating_card_physical(ppp, card_w, ux, uy);
                     }
-                    self.floating_pill_edge_tucked = false;
+                    self.floating_pill.edge_tucked = false;
                     moved_this_frame = true;
                 }
-            } else if self.floating_pill_edge_tucked {
+            } else if self.floating_pill.edge_tucked {
                 if let Some([ux, uy]) = compute_untucked_pos(ppp, card_w) {
                     move_floating_card_physical(ppp, card_w, ux, uy);
                 }
-                self.floating_pill_edge_tucked = false;
+                self.floating_pill.edge_tucked = false;
                 moved_this_frame = true;
             }
         }
 
         // 防抖的位置持久化（贴边收起时跳过，停靠锚点保持干净）
-        if !self.floating_pill_edge_tucked
+        if !self.floating_pill.edge_tucked
             && !moved_this_frame
             && let Some([nx, ny]) = latest_outer_pos
             && nx > -4000.0
@@ -394,37 +440,37 @@ impl GameAccelApp {
             };
             if moved {
                 self.cfg.floating_pill_pos = Some([nx, ny]);
-                self.floating_pill_pos_dirty = Some(Instant::now());
+                self.floating_pill.pos_dirty = Some(Instant::now());
             }
         }
-        if let Some(ts) = self.floating_pill_pos_dirty
+        if let Some(ts) = self.floating_pill.pos_dirty
             && ts.elapsed() >= Duration::from_millis(450)
         {
-            self.floating_pill_pos_dirty = None;
+            self.floating_pill.pos_dirty = None;
             save_config(&self.cfg);
         }
 
         if open_main {
             self.window_hidden_to_tray = false;
             wake_window(ctx);
-            self.floating_pill_raise_frames = 8;
+            self.floating_pill.raise_frames = 8;
         }
 
         if let Some((card_vppp, card_outer)) = open_menu {
             let (logical_pos, phys_pos) = compute_card_menu_pos(card_vppp, card_w, card_outer);
-            self.floating_menu_pos = logical_pos;
-            self.floating_menu_phys_pos = phys_pos;
-            self.floating_menu_ever_focused = false;
-            if self.floating_menu_open
+            self.floating_pill.menu_pos = logical_pos;
+            self.floating_pill.menu_phys_pos = phys_pos;
+            self.floating_pill.menu_ever_focused = false;
+            if self.floating_pill.menu_open
                 && matches!(
-                    self.floating_menu_stage,
+                    self.floating_pill.menu_stage,
                     PopupStage::VisibleWaitRelease | PopupStage::VisibleArmed
                 )
             {
-                self.floating_menu_stage = PopupStage::Reveal;
+                self.floating_pill.menu_stage = PopupStage::Reveal;
             } else {
-                self.floating_menu_stage = PopupStage::HiddenSetup;
-                self.floating_menu_open = true;
+                self.floating_pill.menu_stage = PopupStage::HiddenSetup;
+                self.floating_pill.menu_open = true;
             }
             ctx.request_repaint();
         }
@@ -433,7 +479,7 @@ impl GameAccelApp {
     }
 
     fn render_floating_card_menu(&mut self, ctx: &egui::Context, p: ThemePalette) {
-        if !self.floating_menu_open {
+        if !self.floating_pill.menu_open {
             return;
         }
 
@@ -451,8 +497,8 @@ impl GameAccelApp {
             ConnState::Connecting => "取消连接",
             ConnState::Connected => "断开加速",
         };
-        let menu_pos = self.floating_menu_pos;
-        let menu_phys = self.floating_menu_phys_pos;
+        let menu_pos = self.floating_pill.menu_pos;
+        let menu_phys = self.floating_pill.menu_phys_pos;
 
         let menu_viewport = egui::ViewportBuilder::default()
             .with_title(FLOATING_MENU_TITLE)
@@ -487,49 +533,49 @@ impl GameAccelApp {
                 };
 
                 let focused = vctx.input(|i| i.viewport().focused);
-                match self.floating_menu_stage {
+                match self.floating_pill.menu_stage {
                     PopupStage::Closed => {}
                     PopupStage::HiddenSetup => {
                         prepare_popup_window(FLOATING_MENU_TITLE, mrect);
-                        self.floating_menu_stage = PopupStage::HiddenPaint;
+                        self.floating_pill.menu_stage = PopupStage::HiddenPaint;
                         vctx.request_repaint();
                         ctx.request_repaint();
                     }
                     PopupStage::HiddenPaint => {
-                        self.floating_menu_stage = PopupStage::Reveal;
+                        self.floating_pill.menu_stage = PopupStage::Reveal;
                         vctx.request_repaint();
                         ctx.request_repaint();
                     }
                     PopupStage::Reveal => {
                         reveal_popup_window(FLOATING_MENU_TITLE, mrect, vctx, menu_pos);
-                        self.floating_menu_stage = PopupStage::VisibleWaitRelease;
+                        self.floating_pill.menu_stage = PopupStage::VisibleWaitRelease;
                         vctx.request_repaint();
                         ctx.request_repaint();
                     }
                     PopupStage::VisibleWaitRelease => {
                         if focused == Some(true) {
-                            self.floating_menu_ever_focused = true;
-                        } else if self.floating_menu_ever_focused && focused == Some(false) {
+                            self.floating_pill.menu_ever_focused = true;
+                        } else if self.floating_pill.menu_ever_focused && focused == Some(false) {
                             close_menu = true;
                         }
                         if !any_mouse_button_down() {
-                            self.floating_menu_stage = PopupStage::VisibleArmed;
+                            self.floating_pill.menu_stage = PopupStage::VisibleArmed;
                         } else {
                             vctx.request_repaint_after(Duration::from_millis(16));
                         }
                     }
                     PopupStage::VisibleArmed => {
                         if focused == Some(true) {
-                            self.floating_menu_ever_focused = true;
-                        } else if self.floating_menu_ever_focused && focused == Some(false) {
+                            self.floating_pill.menu_ever_focused = true;
+                        } else if self.floating_pill.menu_ever_focused && focused == Some(false) {
                             close_menu = true;
                         }
                         if is_popup_dismissed(
                             FLOATING_MENU_TITLE,
-                            &mut self.floating_menu_ever_focused,
+                            &mut self.floating_pill.menu_ever_focused,
                         ) {
                             close_menu = true;
-                        } else if !self.floating_menu_ever_focused {
+                        } else if !self.floating_pill.menu_ever_focused {
                             vctx.request_repaint_after(Duration::from_millis(50));
                         }
                     }
@@ -614,14 +660,14 @@ impl GameAccelApp {
                 CardMenuAction::ToggleTopmost => {
                     self.cfg.floating_pill_always_on_top = !self.cfg.floating_pill_always_on_top;
                     save_config(&self.cfg);
-                    self.floating_pill_raise_frames = 4;
+                    self.floating_pill.raise_frames = 4;
                 }
                 #[cfg(not(target_os = "macos"))]
                 CardMenuAction::ToggleFullscreenHide => {
                     self.cfg.floating_pill_hide_fullscreen =
                         !self.cfg.floating_pill_hide_fullscreen;
                     if !self.cfg.floating_pill_hide_fullscreen {
-                        self.floating_pill_fs_hidden = false;
+                        self.floating_pill.fs_hidden = false;
                     }
                     save_config(&self.cfg);
                 }
@@ -642,12 +688,12 @@ impl GameAccelApp {
                     self.active_tab = NavTab::Dashboard;
                     self.window_hidden_to_tray = false;
                     wake_window(ctx);
-                    self.floating_pill_raise_frames = 8;
+                    self.floating_pill.raise_frames = 8;
                 }
                 CardMenuAction::CloseCard => {
                     self.cfg.show_floating_pill = false;
-                    self.floating_pill_pos_dirty = None;
-                    self.floating_pill_edge_tucked = false;
+                    self.floating_pill.pos_dirty = None;
+                    self.floating_pill.edge_tucked = false;
                     save_config(&self.cfg);
                     self.show_toast("已隐藏桌面网速悬浮窗");
                 }
