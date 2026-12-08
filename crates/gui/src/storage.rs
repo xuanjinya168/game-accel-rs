@@ -206,6 +206,16 @@ impl AppConfig {
             .find(|s| s.id == self.active_admin_server_id)
             .or_else(|| self.admin_servers.first())
     }
+
+    pub fn active_admin_server_mut(&mut self) -> &mut AdminServerProfile {
+        self.ensure_default_admin_server();
+        let idx = self
+            .admin_servers
+            .iter()
+            .position(|s| s.id == self.active_admin_server_id)
+            .unwrap_or(0);
+        &mut self.admin_servers[idx]
+    }
 }
 
 /// 旧的 v0.1 单节点配置，用来自动迁移。
@@ -335,7 +345,7 @@ pub fn format_speed(bytes_per_sec: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::PillLightStyle;
+    use super::{AppConfig, PillLightStyle};
 
     #[test]
     fn pill_light_style_off_serde_and_default() {
@@ -344,5 +354,23 @@ mod tests {
         assert_eq!(json, "\"Off\"");
         let parsed: PillLightStyle = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, PillLightStyle::Off);
+    }
+
+    #[test]
+    fn legacy_admin_server_config_roundtrips_and_active_mut_recovers_default() {
+        let mut cfg = AppConfig::default();
+        cfg.admin_servers.clear();
+        cfg.active_admin_server_id.clear();
+        let active = cfg.active_admin_server_mut();
+        assert_eq!(active.base_url, "http://panel.gacl.local");
+        active.base_url = "https://panel.example.com:8443".to_string();
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let mut parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        parsed.ensure_default_admin_server();
+        assert_eq!(
+            parsed.active_admin_server().unwrap().base_url,
+            "https://panel.example.com:8443"
+        );
     }
 }

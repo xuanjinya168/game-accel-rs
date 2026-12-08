@@ -378,51 +378,6 @@ pub fn chip_btn(ui: &mut egui::Ui, text: &str, p: ThemePalette, is_danger: bool)
     resp
 }
 
-/// 紧凑的下拉触发芯片（高 `26px`），用矢量尖角图标，
-/// 这样不依赖缺失的 Unicode 三角字形（`▾` 会变成方框）。
-pub fn dropdown_chip_btn(
-    ui: &mut egui::Ui,
-    text: &str,
-    is_open: bool,
-    p: ThemePalette,
-) -> egui::Response {
-    let font = FontId::proportional(FONT_SM);
-    let fg = if is_open {
-        p.accent_text
-    } else {
-        p.text_secondary
-    };
-    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, fg));
-    let w = (galley.size().x + 30.0).max(56.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
-
-    let (fill, border) = if is_open {
-        (p.accent_soft, p.accent)
-    } else if resp.hovered() {
-        (p.bg_nav_hover, p.border_strong)
-    } else {
-        (p.bg_card, p.border_subtle)
-    };
-
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        CornerRadius::same(7),
-        fill,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-    let ty = galley_center_y(rect, &galley);
-    painter.galley(Pos2::new(rect.left() + 10.0, ty), galley, fg);
-    icons::draw_chevron(
-        painter,
-        Pos2::new(rect.right() - 11.0, rect.center().y),
-        is_open,
-        fg,
-    );
-    resp
-}
-
 /// 高亮的紧凑胶囊（`选用` / 当前筛选项）。
 pub fn accent_chip_btn(
     ui: &mut egui::Ui,

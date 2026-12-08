@@ -4,9 +4,9 @@
 //! - macOS（Apple Silicon）：下载 DMG，校验并提取 `GameAccel.app` 后原子替换当前应用包并重启
 //!   （非 `/Applications` 或 `~/Applications` 下的开发/临时副本则打开 DMG 供手动拖入）。
 
-use crate::logger::log_line;
 #[cfg(any(target_os = "macos", test))]
-use crate::macos_launch_guard;
+use super::macos_launch_guard;
+use crate::logger::log_line;
 #[cfg(any(target_os = "macos", test))]
 use anyhow::ensure;
 use anyhow::{Context as _, Result, anyhow, bail};

@@ -82,8 +82,59 @@ impl GameAccelApp {
                 ],
                 Stroke::new(1.0_f32, p.border_subtle),
             );
-            self.draw_rail_item(ui, NavTab::Admin, 4u8, "运维", p);
+            let panel_url = self
+                .cfg
+                .active_admin_server()
+                .map(|s| s.base_url.clone())
+                .unwrap_or_else(|| "http://panel.gacl.local".to_string());
+            if self
+                .draw_rail_action(
+                    ui,
+                    4u8,
+                    "面板",
+                    &format!("在浏览器打开服务端 Web 管理面板 ({panel_url})"),
+                    p,
+                )
+                .clicked()
+            {
+                self.open_admin_web_panel();
+            }
         }
+    }
+
+    fn draw_rail_action(
+        &self,
+        ui: &mut egui::Ui,
+        icon_kind: u8,
+        label: &str,
+        tooltip: &str,
+        p: ThemePalette,
+    ) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(52.0, 46.0), Sense::click());
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(10), p.bg_nav_hover);
+        }
+        let fg = if resp.hovered() {
+            p.text_secondary
+        } else {
+            p.text_muted
+        };
+        icons::draw_nav_icon(
+            painter,
+            Pos2::new(rect.center().x, rect.top() + 15.5),
+            icon_kind,
+            fg,
+        );
+        let galley =
+            ui.fonts(|f| f.layout_no_wrap(label.to_string(), FontId::proportional(FONT_XS), fg));
+        let label_y = galley_center_y_at(rect.bottom() - 10.5, &galley);
+        painter.galley(
+            Pos2::new(rect.center().x - galley.size().x * 0.5, label_y),
+            galley,
+            fg,
+        );
+        resp.on_hover_text(tooltip)
     }
 
     fn draw_rail_item(
@@ -162,7 +213,6 @@ impl GameAccelApp {
                 NavTab::Dashboard => "连接总览",
                 NavTab::Nodes => "线路与订阅",
                 NavTab::Logs => "诊断日志",
-                NavTab::Admin => "服务端运维",
                 NavTab::Settings => "偏好设置",
             };
             let title_resp = ui.add(
@@ -342,7 +392,7 @@ impl GameAccelApp {
         ui.add_space(6.0);
 
         let max_content_w = match self.active_tab {
-            NavTab::Logs | NavTab::Admin => 1180.0,
+            NavTab::Logs => 1180.0,
             _ => 1040.0,
         };
         let avail_w = ui.available_width();
@@ -365,7 +415,6 @@ impl GameAccelApp {
                         NavTab::Dashboard => self.render_dashboard(ui, p),
                         NavTab::Nodes => self.render_nodes(ui, p),
                         NavTab::Logs => self.render_logs(ui, p),
-                        NavTab::Admin => self.render_admin(ui, ctx, p),
                         NavTab::Settings => self.render_settings(ui, ctx, p),
                     }
                 },

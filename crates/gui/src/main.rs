@@ -1,32 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
-mod admin;
-mod admin_actions;
-mod admin_view;
-mod autostart;
 mod events;
 mod icons;
 mod logger;
-#[cfg(any(target_os = "macos", test))]
-mod macos_launch_guard;
-#[cfg(target_os = "macos")]
-mod macos_power;
+mod platform;
 mod reconnect;
-mod single_instance;
 mod storage;
-mod sys_proxy;
 mod theme;
 mod tray;
-mod updater;
 mod views;
 mod widgets;
 
-use admin::{AdminEvent, AdminState};
 use client::ConnectError;
 use client::socks5::ClientStats;
 use client::telemetry::TelemetrySeries;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Stroke, Vec2};
+#[cfg(target_os = "macos")]
+use platform::macos_launch_guard;
+#[cfg(target_os = "macos")]
+use platform::macos_power;
+use platform::{autostart, single_instance, sys_proxy, updater};
 use protocol::share::{NodeProfile, NodeProtocol};
 use reconnect::ReconnectPolicy;
 use std::collections::HashMap;
@@ -48,7 +42,6 @@ pub(crate) enum NavTab {
     Dashboard,
     Nodes,
     Logs,
-    Admin,
     Settings,
 }
 
@@ -101,7 +94,6 @@ enum AsyncEvent {
         url: String,
         result: Result<Vec<NodeProfile>, String>,
     },
-    Admin(AdminEvent),
     /// 探测 macOS 游戏加速的结果。
     #[cfg(target_os = "macos")]
     ResidentStatus(client::macos_network::ResidentServiceStatus),
@@ -235,9 +227,6 @@ pub(crate) struct GameAccelApp {
     /// 订阅管理里点了「删除」、还没确认的订阅 URL。
     pub(crate) sub_delete_confirm: Option<String>,
 
-    // 服务端管理界面的状态（只在内存里；密码从不落盘）
-    pub(crate) admin: AdminState,
-
     // 系统托盘和浮动弹层
     pub(crate) tray: Option<TrayHandle>,
     pub(crate) single_instance: Option<single_instance::InstanceGuard>,
@@ -348,15 +337,6 @@ impl GameAccelApp {
             sync_ctx.request_repaint();
         });
 
-        let default_admin_user = cfg
-            .active_admin_server()
-            .map(|s| s.username.clone())
-            .unwrap_or_else(|| "admin".to_string());
-        let admin_state = AdminState {
-            login_user: default_admin_user,
-            ..AdminState::default()
-        };
-
         let custom_rules_cell = client::rules::CustomRulesCell::new(&cfg.custom_rules);
         let mut app = Self {
             rt,
@@ -397,7 +377,6 @@ impl GameAccelApp {
             sub_url_input: String::new(),
             sub_loading: false,
             sub_delete_confirm: None,
-            admin: admin_state,
             tray,
             single_instance: Some(instance_guard),
             window_hidden_to_tray: false,
@@ -786,8 +765,6 @@ impl eframe::App for GameAccelApp {
             || updater_busy
             || self.auto_launch_busy
             || self.sub_loading
-            || self.admin.busy
-            || (self.active_tab == NavTab::Admin && self.admin.session_cookie.is_some())
             || self.toast.is_some()
             || self.tray_popover_open
             || self.floating_menu_open

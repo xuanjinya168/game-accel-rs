@@ -1,6 +1,6 @@
 use crate::logger;
+use crate::platform::{autostart, sys_proxy, updater};
 use crate::storage::{self, ProxyMode, save_config};
-use crate::sys_proxy;
 use crate::{AsyncEvent, ConnState, GameAccelApp, ProbeState, relaunch_as_admin};
 use chrono::Local;
 use client::classify;
@@ -453,7 +453,7 @@ impl GameAccelApp {
         let ctx = ctx.clone();
         self.rt.spawn_blocking(move || {
             let result =
-                crate::autostart::set_auto_launch(enabled, is_admin).map_err(|e| format!("{e:#}"));
+                autostart::set_auto_launch(enabled, is_admin).map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::AutoLaunchDone { enabled, result });
             ctx.request_repaint();
         });
@@ -491,6 +491,25 @@ impl GameAccelApp {
             self.probe_single_node(n);
         }
         self.show_toast("已开始对全部节点进行延迟测速...");
+    }
+
+    pub(crate) fn open_admin_web_panel(&mut self) {
+        let raw_url = self
+            .cfg
+            .active_admin_server()
+            .map(|s| s.base_url.as_str())
+            .unwrap_or("http://panel.gacl.local");
+        let is_connected = self.state == ConnState::Connected;
+        match resolve_admin_panel_url(raw_url, is_connected) {
+            Ok(url) => {
+                updater::open_url(&url);
+                self.push_log(format!("已在浏览器打开服务端 Web 面板: {url}"));
+                self.show_toast("已在浏览器打开服务端 Web 面板");
+            }
+            Err(msg) => {
+                self.show_toast(msg);
+            }
+        }
     }
 
     pub(crate) fn fetch_subscription(&mut self, url: String) {
@@ -574,7 +593,7 @@ impl GameAccelApp {
         let rt = self.rt.clone();
         self.updater
             .tick_auto_check(self.cfg.auto_check_update, &rt, ctx);
-        if let crate::updater::UpdateStatus::Available(info) = self.updater.status()
+        if let updater::UpdateStatus::Available(info) = self.updater.status()
             && self.update_notified.as_deref() != Some(info.version.as_str())
         {
             self.update_notified = Some(info.version.clone());
@@ -592,7 +611,7 @@ impl GameAccelApp {
     pub(crate) fn install_update(
         &mut self,
         ctx: &egui::Context,
-        info: &crate::updater::ReleaseInfo,
+        info: &updater::ReleaseInfo,
         installer: &std::path::Path,
     ) {
         if self.updater.status().is_busy() {
@@ -603,7 +622,7 @@ impl GameAccelApp {
         }
         save_config(&self.cfg);
         self.updater
-            .set_status(ctx, crate::updater::UpdateStatus::Installing(info.clone()));
+            .set_status(ctx, updater::UpdateStatus::Installing(info.clone()));
 
         #[cfg(target_os = "macos")]
         {
@@ -618,11 +637,10 @@ impl GameAccelApp {
             self.rt.spawn(async move {
                 client::wait_for_macos_network_cleanup().await;
                 let dmg = installer.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || crate::updater::install_macos_dmg(&dmg))
-                        .await
-                        .map_err(|e| format!("安装任务异常中断：{e}"))
-                        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                let result = tokio::task::spawn_blocking(move || updater::install_macos_dmg(&dmg))
+                    .await
+                    .map_err(|e| format!("安装任务异常中断：{e}"))
+                    .and_then(|r| r.map_err(|e| format!("{e:#}")));
                 let _ = tx.send(AsyncEvent::MacosUpdateInstalled {
                     info,
                     installer,
@@ -633,7 +651,7 @@ impl GameAccelApp {
         }
 
         #[cfg(not(target_os = "macos"))]
-        match crate::updater::launch_installer(installer, self.is_admin) {
+        match updater::launch_installer(installer, self.is_admin) {
             Ok(()) => {
                 logger::log_line("INFO", "已启动新版本安装程序，退出当前版本以完成升级");
                 self.single_instance.take();
@@ -647,7 +665,7 @@ impl GameAccelApp {
             Err(e) => {
                 self.updater.set_status(
                     ctx,
-                    crate::updater::UpdateStatus::Ready {
+                    updater::UpdateStatus::Ready {
                         info: info.clone(),
                         installer: installer.to_path_buf(),
                     },
@@ -768,6 +786,23 @@ fn upstream_options(node: &NodeProfile) -> UpstreamOptions {
     }
 }
 
+fn resolve_admin_panel_url(raw_url: &str, is_connected: bool) -> Result<String, &'static str> {
+    let trimmed = raw_url.trim();
+    let normalized = if trimmed.is_empty() {
+        "http://panel.gacl.local".to_string()
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.contains("://") {
+        return Err("管理面板地址仅支持 http:// 或 https://");
+    } else {
+        format!("http://{trimmed}")
+    };
+    if is_tunnel_panel_url(&normalized) && !is_connected {
+        return Err("请先连接加速隧道，再打开隧道内 Web 管理面板");
+    }
+    Ok(normalized)
+}
+
 fn is_tunnel_panel_url(url: &str) -> bool {
     let rest = url
         .trim()
@@ -858,7 +893,7 @@ impl GameAccelApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_tunnel_panel_url, local_proxy_url};
+    use super::{is_tunnel_panel_url, local_proxy_url, resolve_admin_panel_url};
 
     #[test]
     fn detects_tunnel_panel_subscription_urls() {
@@ -876,5 +911,28 @@ mod tests {
         assert_eq!(local_proxy_url("127.0.0.1:2080"), "http://127.0.0.1:2080");
         assert_eq!(local_proxy_url("0.0.0.0:2080"), "http://127.0.0.1:2080");
         assert_eq!(local_proxy_url("[::]:2080"), "http://[::1]:2080");
+    }
+
+    #[test]
+    fn resolves_admin_panel_url_and_guards_tunnel_connection() {
+        assert_eq!(
+            resolve_admin_panel_url("", true),
+            Ok("http://panel.gacl.local".to_string())
+        );
+        assert!(resolve_admin_panel_url("", false).is_err());
+        assert!(resolve_admin_panel_url("http://198.18.0.1:9090", false).is_err());
+        assert_eq!(
+            resolve_admin_panel_url("198.18.0.1:9090", true),
+            Ok("http://198.18.0.1:9090".to_string())
+        );
+        assert_eq!(
+            resolve_admin_panel_url("panel.example.com:8443", false),
+            Ok("http://panel.example.com:8443".to_string())
+        );
+        assert_eq!(
+            resolve_admin_panel_url("  https://panel.example.com/admin  ", false),
+            Ok("https://panel.example.com/admin".to_string())
+        );
+        assert!(resolve_admin_panel_url("ftp://panel.example.com", true).is_err());
     }
 }

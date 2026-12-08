@@ -8,7 +8,7 @@ use crate::widgets::{
     aligned_row, card_frame, elide_text, hairline_divider, pill, primary_btn, segmented_control,
     soft_btn, styled_input,
 };
-use crate::{ConnState, GameAccelApp, NavTab};
+use crate::{ConnState, GameAccelApp};
 use eframe::egui::{self, Align, FontId, Layout, Margin, RichText, ScrollArea, Vec2};
 
 impl GameAccelApp {
@@ -124,7 +124,7 @@ impl GameAccelApp {
                             && self.state != ConnState::Disconnected
                             && self.cfg.proxy_mode == crate::storage::ProxyMode::SystemProxy
                         {
-                            crate::sys_proxy::set_proxy_guard(
+                            crate::platform::sys_proxy::set_proxy_guard(
                                 &self.cfg.listen_addr,
                                 self.cfg.proxy_guard,
                             );
@@ -468,28 +468,61 @@ impl GameAccelApp {
 
             hairline_divider(ui, p);
 
-            // 2.5 服务端管理侧栏开关
+            // 2.5 服务端 Web 管理面板快捷入口
             aligned_row(ui, 34.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
-                    RichText::new("显示服务端管理")
+                    RichText::new("服务端 Web 面板入口")
                         .size(FONT_BODY)
                         .strong()
                         .color(p.text_primary),
                 );
+                let hint = "在侧栏底部显示快捷按钮，使用系统浏览器打开服务端管理后台";
+                let max_hint_w = (ui.available_width() - 60.0).max(80.0);
+                let shown_hint = elide_text(ui, hint, FontId::proportional(FONT_SM), max_hint_w);
+                ui.label(RichText::new(shown_hint).size(FONT_SM).color(p.text_muted))
+                    .on_hover_text(hint);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icons::pill_toggle(ui, &mut self.cfg.show_admin_menu, p).changed() {
                         save_config(&self.cfg);
-                        if !self.cfg.show_admin_menu && self.active_tab == NavTab::Admin {
-                            self.active_tab = NavTab::Settings;
-                        }
                         self.show_toast(if self.cfg.show_admin_menu {
-                            "已显示「服务端」导航菜单"
+                            "已显示侧栏「面板」快捷入口"
                         } else {
-                            "已隐藏「服务端」导航菜单"
+                            "已隐藏侧栏「面板」快捷入口"
                         });
                     }
                 });
             });
+
+            if self.cfg.show_admin_menu {
+                let mut open_panel = false;
+                let mut url_changed = false;
+                sub_option_row(ui, "Web 面板地址", p, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if soft_btn(ui, "打开面板", p).clicked() {
+                        open_panel = true;
+                    }
+                    let srv = self.cfg.active_admin_server_mut();
+                    if styled_input(
+                        ui,
+                        &mut srv.base_url,
+                        "http://panel.gacl.local",
+                        210.0,
+                        false,
+                        p,
+                    )
+                    .changed()
+                    {
+                        url_changed = true;
+                    }
+                });
+                if url_changed {
+                    save_config(&self.cfg);
+                }
+                if open_panel {
+                    self.open_admin_web_panel();
+                }
+            }
         });
 
         ui.add_space(12.0);
@@ -503,7 +536,7 @@ impl GameAccelApp {
         ctx: &egui::Context,
         p: ThemePalette,
     ) {
-        use crate::updater::{CURRENT_VERSION, UpdateStatus, open_url};
+        use crate::platform::updater::{CURRENT_VERSION, UpdateStatus, open_url};
 
         ui.label(
             RichText::new("更新与数据")
@@ -629,7 +662,7 @@ impl GameAccelApp {
                             .strong()
                             .color(p.text_primary),
                     );
-                    if !crate::updater::is_installed_copy() {
+                    if !crate::platform::updater::is_installed_copy() {
                         let hint = if cfg!(target_os = "macos") {
                             "非应用程序目录运行时将打开安装镜像"
                         } else {
@@ -724,4 +757,19 @@ fn listen_reachable_from_lan(addr: &str) -> bool {
     addr.trim()
         .parse::<std::net::SocketAddr>()
         .is_ok_and(|sock| !sock.ip().is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::listen_reachable_from_lan;
+
+    #[test]
+    fn detects_lan_reachable_listen_addrs() {
+        assert!(!listen_reachable_from_lan("127.0.0.1:1080"));
+        assert!(!listen_reachable_from_lan("[::1]:1080"));
+        assert!(listen_reachable_from_lan("0.0.0.0:1080"));
+        assert!(listen_reachable_from_lan("[::]:1080"));
+        assert!(listen_reachable_from_lan("192.168.1.10:1080"));
+        assert!(!listen_reachable_from_lan("not-an-addr"));
+    }
 }

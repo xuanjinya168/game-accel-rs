@@ -239,17 +239,18 @@ GUI 只调度和画界面。
 | 文件 | 内容 |
 | --- | --- |
 | `main.rs` | eframe 入口、无边框窗口、macOS helper 子命令分发 |
-| `actions.rs` | 用户操作：连接、断开、切换节点和模式 |
+| `actions.rs` | 用户操作：连接、断开、切换节点和模式、在系统浏览器打开服务端 Web 面板 |
 | `events.rs` | 后台事件、重连分类、`poll_async` |
 | `reconnect.rs` | 退避时间 |
 | `storage.rs` | `config.json` 和旧配置迁移 |
-| `views/` | 仪表盘、节点、日志、设置、托盘弹层、悬浮球 |
-| `tray/` | 托盘图标和菜单。Win32 弹层在 `tray/win32.rs` |
-| `sys_proxy.rs` | 仅 Windows 注册表系统代理。macOS 不走这里 |
-| `autostart.rs` | 开机自启。Windows 计划任务或 HKCU Run；macOS 用户态 LaunchAgent `local.game-accel.gui`，和系统级网络助手不是同一个 plist |
-| `single_instance.rs` | 第二次启动只唤醒已有窗口。Windows 用会话互斥量加回环 TCP；Unix / macOS 用配置目录里的 Unix socket（路径放不进 `sockaddr_un` 时改到临时目录）。`--replace-instance`（Windows UAC 重启、macOS 应用内更新交接）最多等 3 秒让即将退出的旧实例放开锁，不去唤醒它 |
-| `macos_launch_guard.rs` | DMG、下载目录、App Translocation |
-| `updater.rs` | 应用内更新。Windows 下载并校验 Inno Setup 安装包后静默启动；macOS（Apple Silicon）下载并校验 DMG，等待网络接管释放后挂载提取 `GameAccel.app` 校验签名并原子替换重启（无目录写权限时提权替换，非应用程序目录运行时打开 DMG） |
+| `views/` | 仪表盘、节点、日志、设置、自定义规则弹层、托盘弹层、悬浮球 |
+| `tray/` | 托盘图标和菜单。Win32 弹层在 `tray/win32.rs`，macOS 菜单栏网速在 `tray/menubar_speed.rs` |
+| `platform/sys_proxy.rs` | 仅 Windows 注册表系统代理。macOS 不走这里 |
+| `platform/autostart.rs` | 开机自启。Windows 计划任务或 HKCU Run；macOS 用户态 LaunchAgent `local.game-accel.gui`，和系统级网络助手不是同一个 plist |
+| `platform/single_instance.rs` | 第二次启动只唤醒已有窗口。Windows 用会话互斥量加回环 TCP；Unix / macOS 用配置目录里的 Unix socket（路径放不进 `sockaddr_un` 时改到临时目录）。`--replace-instance`（Windows UAC 重启、macOS 应用内更新交接）最多等 3 秒让即将退出的旧实例放开锁，不去唤醒它 |
+| `platform/macos_launch_guard.rs` | DMG、下载目录、App Translocation |
+| `platform/macos_power.rs` | macOS 会话期间的 `AppNapGuard`（抑制 App Nap 与定时器合并） |
+| `platform/updater.rs` | 应用内更新。Windows 下载并校验 Inno Setup 安装包后静默启动；macOS（Apple Silicon）下载并校验 DMG，等待网络接管释放后挂载提取 `GameAccel.app` 校验签名并原子替换重启（无目录写权限时提权替换，非应用程序目录运行时打开 DMG） |
 | `theme.rs` | 颜色和字体。中文字体与等宽字体必须有多个候选路径；加载前先经 `epaint` 校验解析、必需字形与有效墨水轮廓，并按当前系统字体度量自动校准 `y_offset_factor`（比例、等宽及等宽中文回退），加载失败要打日志 |
 
 配置和日志：
@@ -325,7 +326,7 @@ PR 和普通 `main` 推送不会发布。只有 `v*` tag（以及手动 `workflo
 
 ### Windows
 
-- TUN 依赖 Wintun，游戏 TUN 需要管理员。普通权限只能走系统代理或仅端口。管理员重启和开机 TUN 走计划任务，见 `admin.rs`、`autostart.rs`。
+- TUN 依赖 Wintun，游戏 TUN 需要管理员。普通权限只能走系统代理或仅端口。管理员重启和开机 TUN 走计划任务，见 `main.rs`、`platform/autostart.rs`。
 - 系统代理写注册表，并刷新 WinINET。可选的防覆写守护在断开前要先停掉，再还原。
 - `node scripts/check-win32-guards.mjs` 是硬门禁，扫的是 `crates/gui/src/**/*.rs` 的原文（注释和字符串也算）。它拦两件事：
   - 不要设置 `DWMNCRP_DISABLED`。关掉 DWM 非客户区渲染后，系统会把标题栏画进客户区。
@@ -379,7 +380,7 @@ GUI 在画出窗口之前处理这些参数，它们不会打开界面：`--maco
 
 无边框主窗口使用透明帧缓冲和透明清屏，圆角才生效。macOS 取消桌面悬浮窗和自定义托盘弹层，改为屏幕顶部原生菜单栏图标（`NSStatusItem`）加可选纯上下双行实时网速（`88×44` 2x Retina 模板图，对应 `44×22 pt`，已加速时仅显示紧凑上下网速、自动适配浅/深色菜单栏，断开时恢复彩色品牌图标）与原生下拉菜单（状态、连接开关、接管模式、分流模式、切换节点、双节点模式下的国内出口、显示主窗口、退出），避免自定义无边框弹窗丢失视口外点击或遮挡系统菜单栏。
 
-从 DMG、下载目录或 AppTranslocation 临时路径启动时，`macos_launch_guard.rs` 会要求先移到 `/Applications`。这是 Gatekeeper 的隔离，不是网络故障。
+从 DMG、下载目录或 AppTranslocation 临时路径启动时，`platform/macos_launch_guard.rs` 会要求先移到 `/Applications`。这是 Gatekeeper 的隔离，不是网络故障。
 
 候选包目前是 ad hoc 签名（`codesign --sign -`），没有公证。换一台 Mac 打开会被 Gatekeeper 拦住，实机验收要在签名方式写清楚的前提下做。步骤见 `docs/macos-network-acceptance.md`。
 

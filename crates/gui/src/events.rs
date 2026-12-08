@@ -1,9 +1,8 @@
 //! GUI 的异步事件轮询、重连调度，以及错误动作分类。
 
-use crate::admin::{AdminApiErr, AdminEvent};
 use crate::storage::{SubscriptionEntry, save_config};
 use crate::tray::TrayCmd;
-use crate::{AsyncEvent, ConnState, GameAccelApp, NavTab, ProbeState};
+use crate::{AsyncEvent, ConnState, GameAccelApp, ProbeState};
 use chrono::Local;
 use eframe::egui;
 use std::sync::atomic::Ordering;
@@ -351,16 +350,16 @@ impl GameAccelApp {
                     installer,
                     result,
                 } => match result {
-                    Ok(crate::updater::MacosUpdateOutcome::ReadyToRelaunch {
+                    Ok(crate::platform::updater::MacosUpdateOutcome::ReadyToRelaunch {
                         app_path,
                         backup_path,
                         dmg_path,
                     }) => {
                         // 先释放单实例套接字，再启动新版本，避免新进程误唤醒正在退出的旧进程。
                         self.single_instance.take();
-                        match crate::updater::relaunch_macos_app(&app_path) {
+                        match crate::platform::updater::relaunch_macos_app(&app_path) {
                             Ok(()) => {
-                                crate::updater::cleanup_macos_update_artifacts(
+                                crate::platform::updater::cleanup_macos_update_artifacts(
                                     backup_path.as_deref(),
                                     &dmg_path,
                                 );
@@ -380,11 +379,16 @@ impl GameAccelApp {
                             }
                             Err(e) => {
                                 if let Some(backup) = backup_path.as_deref() {
-                                    crate::updater::rollback_macos_backup(&app_path, backup);
+                                    crate::platform::updater::rollback_macos_backup(
+                                        &app_path, backup,
+                                    );
                                 }
                                 self.updater.set_status(
                                     ctx,
-                                    crate::updater::UpdateStatus::Ready { info, installer },
+                                    crate::platform::updater::UpdateStatus::Ready {
+                                        info,
+                                        installer,
+                                    },
                                 );
                                 let msg = format!(
                                     "自动启动新版本失败：{e:#}，请从「应用程序」手动打开 GameAccel"
@@ -394,10 +398,10 @@ impl GameAccelApp {
                             }
                         }
                     }
-                    Ok(crate::updater::MacosUpdateOutcome::OpenedDmg) => {
+                    Ok(crate::platform::updater::MacosUpdateOutcome::OpenedDmg) => {
                         self.updater.set_status(
                             ctx,
-                            crate::updater::UpdateStatus::Ready { info, installer },
+                            crate::platform::updater::UpdateStatus::Ready { info, installer },
                         );
                         let msg = "已打开安装镜像，请将 GameAccel.app 拖入「应用程序」完成更新";
                         self.push_log(msg);
@@ -406,14 +410,13 @@ impl GameAccelApp {
                     Err(err) => {
                         self.updater.set_status(
                             ctx,
-                            crate::updater::UpdateStatus::Ready { info, installer },
+                            crate::platform::updater::UpdateStatus::Ready { info, installer },
                         );
                         let msg = format!("安装更新失败：{err}");
                         self.push_log(msg.clone());
                         self.show_toast(msg);
                     }
                 },
-                AsyncEvent::Admin(aev) => self.handle_admin_event(aev),
             }
         }
 
@@ -464,197 +467,6 @@ impl GameAccelApp {
             && ts.elapsed() > Duration::from_millis(2700)
         {
             self.toast = None;
-        }
-
-        if self.active_tab == NavTab::Admin
-            && !self.admin.busy
-            && self
-                .admin
-                .is_logged_in_for(&self.cfg.active_admin_server_id)
-            && self
-                .admin
-                .last_refresh
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
-        {
-            self.admin_refresh();
-        }
-
-        // 搜索框停手之后才拉一次日志，别每敲一个字符发一次请求。
-        if self.active_tab == NavTab::Admin
-            && self.admin.sub_tab == crate::admin::AdminSubTab::Logs
-            && self
-                .admin
-                .is_logged_in_for(&self.cfg.active_admin_server_id)
-            && self
-                .admin
-                .log_search_dirty_at
-                .is_some_and(|at| at.elapsed() >= crate::admin::LOGS_SEARCH_DEBOUNCE)
-        {
-            self.admin_refresh_logs();
-        }
-    }
-
-    fn handle_admin_event(&mut self, aev: AdminEvent) {
-        match aev {
-            AdminEvent::LoginResult { server_id, result } => {
-                self.admin.busy = false;
-                if self.cfg.active_admin_server_id != server_id {
-                    return;
-                }
-                match result {
-                    Ok(cookie) => {
-                        self.admin.logged_in_server_id = Some(server_id);
-                        self.admin.session_cookie = Some(cookie);
-                        self.admin.login_pass.clear();
-                        self.admin.login_error = None;
-                        self.show_toast("已登录服务端管理后台");
-                        self.admin_refresh();
-                    }
-                    Err(e) => {
-                        self.admin.login_error = Some(e.clone());
-                        self.show_toast(format!("登录失败: {e}"));
-                    }
-                }
-            }
-            AdminEvent::DashboardData { server_id, result } => {
-                self.admin.busy = false;
-                if !self.admin.is_logged_in_for(&server_id) {
-                    return;
-                }
-                match result {
-                    Ok((ov, links)) => {
-                        if !self.admin.node_form_synced || !self.admin.node_form_dirty {
-                            self.admin.sync_node_form_from(&ov);
-                        }
-                        self.admin.overview = Some(ov);
-                        self.admin.links = links;
-                        self.admin.last_refresh = Some(Instant::now());
-                    }
-                    Err(AdminApiErr::Unauthorized) => {
-                        self.admin.clear_session();
-                        self.admin.login_error = Some("会话已过期，请重新登录".to_string());
-                        self.show_toast("管理会话已过期，请重新登录");
-                    }
-                    Err(AdminApiErr::Message(e)) => {
-                        self.show_toast(format!("刷新失败: {e}"));
-                    }
-                }
-            }
-            AdminEvent::LogsData {
-                server_id,
-                seq,
-                result,
-            } => {
-                if !self.admin.is_logged_in_for(&server_id)
-                    || !self.admin.is_current_logs_request(seq)
-                {
-                    return;
-                }
-                match result {
-                    Ok(resp) => {
-                        self.admin.logs_enabled = resp.enabled;
-                        self.admin.logs_total_buffered = resp.total_buffered;
-                        self.admin.logs = resp.logs;
-                    }
-                    Err(AdminApiErr::Unauthorized) => {
-                        self.admin.clear_session();
-                        self.admin.login_error = Some("会话已过期，请重新登录".to_string());
-                    }
-                    Err(AdminApiErr::Message(e)) => {
-                        self.show_toast(format!("日志拉取失败: {e}"));
-                    }
-                }
-            }
-            AdminEvent::LogsToggled { server_id, result } => {
-                self.admin.busy = false;
-                if !self.admin.is_logged_in_for(&server_id) {
-                    return;
-                }
-                match result {
-                    Ok(enabled) => {
-                        self.admin.logs_enabled = enabled;
-                        self.show_toast(if enabled {
-                            "已开启服务端访问日志记录"
-                        } else {
-                            "已暂停服务端访问日志记录"
-                        });
-                        self.admin_refresh_logs();
-                    }
-                    Err(AdminApiErr::Unauthorized) => {
-                        self.admin.clear_session();
-                        self.admin.login_error = Some("会话已过期，请重新登录".to_string());
-                    }
-                    Err(AdminApiErr::Message(e)) => {
-                        self.show_toast(format!("切换日志开关失败: {e}"));
-                    }
-                }
-            }
-            AdminEvent::NodeSettingsSaved { server_id, result } => {
-                self.admin.busy = false;
-                if !self.admin.is_logged_in_for(&server_id) {
-                    return;
-                }
-                match result {
-                    Ok(ov) => {
-                        self.admin.sync_node_form_from(&ov);
-                        self.admin.overview = Some(ov);
-                        self.show_toast("节点对外参数已保存，分享链接已同步更新");
-                        self.admin_refresh();
-                    }
-                    Err(AdminApiErr::Unauthorized) => {
-                        self.admin.clear_session();
-                        self.admin.login_error = Some("会话已过期，请重新登录".to_string());
-                    }
-                    Err(AdminApiErr::Message(e)) => {
-                        self.show_toast(format!("保存节点设置失败: {e}"));
-                    }
-                }
-            }
-            AdminEvent::PasswordUpdated { server_id, result } => {
-                self.admin.busy = false;
-                if !self.admin.is_logged_in_for(&server_id) {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        self.admin.clear_session();
-                        self.admin.login_error = None;
-                        self.show_toast("管理密码已更新，请使用新密码重新登录");
-                    }
-                    Err(AdminApiErr::Unauthorized) => {
-                        self.admin.clear_session();
-                        self.admin.login_error = Some("会话已过期，请重新登录".to_string());
-                    }
-                    Err(AdminApiErr::Message(e)) => {
-                        self.show_toast(format!("更新密码失败: {e}"));
-                    }
-                }
-            }
-            AdminEvent::MutationResult {
-                server_id,
-                ok_msg,
-                result,
-            } => {
-                self.admin.busy = false;
-                if !self.admin.is_logged_in_for(&server_id) {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        self.admin.confirm_action = None;
-                        self.show_toast(ok_msg);
-                        self.admin_refresh();
-                    }
-                    Err(AdminApiErr::Unauthorized) => {
-                        self.admin.clear_session();
-                        self.admin.login_error = Some("会话已过期，请重新登录".to_string());
-                        self.show_toast("管理会话已过期，请重新登录");
-                    }
-                    Err(AdminApiErr::Message(e)) => {
-                        self.show_toast(format!("操作失败: {e}"));
-                    }
-                }
-            }
         }
     }
 }
