@@ -59,7 +59,7 @@ impl AdminServerProfile {
         Self {
             id: "default-tunnel".to_string(),
             name: "当前加密隧道服务端".to_string(),
-            base_url: "http://panel.gacl.local".to_string(),
+            base_url: "http://198.18.0.1".to_string(),
             via_tunnel: true,
             username: "admin".to_string(),
         }
@@ -362,7 +362,7 @@ mod tests {
         cfg.admin_servers.clear();
         cfg.active_admin_server_id.clear();
         let active = cfg.active_admin_server_mut();
-        assert_eq!(active.base_url, "http://panel.gacl.local");
+        assert_eq!(active.base_url, "http://198.18.0.1");
         active.base_url = "https://panel.example.com:8443".to_string();
 
         let json = serde_json::to_string(&cfg).unwrap();

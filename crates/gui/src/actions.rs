@@ -498,9 +498,14 @@ impl GameAccelApp {
             .cfg
             .active_admin_server()
             .map(|s| s.base_url.as_str())
-            .unwrap_or("http://panel.gacl.local");
+            .unwrap_or("http://198.18.0.1");
         let is_connected = self.state == ConnState::Connected;
-        match resolve_admin_panel_url(raw_url, is_connected) {
+        match resolve_admin_panel_url(
+            raw_url,
+            is_connected,
+            self.cfg.proxy_mode,
+            &self.cfg.listen_addr,
+        ) {
             Ok(url) => {
                 updater::open_url(&url);
                 self.push_log(format!("已在浏览器打开服务端 Web 面板: {url}"));
@@ -786,10 +791,15 @@ fn upstream_options(node: &NodeProfile) -> UpstreamOptions {
     }
 }
 
-fn resolve_admin_panel_url(raw_url: &str, is_connected: bool) -> Result<String, &'static str> {
+fn resolve_admin_panel_url(
+    raw_url: &str,
+    is_connected: bool,
+    proxy_mode: ProxyMode,
+    listen_addr: &str,
+) -> Result<String, &'static str> {
     let trimmed = raw_url.trim();
     let normalized = if trimmed.is_empty() {
-        "http://panel.gacl.local".to_string()
+        "http://198.18.0.1".to_string()
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else if trimmed.contains("://") {
@@ -797,10 +807,72 @@ fn resolve_admin_panel_url(raw_url: &str, is_connected: bool) -> Result<String, 
     } else {
         format!("http://{trimmed}")
     };
-    if is_tunnel_panel_url(&normalized) && !is_connected {
-        return Err("请先连接加速隧道，再打开隧道内 Web 管理面板");
+    if is_tunnel_panel_url(&normalized) {
+        if !is_connected {
+            return Err("请先连接加速隧道，再打开隧道内 Web 管理面板");
+        }
+        if proxy_mode == ProxyMode::Manual {
+            return Ok(local_panel_url(listen_addr, &normalized));
+        }
+        return Ok(rewrite_panel_alias_to_tun_ip(&normalized));
     }
     Ok(normalized)
+}
+
+/// 将 `panel.gacl.local` 改写为服务端已原生支持的纯 IP 隧道别名 `198.18.0.1`
+/// （保留端口与路径），避免系统浏览器在 TUN 模式或 macOS 系统代理（`*.local` 绕过表）下触发 DNS/mDNS 失败。
+fn rewrite_panel_alias_to_tun_ip(url: &str) -> String {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("http://") {
+        ("http://", r)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        ("https://", r)
+    } else {
+        return url.to_string();
+    };
+    let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(split_idx);
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, authority),
+    };
+    let (host, port_part) = match hostport.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (hostport, None),
+    };
+    if !host.eq_ignore_ascii_case("panel.gacl.local") {
+        return url.to_string();
+    }
+    let mut out = String::with_capacity(url.len());
+    out.push_str(scheme);
+    if let Some(u) = userinfo {
+        out.push_str(u);
+        out.push('@');
+    }
+    out.push_str("198.18.0.1");
+    if let Some(p) = port_part {
+        out.push(':');
+        out.push_str(p);
+    }
+    out.push_str(suffix);
+    out
+}
+
+/// 「仅端口」模式下系统浏览器不经过 TUN 也不走系统代理，改为访问本地回环混合端口，
+/// 由客户端 `http_proxy` 将回环来源的相对路径请求透明转发至主隧道内管理面板。
+fn local_panel_url(listen_addr: &str, tunnel_url: &str) -> String {
+    let base = local_proxy_url(listen_addr);
+    let rest = tunnel_url
+        .strip_prefix("http://")
+        .or_else(|| tunnel_url.strip_prefix("https://"))
+        .unwrap_or("");
+    let suffix = rest.find(['/', '?', '#']).map(|i| &rest[i..]).unwrap_or("");
+    if suffix.is_empty() {
+        format!("{base}/")
+    } else if suffix.starts_with('/') {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}/{suffix}")
+    }
 }
 
 fn is_tunnel_panel_url(url: &str) -> bool {
@@ -893,7 +965,7 @@ impl GameAccelApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_tunnel_panel_url, local_proxy_url, resolve_admin_panel_url};
+    use super::{ProxyMode, is_tunnel_panel_url, local_proxy_url, resolve_admin_panel_url};
 
     #[test]
     fn detects_tunnel_panel_subscription_urls() {
@@ -914,25 +986,87 @@ mod tests {
     }
 
     #[test]
-    fn resolves_admin_panel_url_and_guards_tunnel_connection() {
+    fn resolves_admin_panel_url_across_proxy_modes() {
+        // 默认空值 / 老配置 panel.gacl.local 在 TUN 与系统代理下自动改写为免 DNS 的 198.18.0.1
         assert_eq!(
-            resolve_admin_panel_url("", true),
-            Ok("http://panel.gacl.local".to_string())
-        );
-        assert!(resolve_admin_panel_url("", false).is_err());
-        assert!(resolve_admin_panel_url("http://198.18.0.1:9090", false).is_err());
-        assert_eq!(
-            resolve_admin_panel_url("198.18.0.1:9090", true),
-            Ok("http://198.18.0.1:9090".to_string())
+            resolve_admin_panel_url("", true, ProxyMode::Tun, "127.0.0.1:1080"),
+            Ok("http://198.18.0.1".to_string())
         );
         assert_eq!(
-            resolve_admin_panel_url("panel.example.com:8443", false),
+            resolve_admin_panel_url(
+                "http://panel.gacl.local",
+                true,
+                ProxyMode::SystemProxy,
+                "127.0.0.1:1080"
+            ),
+            Ok("http://198.18.0.1".to_string())
+        );
+        assert_eq!(
+            resolve_admin_panel_url(
+                "http://PANEL.GACL.LOCAL:9090/logs?q=1",
+                true,
+                ProxyMode::Tun,
+                "127.0.0.1:1080"
+            ),
+            Ok("http://198.18.0.1:9090/logs?q=1".to_string())
+        );
+        // 仅端口模式下自动走本地回环混合端口反代
+        assert_eq!(
+            resolve_admin_panel_url(
+                "http://panel.gacl.local",
+                true,
+                ProxyMode::Manual,
+                "0.0.0.0:2080"
+            ),
+            Ok("http://127.0.0.1:2080/".to_string())
+        );
+        assert_eq!(
+            resolve_admin_panel_url(
+                "http://198.18.0.1/foo?bar=1",
+                true,
+                ProxyMode::Manual,
+                "127.0.0.1:1080"
+            ),
+            Ok("http://127.0.0.1:1080/foo?bar=1".to_string())
+        );
+        // 未连接隧道时拒绝打开隧道内面板
+        assert!(resolve_admin_panel_url("", false, ProxyMode::Tun, "127.0.0.1:1080").is_err());
+        assert!(
+            resolve_admin_panel_url(
+                "http://198.18.0.1:9090",
+                false,
+                ProxyMode::Manual,
+                "127.0.0.1:1080"
+            )
+            .is_err()
+        );
+        // 自定义外部面板地址不受模式和连接状态限制
+        assert_eq!(
+            resolve_admin_panel_url(
+                "panel.example.com:8443",
+                false,
+                ProxyMode::Manual,
+                "127.0.0.1:1080"
+            ),
             Ok("http://panel.example.com:8443".to_string())
         );
         assert_eq!(
-            resolve_admin_panel_url("  https://panel.example.com/admin  ", false),
+            resolve_admin_panel_url(
+                "  https://panel.example.com/admin  ",
+                false,
+                ProxyMode::Tun,
+                "127.0.0.1:1080"
+            ),
             Ok("https://panel.example.com/admin".to_string())
         );
-        assert!(resolve_admin_panel_url("ftp://panel.example.com", true).is_err());
+        assert!(
+            resolve_admin_panel_url(
+                "ftp://panel.example.com",
+                true,
+                ProxyMode::Tun,
+                "127.0.0.1:1080"
+            )
+            .is_err()
+        );
     }
 }

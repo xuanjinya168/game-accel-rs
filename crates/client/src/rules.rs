@@ -904,6 +904,27 @@ pub enum DnsRoute {
 pub const DOMESTIC_DNS: std::net::SocketAddr =
     std::net::SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 53));
 const DNS_HINTS_MAX: usize = 65536;
+const INTERNAL_PANEL_HOST: &str = "panel.gacl.local";
+const INTERNAL_PANEL_TUN_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
+
+fn is_tunnel_panel_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => ip == INTERNAL_PANEL_TUN_IP,
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| IpAddr::V4(v4) == INTERNAL_PANEL_TUN_IP),
+    }
+}
+
+fn is_tunnel_panel_target(target: &TargetAddr) -> bool {
+    match target {
+        TargetAddr::Ip(addr) => is_tunnel_panel_ip(addr.ip()),
+        TargetAddr::Domain(host, _) => {
+            let h = normalize_host(host);
+            h == INTERNAL_PANEL_HOST || h.parse::<IpAddr>().is_ok_and(is_tunnel_panel_ip)
+        }
+    }
+}
 
 /// 套用出口策略之前，域名名单给出的分桶。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1017,6 +1038,9 @@ impl Router {
     }
 
     async fn decide_inner(&self, target: &TargetAddr) -> Route {
+        if is_tunnel_panel_target(target) {
+            return Route::Primary;
+        }
         match self.mode.get() {
             RouteMode::Direct => return Route::Direct,
             RouteMode::Global => {
@@ -1066,6 +1090,9 @@ impl Router {
     /// 已经解析出 IP 的目标，走同步快路径判定
     /// （避免 UDP 游戏包热路径上的异步状态机开销）。
     pub fn decide_ip_sync(&self, ip: IpAddr) -> Route {
+        if is_tunnel_panel_ip(ip) {
+            return Route::Primary;
+        }
         match self.mode.get() {
             RouteMode::Global => {
                 if is_local_ip(ip) {
@@ -1080,6 +1107,9 @@ impl Router {
     }
 
     fn decide_ip(&self, ip: IpAddr) -> Route {
+        if is_tunnel_panel_ip(ip) {
+            return Route::Primary;
+        }
         if is_local_ip(ip) {
             return Route::Direct;
         }
@@ -1304,6 +1334,13 @@ mod tests {
         assert_eq!(r.decide(&dom("www.baidu.com")).await, Route::Primary);
         cell.set(RouteMode::Direct);
         assert_eq!(r.decide(&dom("www.google.com")).await, Route::Direct);
+        // 即使在纯直连模式下，隧道内管理面板别名也始终走主隧道
+        assert_eq!(r.decide(&dom("panel.gacl.local")).await, Route::Primary);
+        assert_eq!(r.decide(&ip("198.18.0.1:80")).await, Route::Primary);
+        assert_eq!(
+            r.decide_ip_sync("198.18.0.1".parse().unwrap()),
+            Route::Primary
+        );
         cell.set(RouteMode::Rule);
         assert_eq!(r.decide(&dom("www.baidu.com")).await, Route::Direct);
     }

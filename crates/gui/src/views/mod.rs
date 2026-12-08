@@ -86,7 +86,7 @@ impl GameAccelApp {
                 .cfg
                 .active_admin_server()
                 .map(|s| s.base_url.clone())
-                .unwrap_or_else(|| "http://panel.gacl.local".to_string());
+                .unwrap_or_else(|| "http://198.18.0.1".to_string());
             if self
                 .draw_rail_action(
                     ui,

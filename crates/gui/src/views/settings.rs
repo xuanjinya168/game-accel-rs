@@ -503,15 +503,8 @@ impl GameAccelApp {
                         open_panel = true;
                     }
                     let srv = self.cfg.active_admin_server_mut();
-                    if styled_input(
-                        ui,
-                        &mut srv.base_url,
-                        "http://panel.gacl.local",
-                        210.0,
-                        false,
-                        p,
-                    )
-                    .changed()
+                    if styled_input(ui, &mut srv.base_url, "http://198.18.0.1", 210.0, false, p)
+                        .changed()
                     {
                         url_changed = true;
                     }
