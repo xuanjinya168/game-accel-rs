@@ -162,6 +162,240 @@ async fn read_server_frame<R: AsyncRead + Unpin>(
     ServerReadOutcome::Frame(hdr, Bytes::from(payload))
 }
 
+#[derive(Clone, Copy)]
+struct DialTimeouts {
+    tcp: Duration,
+    tls: Duration,
+    auth: Duration,
+}
+
+async fn connect_and_auth_tls(
+    server_addr: SocketAddr,
+    server_name: ServerName<'static>,
+    token: &str,
+    tls_config: Arc<rustls::ClientConfig>,
+    padding: &RwLock<PaddingFactory>,
+    timeouts: DialTimeouts,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, String)> {
+    let tcp = tokio::time::timeout(
+        timeouts.tcp,
+        crate::direct::connect_tcp_bypassing_tun(server_addr),
+    )
+    .await
+    .with_context(|| format!("TCP 连接 {server_addr} 超时"))?
+    .with_context(|| format!("TCP 连接 {server_addr} 失败"))?;
+    let _ = tcp.set_nodelay(true);
+    configure_tcp_keepalive(&tcp);
+
+    let connector = TlsConnector::from(tls_config);
+    let mut tls = tokio::time::timeout(timeouts.tls, connector.connect(server_name, tcp))
+        .await
+        .context("AnyTLS TLS 握手超时")?
+        .context("AnyTLS TLS 握手失败")?;
+
+    let (pad0_len, pad_md5) = {
+        let pf = padding.read().unwrap_or_else(|e| e.into_inner());
+        (pf.padding0_len(), pf.md5.clone())
+    };
+    let auth_hdr = encode_auth_header(token, pad0_len);
+    tokio::time::timeout(timeouts.auth, async {
+        tls.write_all(&auth_hdr)
+            .await
+            .context("发送 AnyTLS 认证头失败")?;
+        tls.flush().await.context("刷新 AnyTLS 认证头失败")
+    })
+    .await
+    .context("发送 AnyTLS 认证头超时")??;
+
+    Ok((tls, pad_md5))
+}
+
+fn encode_write_cmd(out: &mut Vec<u8>, shaper: &mut PaddingShaper, cmd: WriteCmd) -> bool {
+    match cmd {
+        WriteCmd::Control {
+            cmd,
+            stream_id,
+            data,
+            set_buffering,
+        } => {
+            if let Some(b) = set_buffering {
+                shaper.set_buffering(b);
+            }
+            match encode_frame(cmd, stream_id, &data) {
+                Ok(bytes) => out.extend_from_slice(&bytes),
+                Err(e) => warn!("anytls encode control frame failed: {e:#}"),
+            }
+            false
+        }
+        WriteCmd::Data { stream_id, data } => {
+            for chunk in data.chunks(MAX_PSH_PAYLOAD) {
+                if let Ok(frame) = encode_frame(CMD_PSH, stream_id, chunk) {
+                    out.extend_from_slice(&frame);
+                }
+            }
+            false
+        }
+        WriteCmd::Close => true,
+    }
+}
+
+/// 写任务拥有 TLS 写半边和有状态的 PaddingShaper。
+/// 空闲时以及堵在套接字写里时都盯着 `closed_rx`，这样即使 `close()` 时 `write_tx`
+/// 是满的、`WriteCmd::Close` 没能入队，`session.close()` 也总能结束这个任务并释放操作系统套接字。
+fn spawn_writer_task(
+    writer_sess: Arc<AnyTlsSession>,
+    writer_padding: Arc<RwLock<PaddingFactory>>,
+    mut tls_write: tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+    mut write_rx: mpsc::Receiver<WriteCmd>,
+    start_buffering: bool,
+) {
+    let mut writer_closed = writer_sess.closed_rx.clone();
+    tokio::spawn(async move {
+        let mut shaper = PaddingShaper::new(true);
+        shaper.set_buffering(start_buffering);
+        let mut wire = Vec::with_capacity(CLIENT_WRITE_BATCH_BYTES);
+        loop {
+            if *writer_closed.borrow() {
+                break;
+            }
+            let first_cmd = tokio::select! {
+                biased;
+                _ = writer_closed.changed() => break,
+                c = write_rx.recv() => match c {
+                    Some(cmd) => cmd,
+                    None => break,
+                }
+            };
+            wire.clear();
+            let mut should_close = encode_write_cmd(&mut wire, &mut shaper, first_cmd);
+            let mut count = 1usize;
+
+            // 只在最初的 PaddingShaper 阶段结束之后才合并排队的帧，
+            // 会话启动期间仍按包精确整形 TLS 记录。
+            while !should_close
+                && !shaper.is_shaping()
+                && wire.len() < CLIENT_WRITE_BATCH_BYTES
+                && count < CLIENT_WRITE_BATCH_MAX_CMDS
+            {
+                match write_rx.try_recv() {
+                    Ok(next) => {
+                        should_close = encode_write_cmd(&mut wire, &mut shaper, next);
+                        count += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if !wire.is_empty() {
+                let records = {
+                    let pf = writer_padding.read().unwrap_or_else(|e| e.into_inner());
+                    shaper.shape_write(&wire, &pf)
+                };
+                let write_res = tokio::select! {
+                    biased;
+                    _ = writer_closed.changed() => None,
+                    r = async {
+                        for rec in &records {
+                            tls_write.write_all(rec).await?;
+                            tls_write.flush().await?;
+                        }
+                        Ok::<(), io::Error>(())
+                    } => Some(r),
+                };
+                match write_res {
+                    None => break,
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        debug!("anytls writer failed on session {}: {e}", writer_sess.seq);
+                        writer_sess
+                            .disconnect_reason
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert_with(|| format!("AnyTLS 写入连接断开: {e}"));
+                        // 给 `reader_task` 一小段时间，去消化 `tls_read` 里已经躺着的
+                        // `CMD_ALERT` 或 HTTP 回退字节，然后再触发 `closed_rx`
+                        //（那会取消 `reader_task`）。
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            writer_closed.changed(),
+                        )
+                        .await;
+                        writer_sess.close();
+                        return;
+                    }
+                }
+            }
+            if should_close {
+                break;
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), tls_write.shutdown()).await;
+        writer_sess.close();
+    });
+}
+
+/// 读任务拥有 TLS 读半边，并分发入站的 AnyTLS 帧。
+/// 同时等 `closed_rx`，这样 `session.close()` 会立刻丢掉 `tls_read`，
+/// 而不是在远端 FIN 被 NAT 弄丢时泄漏一只僵尸的已建立 TCP 套接字。
+fn spawn_reader_task(
+    reader_sess: Arc<AnyTlsSession>,
+    reader_padding: Arc<RwLock<PaddingFactory>>,
+    mut tls_read: tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+    server_settings_tx: watch::Sender<Option<u8>>,
+) {
+    let mut reader_closed = reader_sess.closed_rx.clone();
+    tokio::spawn(async move {
+        loop {
+            if *reader_closed.borrow() {
+                break;
+            }
+            let verified = reader_sess.verified_peer.load(Ordering::Relaxed);
+            let frame_res = tokio::select! {
+                biased;
+                _ = reader_closed.changed() => {
+                    if *reader_closed.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = read_server_frame(&mut tls_read, verified) => res,
+            };
+            let (hdr, payload) = match frame_res {
+                ServerReadOutcome::Frame(hdr, payload) => (hdr, payload),
+                ServerReadOutcome::PreAuthFallback(other) => {
+                    debug!(
+                        "anytls session {} received non-AnyTLS pre-auth byte 0x{other:02x}",
+                        reader_sess.seq
+                    );
+                    *reader_sess
+                        .auth_rejected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                        "AnyTLS 鉴权失败（收到非 AnyTLS 回退响应 0x{other:02x}，请检查密钥）"
+                    ));
+                    break;
+                }
+                ServerReadOutcome::Io(e) => {
+                    debug!("anytls session {} read ended: {e}", reader_sess.seq);
+                    reader_sess
+                        .disconnect_reason
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(|| format!("AnyTLS 连接断开: {e}"));
+                    break;
+                }
+            };
+            if !reader_sess
+                .dispatch_server_frame(hdr, payload, &reader_padding, &server_settings_tx)
+                .await
+            {
+                break;
+            }
+        }
+        reader_sess.close();
+    });
+}
+
 pub(crate) struct AnyTlsSession {
     pub(super) seq: u64,
     pub(super) write_tx: mpsc::Sender<WriteCmd>,
@@ -234,38 +468,22 @@ impl AnyTlsSession {
         tls_timeout: Duration,
         auth_timeout: Duration,
     ) -> Result<Arc<Self>> {
-        let tcp = tokio::time::timeout(
-            tcp_timeout,
-            crate::direct::connect_tcp_bypassing_tun(server_addr),
+        let (tls, pad_md5) = connect_and_auth_tls(
+            server_addr,
+            server_name,
+            token,
+            tls_config,
+            &padding,
+            DialTimeouts {
+                tcp: tcp_timeout,
+                tls: tls_timeout,
+                auth: auth_timeout,
+            },
         )
-        .await
-        .with_context(|| format!("TCP 连接 {server_addr} 超时"))?
-        .with_context(|| format!("TCP 连接 {server_addr} 失败"))?;
-        let _ = tcp.set_nodelay(true);
-        configure_tcp_keepalive(&tcp);
+        .await?;
 
-        let connector = TlsConnector::from(tls_config);
-        let mut tls = tokio::time::timeout(tls_timeout, connector.connect(server_name, tcp))
-            .await
-            .context("AnyTLS TLS 握手超时")?
-            .context("AnyTLS TLS 握手失败")?;
-
-        let (pad0_len, pad_md5) = {
-            let pf = padding.read().unwrap_or_else(|e| e.into_inner());
-            (pf.padding0_len(), pf.md5.clone())
-        };
-        let auth_hdr = encode_auth_header(token, pad0_len);
-        tokio::time::timeout(auth_timeout, async {
-            tls.write_all(&auth_hdr)
-                .await
-                .context("发送 AnyTLS 认证头失败")?;
-            tls.flush().await.context("刷新 AnyTLS 认证头失败")
-        })
-        .await
-        .context("发送 AnyTLS 认证头超时")??;
-
-        let (tls_read, mut tls_write) = tokio::io::split(tls);
-        let (write_tx, mut write_rx) = mpsc::channel::<WriteCmd>(SESSION_TX_QUEUE);
+        let (tls_read, tls_write) = tokio::io::split(tls);
+        let (write_tx, write_rx) = mpsc::channel::<WriteCmd>(SESSION_TX_QUEUE);
         let (closed_tx, closed_rx) = watch::channel(false);
         let (server_settings_tx, server_settings_rx) = watch::channel(None);
 
@@ -290,265 +508,14 @@ impl AnyTlsSession {
             slow_stream_timeout_ms: AtomicU64::new(SLOW_STREAM_SEND_TIMEOUT.as_millis() as u64),
         });
 
-        // 写任务拥有 TLS 写半边和有状态的 PaddingShaper。
-        // 空闲时以及堵在套接字写里时都盯着 `closed_rx`，这样即使 `close()` 时 `write_tx`
-        // 是满的、`WriteCmd::Close` 没能入队，`session.close()` 也总能结束这个任务并释放操作系统套接字。
-        let writer_sess = session.clone();
-        let writer_padding = padding.clone();
-        let mut writer_closed = session.closed_rx.clone();
-        tokio::spawn(async move {
-            let mut shaper = PaddingShaper::new(true);
-            shaper.set_buffering(start_buffering);
-            let mut wire = Vec::with_capacity(CLIENT_WRITE_BATCH_BYTES);
-            let encode_into =
-                |out: &mut Vec<u8>, shaper: &mut PaddingShaper, cmd: WriteCmd| -> bool {
-                    match cmd {
-                        WriteCmd::Control {
-                            cmd,
-                            stream_id,
-                            data,
-                            set_buffering,
-                        } => {
-                            if let Some(b) = set_buffering {
-                                shaper.set_buffering(b);
-                            }
-                            match encode_frame(cmd, stream_id, &data) {
-                                Ok(bytes) => out.extend_from_slice(&bytes),
-                                Err(e) => warn!("anytls encode control frame failed: {e:#}"),
-                            }
-                            false
-                        }
-                        WriteCmd::Data { stream_id, data } => {
-                            for chunk in data.chunks(MAX_PSH_PAYLOAD) {
-                                if let Ok(frame) = encode_frame(CMD_PSH, stream_id, chunk) {
-                                    out.extend_from_slice(&frame);
-                                }
-                            }
-                            false
-                        }
-                        WriteCmd::Close => true,
-                    }
-                };
-            loop {
-                if *writer_closed.borrow() {
-                    break;
-                }
-                let first_cmd = tokio::select! {
-                    biased;
-                    _ = writer_closed.changed() => break,
-                    c = write_rx.recv() => match c {
-                        Some(cmd) => cmd,
-                        None => break,
-                    }
-                };
-                wire.clear();
-                let mut should_close = encode_into(&mut wire, &mut shaper, first_cmd);
-                let mut count = 1usize;
-
-                // 只在最初的 PaddingShaper 阶段结束之后才合并排队的帧，
-                // 会话启动期间仍按包精确整形 TLS 记录。
-                while !should_close
-                    && !shaper.is_shaping()
-                    && wire.len() < CLIENT_WRITE_BATCH_BYTES
-                    && count < CLIENT_WRITE_BATCH_MAX_CMDS
-                {
-                    match write_rx.try_recv() {
-                        Ok(next) => {
-                            should_close = encode_into(&mut wire, &mut shaper, next);
-                            count += 1;
-                        }
-                        Err(_) => break,
-                    }
-                }
-
-                if !wire.is_empty() {
-                    let records = {
-                        let pf = writer_padding.read().unwrap_or_else(|e| e.into_inner());
-                        shaper.shape_write(&wire, &pf)
-                    };
-                    let write_res = tokio::select! {
-                        biased;
-                        _ = writer_closed.changed() => None,
-                        r = async {
-                            for rec in &records {
-                                tls_write.write_all(rec).await?;
-                                tls_write.flush().await?;
-                            }
-                            Ok::<(), io::Error>(())
-                        } => Some(r),
-                    };
-                    match write_res {
-                        None => break,
-                        Some(Ok(())) => {}
-                        Some(Err(e)) => {
-                            debug!("anytls writer failed on session {}: {e}", writer_sess.seq);
-                            writer_sess
-                                .disconnect_reason
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get_or_insert_with(|| format!("AnyTLS 写入连接断开: {e}"));
-                            // 给 `reader_task` 一小段时间，去消化 `tls_read` 里已经躺着的
-                            // `CMD_ALERT` 或 HTTP 回退字节，然后再触发 `closed_rx`
-                            //（那会取消 `reader_task`）。
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(100),
-                                writer_closed.changed(),
-                            )
-                            .await;
-                            writer_sess.close();
-                            return;
-                        }
-                    }
-                }
-                if should_close {
-                    break;
-                }
-            }
-            let _ = tokio::time::timeout(Duration::from_millis(200), tls_write.shutdown()).await;
-            writer_sess.close();
-        });
-
-        // 读任务拥有 TLS 读半边，并分发入站的 AnyTLS 帧。
-        // 同时等 `closed_rx`，这样 `session.close()` 会立刻丢掉 `tls_read`，
-        // 而不是在远端 FIN 被 NAT 弄丢时泄漏一只僵尸的已建立 TCP 套接字。
-        let reader_sess = session.clone();
-        let reader_padding = padding.clone();
-        let mut reader_closed = session.closed_rx.clone();
-        tokio::spawn(async move {
-            let mut tls_read = tls_read;
-            loop {
-                if *reader_closed.borrow() {
-                    break;
-                }
-                let verified = reader_sess.verified_peer.load(Ordering::Relaxed);
-                let frame_res = tokio::select! {
-                    biased;
-                    _ = reader_closed.changed() => {
-                        if *reader_closed.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    res = read_server_frame(&mut tls_read, verified) => res,
-                };
-                let (hdr, payload) = match frame_res {
-                    ServerReadOutcome::Frame(hdr, payload) => (hdr, payload),
-                    ServerReadOutcome::PreAuthFallback(other) => {
-                        debug!(
-                            "anytls session {} received non-AnyTLS pre-auth byte 0x{other:02x}",
-                            reader_sess.seq
-                        );
-                        *reader_sess
-                            .auth_rejected
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                            "AnyTLS 鉴权失败（收到非 AnyTLS 回退响应 0x{other:02x}，请检查密钥）"
-                        ));
-                        break;
-                    }
-                    ServerReadOutcome::Io(e) => {
-                        debug!("anytls session {} read ended: {e}", reader_sess.seq);
-                        reader_sess
-                            .disconnect_reason
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get_or_insert_with(|| format!("AnyTLS 连接断开: {e}"));
-                        break;
-                    }
-                };
-                match hdr.cmd {
-                    CMD_PSH => {
-                        if !payload.is_empty()
-                            && let Some(slot) =
-                                reader_sess.streams.get(&hdr.stream_id).map(|e| e.clone())
-                        {
-                            reader_sess
-                                .deliver(hdr.stream_id, &slot, StreamEvent::Data(payload))
-                                .await;
-                        }
-                    }
-                    CMD_SYNACK => {
-                        if let Some(slot) =
-                            reader_sess.streams.get(&hdr.stream_id).map(|e| e.clone())
-                        {
-                            if let Some(notify) = slot.synack_notify.lock().unwrap().take() {
-                                let _ = notify.send(());
-                            }
-                            if payload.is_empty() {
-                                reader_sess
-                                    .deliver(hdr.stream_id, &slot, StreamEvent::SynAckOk)
-                                    .await;
-                            } else {
-                                let msg = String::from_utf8_lossy(&payload).into_owned();
-                                reader_sess.streams.remove(&hdr.stream_id);
-                                reader_sess
-                                    .deliver(hdr.stream_id, &slot, StreamEvent::SynAckErr(msg))
-                                    .await;
-                            }
-                        }
-                    }
-                    CMD_FIN => {
-                        if let Some((_, slot)) = reader_sess.streams.remove(&hdr.stream_id) {
-                            // FIN 上绝不等待：队列满了就丢掉我们最后的 `Sender`（那个槽），
-                            // 通道关闭后，接收方把已排队的数据排空就会看到 EOF。
-                            let _ = slot.tx.try_send(StreamEvent::Eof);
-                        }
-                    }
-                    CMD_WASTE => {}
-                    CMD_SERVER_SETTINGS => {
-                        reader_sess.verified_peer.store(true, Ordering::Relaxed);
-                        let map = decode_string_map(&payload);
-                        if let Some(v) = map.get("v").and_then(|s| s.parse::<u8>().ok()) {
-                            reader_sess.peer_version.store(v, Ordering::Relaxed);
-                            let _ = server_settings_tx.send(Some(v));
-                        }
-                    }
-                    CMD_UPDATE_PADDING_SCHEME => {
-                        if let Some(updated) = PaddingFactory::parse(&payload) {
-                            info!(
-                                "AnyTLS 服务端下发新填充策略 (stop={}, md5={})",
-                                updated.stop, updated.md5
-                            );
-                            *reader_padding.write().unwrap_or_else(|e| e.into_inner()) = updated;
-                        }
-                    }
-                    CMD_ALERT => {
-                        let msg = String::from_utf8_lossy(&payload).into_owned();
-                        warn!("AnyTLS server alert: {msg}");
-                        *reader_sess
-                            .auth_rejected
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            Some(format!("服务端拒绝连接: {msg}"));
-                        break;
-                    }
-                    CMD_HEART_REQUEST => {
-                        let _ = reader_sess.write_tx.try_send(WriteCmd::Control {
-                            cmd: CMD_HEART_RESPONSE,
-                            stream_id: hdr.stream_id,
-                            data: Vec::new(),
-                            set_buffering: None,
-                        });
-                    }
-                    CMD_HEART_RESPONSE => {
-                        reader_sess.verified_peer.store(true, Ordering::Relaxed);
-                        if let Some((_, tx)) = reader_sess.heart_waiters.remove(&hdr.stream_id) {
-                            let _ = tx.send(Instant::now());
-                        }
-                    }
-                    other => {
-                        if !reader_sess.verified_peer.load(Ordering::Relaxed) {
-                            debug!(
-                                "anytls session {} received unexpected pre-auth cmd 0x{other:02x}",
-                                reader_sess.seq
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-            reader_sess.close();
-        });
+        spawn_writer_task(
+            session.clone(),
+            padding.clone(),
+            tls_write,
+            write_rx,
+            start_buffering,
+        );
+        spawn_reader_task(session.clone(), padding, tls_read, server_settings_tx);
 
         // 协议要求：每个新的客户端会话必须先发 `cmdSettings`。
         // 有保护：这次 `await` 被取消时，刚拉起来的任务不能把套接字留着。
@@ -575,6 +542,102 @@ impl AnyTlsSession {
             })?;
 
         Ok(guard.disarm())
+    }
+
+    async fn dispatch_server_frame(
+        &self,
+        hdr: FrameHeader,
+        payload: Bytes,
+        reader_padding: &Arc<RwLock<PaddingFactory>>,
+        server_settings_tx: &watch::Sender<Option<u8>>,
+    ) -> bool {
+        match hdr.cmd {
+            CMD_PSH => {
+                if !payload.is_empty()
+                    && let Some(slot) = self.streams.get(&hdr.stream_id).map(|e| e.clone())
+                {
+                    self.deliver(hdr.stream_id, &slot, StreamEvent::Data(payload))
+                        .await;
+                }
+            }
+            CMD_SYNACK => {
+                if let Some(slot) = self.streams.get(&hdr.stream_id).map(|e| e.clone()) {
+                    if let Some(notify) = slot
+                        .synack_notify
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let _ = notify.send(());
+                    }
+                    if payload.is_empty() {
+                        self.deliver(hdr.stream_id, &slot, StreamEvent::SynAckOk)
+                            .await;
+                    } else {
+                        let msg = String::from_utf8_lossy(&payload).into_owned();
+                        self.streams.remove(&hdr.stream_id);
+                        self.deliver(hdr.stream_id, &slot, StreamEvent::SynAckErr(msg))
+                            .await;
+                    }
+                }
+            }
+            CMD_FIN => {
+                if let Some((_, slot)) = self.streams.remove(&hdr.stream_id) {
+                    // FIN 上绝不等待：队列满了就丢掉我们最后的 `Sender`（那个槽），
+                    // 通道关闭后，接收方把已排队的数据排空就会看到 EOF。
+                    let _ = slot.tx.try_send(StreamEvent::Eof);
+                }
+            }
+            CMD_WASTE => {}
+            CMD_SERVER_SETTINGS => {
+                self.verified_peer.store(true, Ordering::Relaxed);
+                let map = decode_string_map(&payload);
+                if let Some(v) = map.get("v").and_then(|s| s.parse::<u8>().ok()) {
+                    self.peer_version.store(v, Ordering::Relaxed);
+                    let _ = server_settings_tx.send(Some(v));
+                }
+            }
+            CMD_UPDATE_PADDING_SCHEME => {
+                if let Some(updated) = PaddingFactory::parse(&payload) {
+                    info!(
+                        "AnyTLS 服务端下发新填充策略 (stop={}, md5={})",
+                        updated.stop, updated.md5
+                    );
+                    *reader_padding.write().unwrap_or_else(|e| e.into_inner()) = updated;
+                }
+            }
+            CMD_ALERT => {
+                let msg = String::from_utf8_lossy(&payload).into_owned();
+                warn!("AnyTLS server alert: {msg}");
+                *self.auth_rejected.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("服务端拒绝连接: {msg}"));
+                return false;
+            }
+            CMD_HEART_REQUEST => {
+                let _ = self.write_tx.try_send(WriteCmd::Control {
+                    cmd: CMD_HEART_RESPONSE,
+                    stream_id: hdr.stream_id,
+                    data: Vec::new(),
+                    set_buffering: None,
+                });
+            }
+            CMD_HEART_RESPONSE => {
+                self.verified_peer.store(true, Ordering::Relaxed);
+                if let Some((_, tx)) = self.heart_waiters.remove(&hdr.stream_id) {
+                    let _ = tx.send(Instant::now());
+                }
+            }
+            other => {
+                if !self.verified_peer.load(Ordering::Relaxed) {
+                    debug!(
+                        "anytls session {} received unexpected pre-auth cmd 0x{other:02x}",
+                        self.seq
+                    );
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn is_closed(&self) -> bool {

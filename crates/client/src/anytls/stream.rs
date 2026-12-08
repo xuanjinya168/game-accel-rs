@@ -52,7 +52,7 @@ impl Drop for StreamGuard {
             && let Some(pool) = &self.session.idle_pool
         {
             let evicted = {
-                let mut guard = pool.lock().unwrap();
+                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
                 guard.insert(self.session.seq, (Instant::now(), self.session.clone()));
                 let mut extra = Vec::new();
                 while guard.len() > MAX_IDLE_SESSIONS {

@@ -350,32 +350,9 @@ async fn run_client(
     };
     // 主节点和国内节点的握手同时进行（仅双节点模式）。
     // 主节点是必须成功的；国内节点尽力而为，失败就降级成直连。
-    let want_secondary = opts.route_mode.get() == crate::rules::RouteMode::Dual
-        && opts.secondary.is_some()
-        && opts.domestic == DomesticEgress::Secondary;
-    let secondary_opts = if want_secondary {
-        opts.secondary.clone()
-    } else {
-        None
-    };
-    let mut primary_rx = shutdown_rx.clone();
-    let mut secondary_rx = shutdown_rx.clone();
-    let primary_log = log_tx.clone();
-    let secondary_log = log_tx.clone();
-
-    let (primary_res, secondary_res) = tokio::join!(
-        connect_upstream(&opts.primary, &mut primary_rx, &primary_log, "主节点"),
-        async move {
-            match secondary_opts {
-                Some(o) => {
-                    connect_upstream(&o, &mut secondary_rx, &secondary_log, "国内节点").await
-                }
-                None => Ok(None),
-            }
-        },
-    );
-
-    let Some(primary) = primary_res? else {
+    let Some((primary, secondary_res)) =
+        dial_session_upstreams(&opts, &shutdown_rx, &log_tx).await?
+    else {
         return Ok(());
     };
     if *shutdown_rx.borrow() {
@@ -395,65 +372,11 @@ async fn run_client(
     }
 
     // 国内车道失败或已死，只把中国这一桶降级成直连。
-    let mut domestic = if opts.route_mode.get() == crate::rules::RouteMode::Dual {
-        opts.domestic
-    } else {
-        DomesticEgress::Direct
-    };
-    let secondary = match secondary_res {
-        Ok(Some(up)) => Some(up),
-        Ok(None) => {
-            if domestic == DomesticEgress::Secondary {
-                domestic = DomesticEgress::Direct;
-            }
-            None
-        }
-        Err(e) => {
-            emit(format!("国内节点连接失败（{e:#}），国内流量回退直连"));
-            domestic = DomesticEgress::Direct;
-            None
-        }
-    };
-    let domestic_cell = DomesticEgressCell::new(domestic);
+    let (secondary, domestic_cell) = resolve_domestic_egress(&opts, secondary_res, &emit);
     let listener = bind_mixed_proxy(opts.listen).await?;
 
     let initial_rtt = primary.initial_rtt_ms;
-    stats
-        .connected_at_unix
-        .store(protocol::unix_now_secs(), Ordering::Relaxed);
-    stats.rtt_ms.store(initial_rtt, Ordering::Relaxed);
-    stats.jitter_tenths_ms.store(0, Ordering::Relaxed);
-    stats.loss_bps.store(0, Ordering::Relaxed);
-    stats.dup_active.store(false, Ordering::Relaxed);
-    if let Some(sec) = &secondary {
-        let sec_rtt = sec.initial_rtt_ms;
-        stats.secondary_rtt_ms.store(sec_rtt, Ordering::Relaxed);
-        stats.secondary_connected.store(true, Ordering::Relaxed);
-    } else {
-        stats.secondary_rtt_ms.store(0, Ordering::Relaxed);
-        stats.secondary_connected.store(false, Ordering::Relaxed);
-    }
-    if opts.primary.protocol.is_tcp() {
-        emit(format!(
-            "主节点 AnyTLS (TCP) 隧道已连接并认证成功 [{}] ({}，初始 RTT {} ms)",
-            opts.primary.protocol.label(),
-            primary.server_addr,
-            initial_rtt
-        ));
-    } else {
-        emit(format!(
-            "主节点双通道已连接并认证成功 [{}] ({}，游戏 UDP 通道初始 RTT {} ms)",
-            opts.primary.protocol.label(),
-            primary.server_addr,
-            initial_rtt
-        ));
-    }
-    if let Some(sec) = &secondary {
-        emit(format!(
-            "国内节点已连接 ({}，RTT {} ms)，国内流量将走该隧道",
-            sec.server_addr, sec.initial_rtt_ms
-        ));
-    }
+    init_session_stats_and_logs(&opts, &stats, &primary, secondary.as_ref(), &emit);
 
     // 主节点看门狗：任一车道死亡（空闲超时、服务端重启，或套接字比 2 秒路由监视更早发现的网络变化）
     // 都会拆掉整个会话，并记下非主动断开的原因，这样 CLI 和调用方不会把它当成用户主动停止。
@@ -488,48 +411,7 @@ async fn run_client(
     });
 
     // 每 1 秒采样一次链路健康（主节点，以及可选的副节点 RTT）
-    let rtt_primary = primary.rtt_handle();
-    let rtt_secondary = secondary.as_ref().map(Upstream::rtt_handle);
-    let rtt_stats = stats.clone();
-    let rtt_pacer = primary.tunnel.pacer().cloned();
-    let rtt_task = tokio::spawn(async move {
-        let mut jitter_est = JitterEstimator::default();
-        let _ = jitter_est.observe_rtt_ms(initial_rtt);
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tick_index: u64 = 0;
-        loop {
-            tick.tick().await;
-            tick_index = tick_index.wrapping_add(1);
-            if rtt_primary.is_closed() {
-                break;
-            }
-            if let Some(rtt) = rtt_primary.sample_rtt_ms(tick_index).await {
-                let jitter_tenths = jitter_est.observe_rtt_ms(rtt);
-                rtt_stats.rtt_ms.store(rtt, Ordering::Relaxed);
-                rtt_stats
-                    .jitter_tenths_ms
-                    .store(jitter_tenths, Ordering::Relaxed);
-            }
-            if let Some(pacer) = &rtt_pacer {
-                rtt_stats
-                    .loss_bps
-                    .store(pacer.loss_bps(), Ordering::Relaxed);
-                rtt_stats
-                    .dup_active
-                    .store(pacer.is_dup_active(), Ordering::Relaxed);
-            } else {
-                rtt_stats.loss_bps.store(0, Ordering::Relaxed);
-                rtt_stats.dup_active.store(false, Ordering::Relaxed);
-            }
-            if let Some(sec_handle) = &rtt_secondary
-                && !sec_handle.is_closed()
-                && let Some(sec_rtt) = sec_handle.sample_rtt_ms(tick_index).await
-            {
-                rtt_stats.secondary_rtt_ms.store(sec_rtt, Ordering::Relaxed);
-            }
-        }
-    });
+    let rtt_task = spawn_rtt_sampler(&primary, secondary.as_ref(), stats.clone(), initial_rtt);
 
     let tunnels = Tunnels::new(
         primary.tunnel.clone(),
@@ -606,38 +488,20 @@ async fn run_client(
             tun_ready = Some(rx);
             (lease.as_mut().and_then(|lease| lease.tun.take()), tx)
         };
-        let tun_tunnels = tunnels.clone();
-        let tun_stats = stats.clone();
-        let tun_log_tx = log_tx.clone();
-        let tun_shutdown = shutdown_rx.clone();
-        let tun_shutdown_tx = shutdown_tx.clone();
-        let tun_router = router.clone();
-        let tun_err_tx = log_tx.clone();
-        Some(tokio::spawn(async move {
-            let res = tun_mode::run_tun_mode(
-                #[cfg(not(target_os = "macos"))]
-                server_ips,
-                tun_tunnels,
-                tun_stats,
-                tun_router,
-                tun_log_tx,
-                tun_shutdown,
-                #[cfg(target_os = "macos")]
-                device,
-                #[cfg(target_os = "macos")]
-                ready,
-            )
-            .await;
-            if let Err(e) = &res {
-                warn!("TUN 模式异常: {e:#}");
-                if let Some(tx) = &tun_err_tx {
-                    let _ = tx.send(format!("TUN 模式异常: {e:#}"));
-                }
-                // 拆掉整个会话，而不是留下半死的僵尸：界面还是绿的，TUN 流量却被黑洞了。
-                let _ = tun_shutdown_tx.send(true);
-            }
-            res
-        }))
+        Some(spawn_tun_task(
+            #[cfg(not(target_os = "macos"))]
+            server_ips,
+            tunnels.clone(),
+            stats.clone(),
+            router.clone(),
+            log_tx.clone(),
+            shutdown_rx.clone(),
+            shutdown_tx.clone(),
+            #[cfg(target_os = "macos")]
+            device,
+            #[cfg(target_os = "macos")]
+            ready,
+        ))
     } else {
         None
     };
@@ -646,22 +510,12 @@ async fn run_client(
     // 都会立刻拆掉会话（而不是在黑洞路径上等空闲超时或 TCP 保活），
     // 并抛出 `ConnectError::NetworkChanged`，让调用方用新的退避预算马上重连。
     let net_change: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
-    let _net_watch_guard = {
-        let slot = net_change.clone();
-        let tx = shutdown_tx.clone();
-        let log = log_tx.clone();
-        let dest = primary.server_addr;
-        AbortOnDrop(tokio::spawn(async move {
-            let change = netwatch::wait_for_change(dest).await;
-            let msg = format!("{}，正在主动断开并立即重连", change.describe());
-            warn!("{msg}");
-            if let Some(tx) = &log {
-                let _ = tx.send(msg.clone());
-            }
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-            let _ = tx.send(true);
-        }))
-    };
+    let _net_watch_guard = spawn_netwatch_guard(
+        primary.server_addr,
+        net_change.clone(),
+        shutdown_tx.clone(),
+        log_tx.clone(),
+    );
 
     #[cfg(target_os = "macos")]
     let ready = match tun_ready {
@@ -764,6 +618,223 @@ async fn run_client(
     res
 }
 
+async fn dial_session_upstreams(
+    opts: &ClientOptions,
+    shutdown_rx: &watch::Receiver<bool>,
+    log_tx: &Option<mpsc::UnboundedSender<String>>,
+) -> Result<Option<(Upstream, Result<Option<Upstream>>)>> {
+    let want_secondary = opts.route_mode.get() == crate::rules::RouteMode::Dual
+        && opts.secondary.is_some()
+        && opts.domestic == DomesticEgress::Secondary;
+    let secondary_opts = if want_secondary {
+        opts.secondary.clone()
+    } else {
+        None
+    };
+    let mut primary_rx = shutdown_rx.clone();
+    let mut secondary_rx = shutdown_rx.clone();
+    let primary_log = log_tx.clone();
+    let secondary_log = log_tx.clone();
+
+    let (primary_res, secondary_res) = tokio::join!(
+        connect_upstream(&opts.primary, &mut primary_rx, &primary_log, "主节点"),
+        async move {
+            match secondary_opts {
+                Some(o) => {
+                    connect_upstream(&o, &mut secondary_rx, &secondary_log, "国内节点").await
+                }
+                None => Ok(None),
+            }
+        },
+    );
+
+    let Some(primary) = primary_res? else {
+        return Ok(None);
+    };
+    Ok(Some((primary, secondary_res)))
+}
+
+fn resolve_domestic_egress(
+    opts: &ClientOptions,
+    secondary_res: Result<Option<Upstream>>,
+    emit: &impl Fn(String),
+) -> (Option<Upstream>, Arc<DomesticEgressCell>) {
+    let mut domestic = if opts.route_mode.get() == crate::rules::RouteMode::Dual {
+        opts.domestic
+    } else {
+        DomesticEgress::Direct
+    };
+    let secondary = match secondary_res {
+        Ok(Some(up)) => Some(up),
+        Ok(None) => {
+            if domestic == DomesticEgress::Secondary {
+                domestic = DomesticEgress::Direct;
+            }
+            None
+        }
+        Err(e) => {
+            emit(format!("国内节点连接失败（{e:#}），国内流量回退直连"));
+            domestic = DomesticEgress::Direct;
+            None
+        }
+    };
+    (secondary, DomesticEgressCell::new(domestic))
+}
+
+fn init_session_stats_and_logs(
+    opts: &ClientOptions,
+    stats: &ClientStats,
+    primary: &Upstream,
+    secondary: Option<&Upstream>,
+    emit: &impl Fn(String),
+) {
+    let initial_rtt = primary.initial_rtt_ms;
+    stats
+        .connected_at_unix
+        .store(protocol::unix_now_secs(), Ordering::Relaxed);
+    stats.rtt_ms.store(initial_rtt, Ordering::Relaxed);
+    stats.jitter_tenths_ms.store(0, Ordering::Relaxed);
+    stats.loss_bps.store(0, Ordering::Relaxed);
+    stats.dup_active.store(false, Ordering::Relaxed);
+    if let Some(sec) = secondary {
+        stats
+            .secondary_rtt_ms
+            .store(sec.initial_rtt_ms, Ordering::Relaxed);
+        stats.secondary_connected.store(true, Ordering::Relaxed);
+    } else {
+        stats.secondary_rtt_ms.store(0, Ordering::Relaxed);
+        stats.secondary_connected.store(false, Ordering::Relaxed);
+    }
+    if opts.primary.protocol.is_tcp() {
+        emit(format!(
+            "主节点 AnyTLS (TCP) 隧道已连接并认证成功 [{}] ({}，初始 RTT {} ms)",
+            opts.primary.protocol.label(),
+            primary.server_addr,
+            initial_rtt
+        ));
+    } else {
+        emit(format!(
+            "主节点双通道已连接并认证成功 [{}] ({}，游戏 UDP 通道初始 RTT {} ms)",
+            opts.primary.protocol.label(),
+            primary.server_addr,
+            initial_rtt
+        ));
+    }
+    if let Some(sec) = secondary {
+        emit(format!(
+            "国内节点已连接 ({}，RTT {} ms)，国内流量将走该隧道",
+            sec.server_addr, sec.initial_rtt_ms
+        ));
+    }
+}
+
+fn spawn_rtt_sampler(
+    primary: &Upstream,
+    secondary: Option<&Upstream>,
+    rtt_stats: Arc<ClientStats>,
+    initial_rtt: u64,
+) -> tokio::task::JoinHandle<()> {
+    let rtt_primary = primary.rtt_handle();
+    let rtt_secondary = secondary.map(Upstream::rtt_handle);
+    let rtt_pacer = primary.tunnel.pacer().cloned();
+    tokio::spawn(async move {
+        let mut jitter_est = JitterEstimator::default();
+        let _ = jitter_est.observe_rtt_ms(initial_rtt);
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_index: u64 = 0;
+        loop {
+            tick.tick().await;
+            tick_index = tick_index.wrapping_add(1);
+            if rtt_primary.is_closed() {
+                break;
+            }
+            if let Some(rtt) = rtt_primary.sample_rtt_ms(tick_index).await {
+                let jitter_tenths = jitter_est.observe_rtt_ms(rtt);
+                rtt_stats.rtt_ms.store(rtt, Ordering::Relaxed);
+                rtt_stats
+                    .jitter_tenths_ms
+                    .store(jitter_tenths, Ordering::Relaxed);
+            }
+            if let Some(pacer) = &rtt_pacer {
+                rtt_stats
+                    .loss_bps
+                    .store(pacer.loss_bps(), Ordering::Relaxed);
+                rtt_stats
+                    .dup_active
+                    .store(pacer.is_dup_active(), Ordering::Relaxed);
+            } else {
+                rtt_stats.loss_bps.store(0, Ordering::Relaxed);
+                rtt_stats.dup_active.store(false, Ordering::Relaxed);
+            }
+            if let Some(sec_handle) = &rtt_secondary
+                && !sec_handle.is_closed()
+                && let Some(sec_rtt) = sec_handle.sample_rtt_ms(tick_index).await
+            {
+                rtt_stats.secondary_rtt_ms.store(sec_rtt, Ordering::Relaxed);
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tun_task(
+    #[cfg(not(target_os = "macos"))] server_ips: Vec<std::net::IpAddr>,
+    tun_tunnels: Arc<Tunnels>,
+    tun_stats: Arc<ClientStats>,
+    tun_router: Arc<Router>,
+    tun_log_tx: Option<mpsc::UnboundedSender<String>>,
+    tun_shutdown: watch::Receiver<bool>,
+    tun_shutdown_tx: watch::Sender<bool>,
+    #[cfg(target_os = "macos")] device: Option<tun_rs::AsyncDevice>,
+    #[cfg(target_os = "macos")] ready: tokio::sync::oneshot::Sender<()>,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let tun_err_tx = tun_log_tx.clone();
+    tokio::spawn(async move {
+        let res = tun_mode::run_tun_mode(
+            #[cfg(not(target_os = "macos"))]
+            server_ips,
+            tun_tunnels,
+            tun_stats,
+            tun_router,
+            tun_log_tx,
+            tun_shutdown,
+            #[cfg(target_os = "macos")]
+            device,
+            #[cfg(target_os = "macos")]
+            ready,
+        )
+        .await;
+        if let Err(e) = &res {
+            warn!("TUN 模式异常: {e:#}");
+            if let Some(tx) = &tun_err_tx {
+                let _ = tx.send(format!("TUN 模式异常: {e:#}"));
+            }
+            // 拆掉整个会话，而不是留下半死的僵尸：界面还是绿的，TUN 流量却被黑洞了。
+            let _ = tun_shutdown_tx.send(true);
+        }
+        res
+    })
+}
+
+fn spawn_netwatch_guard(
+    dest: SocketAddr,
+    slot: Arc<std::sync::Mutex<Option<String>>>,
+    tx: watch::Sender<bool>,
+    log: Option<mpsc::UnboundedSender<String>>,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let change = netwatch::wait_for_change(dest).await;
+        let msg = format!("{}，正在主动断开并立即重连", change.describe());
+        warn!("{msg}");
+        if let Some(tx) = &log {
+            let _ = tx.send(msg.clone());
+        }
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        let _ = tx.send(true);
+    }))
+}
+
 pub(crate) fn resolve_session_exit(
     is_user_stop: bool,
     proxy_res: Result<()>,
@@ -836,28 +907,8 @@ async fn connect_upstream(
 
     // 端点按地址族绑定（IPv4 套接字到不了 IPv6 节点），
     // 只有故障转移到另一地址族的候选时才重建。
-    let make_endpoints = |server: SocketAddr| -> Result<(Endpoint, Endpoint)> {
-        let bind_addr = unspecified_bind_for(server);
-        let tcp_sock = bind_tuned_udp_socket(bind_addr, 8 * 1024 * 1024)?;
-        crate::direct::pin_udp_socket_to_active_physical_if(&tcp_sock, server);
-        let mut tcp_ep = Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            tcp_sock,
-            Arc::new(quinn::TokioRuntime),
-        )?;
-        tcp_ep.set_default_client_config(tcp_config.clone());
-        let udp_sock = bind_tuned_udp_socket(bind_addr, 2 * 1024 * 1024)?;
-        crate::direct::pin_udp_socket_to_active_physical_if(&udp_sock, server);
-        let mut udp_ep = Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            udp_sock,
-            Arc::new(quinn::TokioRuntime),
-        )?;
-        udp_ep.set_default_client_config(udp_config.clone());
-        Ok((tcp_ep, udp_ep))
-    };
+    let make_endpoints =
+        |server: SocketAddr| build_quic_endpoints(server, &tcp_config, &udp_config);
 
     let close_endpoints = |tcp_ep: &Endpoint, udp_ep: &Endpoint, reason: &[u8]| {
         tcp_ep.close(0u32.into(), reason);
@@ -991,49 +1042,8 @@ async fn connect_upstream(
 
     // 专用 UDP 车道上的后台 QUIC 数据报接收，按 flow_id 分发
     let udp_dispatch: UdpDispatchMap = Arc::new(DashMap::new());
-    let dgram_task = {
-        let dispatch = udp_dispatch.clone();
-        let dgram_conn = udp_conn.clone();
-        let dgram_proto = opts.protocol;
-        AbortOnDrop(tokio::spawn(async move {
-            let mut hy2_reasm = Hy2UdpReassembler::default();
-            while let Ok(raw) = dgram_conn.read_datagram().await {
-                match dgram_proto {
-                    NodeProtocol::Gacl => match UdpFrame::decode(raw) {
-                        Ok(frame) => {
-                            if let Some(tx) = dispatch.get(&frame.flow_id) {
-                                let _ = tx.try_send(frame);
-                            }
-                        }
-                        Err(e) => warn!("invalid udp frame from server: {:#}", e),
-                    },
-                    NodeProtocol::Hysteria2 => match decode_hy2_udp_message(&raw) {
-                        Ok(msg) => {
-                            if let Some((sid, pid, addr_str, payload)) = hy2_reasm.push(msg) {
-                                match parse_hy2_addr(&addr_str) {
-                                    Ok(addr) => {
-                                        let flow_id = sid as u16;
-                                        if let Some(tx) = dispatch.get(&flow_id) {
-                                            let _ = tx.try_send(UdpFrame {
-                                                flow_id,
-                                                seq: pid,
-                                                flags: 0,
-                                                addr,
-                                                payload,
-                                            });
-                                        }
-                                    }
-                                    Err(e) => warn!("invalid hy2 udp addr from server: {:#}", e),
-                                }
-                            }
-                        }
-                        Err(e) => warn!("invalid hy2 udp datagram from server: {:#}", e),
-                    },
-                    NodeProtocol::AnyTls => {}
-                }
-            }
-        }))
-    };
+    let dgram_task =
+        spawn_quic_datagram_dispatcher(udp_conn.clone(), udp_dispatch.clone(), opts.protocol);
 
     let initial_rtt_ms = udp_conn.rtt().as_millis() as u64;
     let tunnel = TunnelSession::new_quic(
@@ -1058,6 +1068,78 @@ async fn connect_upstream(
             _udp_authed: udp_authed,
             _dgram_task: dgram_task,
         })),
+    }))
+}
+
+fn build_quic_endpoints(
+    server: SocketAddr,
+    tcp_config: &quinn::ClientConfig,
+    udp_config: &quinn::ClientConfig,
+) -> Result<(Endpoint, Endpoint)> {
+    let bind_addr = unspecified_bind_for(server);
+    let tcp_sock = bind_tuned_udp_socket(bind_addr, 8 * 1024 * 1024)?;
+    crate::direct::pin_udp_socket_to_active_physical_if(&tcp_sock, server);
+    let mut tcp_ep = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        tcp_sock,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    tcp_ep.set_default_client_config(tcp_config.clone());
+    let udp_sock = bind_tuned_udp_socket(bind_addr, 2 * 1024 * 1024)?;
+    crate::direct::pin_udp_socket_to_active_physical_if(&udp_sock, server);
+    let mut udp_ep = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        udp_sock,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    udp_ep.set_default_client_config(udp_config.clone());
+    Ok((tcp_ep, udp_ep))
+}
+
+fn spawn_quic_datagram_dispatcher(
+    dgram_conn: quinn::Connection,
+    dispatch: UdpDispatchMap,
+    dgram_proto: NodeProtocol,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        let mut hy2_reasm = Hy2UdpReassembler::default();
+        while let Ok(raw) = dgram_conn.read_datagram().await {
+            match dgram_proto {
+                NodeProtocol::Gacl => match UdpFrame::decode(raw) {
+                    Ok(frame) => {
+                        if let Some(tx) = dispatch.get(&frame.flow_id) {
+                            let _ = tx.try_send(frame);
+                        }
+                    }
+                    Err(e) => warn!("invalid udp frame from server: {:#}", e),
+                },
+                NodeProtocol::Hysteria2 => match decode_hy2_udp_message(&raw) {
+                    Ok(msg) => {
+                        if let Some((sid, pid, addr_str, payload)) = hy2_reasm.push(msg) {
+                            match parse_hy2_addr(&addr_str) {
+                                Ok(addr) => {
+                                    let flow_id = sid as u16;
+                                    if let Some(tx) = dispatch.get(&flow_id) {
+                                        let _ = tx.try_send(UdpFrame {
+                                            flow_id,
+                                            seq: pid,
+                                            flags: 0,
+                                            addr,
+                                            payload,
+                                        });
+                                    }
+                                }
+                                Err(e) => warn!("invalid hy2 udp addr from server: {:#}", e),
+                            }
+                        }
+                    }
+                    Err(e) => warn!("invalid hy2 udp datagram from server: {:#}", e),
+                },
+                NodeProtocol::AnyTls => {}
+            }
+        }
     }))
 }
 

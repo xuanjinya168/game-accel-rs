@@ -103,7 +103,7 @@ impl AnyTlsClient {
         let control_guard = SessionCloseGuard::new(control);
         all_sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(1, Arc::downgrade(control_guard.session()));
 
         let initial_rtt = control_guard
@@ -119,7 +119,7 @@ impl AnyTlsClient {
                 tick.tick().await;
                 let cutoff = Instant::now() - IDLE_SESSION_TIMEOUT;
                 let to_close: Vec<Arc<AnyTlsSession>> = {
-                    let mut guard = pool_for_reaper.lock().unwrap();
+                    let mut guard = pool_for_reaper.lock().unwrap_or_else(|e| e.into_inner());
                     let mut keep = 0usize;
                     let mut evict_keys = Vec::new();
                     let mut evict_sessions = Vec::new();
