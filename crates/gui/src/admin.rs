@@ -163,6 +163,8 @@ pub(crate) enum AdminEvent {
     },
     LogsData {
         server_id: String,
+        /// 发起这次请求时拿到的序号；迟到的旧响应靠它丢掉。
+        seq: u64,
         result: Result<AccessLogsResponse, AdminApiErr>,
     },
     LogsToggled {
@@ -215,6 +217,10 @@ pub(crate) struct AdminState {
     pub log_search: String,
     pub log_link_picker_open: bool,
     pub confirm_clear_logs: bool,
+    /// 搜索框最后一次改动的时刻；防抖到期后才发请求。
+    pub log_search_dirty_at: Option<Instant>,
+    /// 最新一次访问日志请求的序号。
+    pub logs_request_seq: u64,
 
     // 节点和安全设置页的状态
     pub node_form_dirty: bool,
@@ -253,6 +259,8 @@ impl Default for AdminState {
             log_search: String::new(),
             log_link_picker_open: false,
             confirm_clear_logs: false,
+            log_search_dirty_at: None,
+            logs_request_seq: 0,
             node_form_dirty: false,
             node_form_synced: false,
             set_public_host: String::new(),
@@ -274,6 +282,9 @@ impl AdminState {
         self.links.clear();
         self.logs.clear();
         self.logs_total_buffered = 0;
+        // 让还在路上的日志响应作废。
+        self.logs_request_seq = self.logs_request_seq.wrapping_add(1);
+        self.log_search_dirty_at = None;
         self.last_refresh = None;
         self.link_editor = None;
         self.open_more_link_id = None;
@@ -300,7 +311,23 @@ impl AdminState {
     pub(crate) fn is_logged_in_for(&self, server_id: &str) -> bool {
         self.session_cookie.is_some() && self.logged_in_server_id.as_deref() == Some(server_id)
     }
+
+    /// 记一次新的访问日志请求并返回它的序号。
+    pub(crate) fn next_logs_request(&mut self) -> u64 {
+        self.log_search_dirty_at = None;
+        self.logs_request_seq = self.logs_request_seq.wrapping_add(1);
+        self.logs_request_seq
+    }
+
+    /// 这次响应是否来自最新一次请求。搜索框每敲一个字符就发一次请求，
+    /// 旧关键词的响应可能比新的晚到，不能让它盖掉新结果。
+    pub(crate) fn is_current_logs_request(&self, seq: u64) -> bool {
+        seq == self.logs_request_seq
+    }
 }
+
+/// 访问日志搜索框停止输入多久之后才发请求。
+pub(crate) const LOGS_SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
 
 pub(crate) fn format_uptime(secs: u64) -> String {
     let d = secs / 86_400;
@@ -734,4 +761,37 @@ async fn check_mutation_resp(res: reqwest::Response) -> std::result::Result<(), 
         return Err(AdminApiErr::Message(parse_error_msg(res).await));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdminState;
+    use std::time::Instant;
+
+    #[test]
+    fn stale_logs_response_is_rejected() {
+        let mut st = AdminState::default();
+        let first = st.next_logs_request();
+        let second = st.next_logs_request();
+        assert!(!st.is_current_logs_request(first));
+        assert!(st.is_current_logs_request(second));
+    }
+
+    #[test]
+    fn clearing_session_invalidates_in_flight_logs_response() {
+        let mut st = AdminState::default();
+        let seq = st.next_logs_request();
+        st.clear_session();
+        assert!(!st.is_current_logs_request(seq));
+    }
+
+    #[test]
+    fn new_logs_request_clears_pending_search_debounce() {
+        let mut st = AdminState {
+            log_search_dirty_at: Some(Instant::now()),
+            ..AdminState::default()
+        };
+        st.next_logs_request();
+        assert!(st.log_search_dirty_at.is_none());
+    }
 }

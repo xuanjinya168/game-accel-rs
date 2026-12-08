@@ -143,6 +143,8 @@ pub(crate) struct NodeEditorState {
     pub(crate) insecure: bool,
     pub(crate) brutal_mbps: String,
     pub(crate) show_token: bool,
+    /// 上一次点「保存」被拦下的原因，弹层里直接显示。
+    pub(crate) error: Option<String>,
 }
 
 impl NodeEditorState {
@@ -158,6 +160,7 @@ impl NodeEditorState {
             insecure: false,
             brutal_mbps: "0".to_string(),
             show_token: true,
+            error: None,
         }
     }
 
@@ -173,6 +176,7 @@ impl NodeEditorState {
             insecure: n.insecure,
             brutal_mbps: n.brutal_mbps.to_string(),
             show_token: false,
+            error: None,
         }
     }
 }
@@ -223,6 +227,8 @@ pub(crate) struct GameAccelApp {
     pub(crate) sub_panel_open: bool,
     pub(crate) sub_url_input: String,
     pub(crate) sub_loading: bool,
+    /// 订阅管理里点了「删除」、还没确认的订阅 URL。
+    pub(crate) sub_delete_confirm: Option<String>,
 
     // 服务端管理界面的状态（只在内存里；密码从不落盘）
     pub(crate) admin: AdminState,
@@ -231,6 +237,9 @@ pub(crate) struct GameAccelApp {
     pub(crate) tray: Option<TrayHandle>,
     pub(crate) single_instance: Option<single_instance::InstanceGuard>,
     pub(crate) window_hidden_to_tray: bool,
+    /// 这一帧主窗口是否真的画出来了（没收到托盘、没最小化）。
+    /// 主窗口看不见时，toast 改画在托盘弹层里。
+    pub(crate) main_window_visible: bool,
     pub(crate) tray_popover_open: bool,
     pub(crate) tray_popover_pos: Pos2,
     pub(crate) tray_popover_stage: tray::PopupStage,
@@ -380,10 +389,12 @@ impl GameAccelApp {
             sub_panel_open: false,
             sub_url_input: String::new(),
             sub_loading: false,
+            sub_delete_confirm: None,
             admin: admin_state,
             tray,
             single_instance: Some(instance_guard),
             window_hidden_to_tray: false,
+            main_window_visible: true,
             tray_popover_open: false,
             tray_popover_pos: Pos2::new(800.0, 300.0),
             tray_popover_stage: tray::PopupStage::Closed,
@@ -530,11 +541,14 @@ impl GameAccelApp {
         }
     }
 
-    fn render_toast_overlay(
+    /// 把当前 toast 画在 `host_rect` 底部居中。`surface` 用来区分画在主窗口
+    /// 还是托盘弹层里：主窗口收到托盘时，弹层里的操作反馈只能画在弹层里。
+    fn draw_toast(
         &mut self,
         ctx: &egui::Context,
-        right_rect: egui::Rect,
+        host_rect: egui::Rect,
         p: ThemePalette,
+        surface: &'static str,
     ) {
         let Some((msg, ts)) = self.toast.clone() else {
             return;
@@ -592,14 +606,14 @@ impl GameAccelApp {
         let text_col = p.text_primary.gamma_multiply(alpha);
         let shadow_alpha = ((if p.is_dark { 96.0 } else { 32.0 }) * alpha) as u8;
 
-        let anchor_pos = Pos2::new(right_rect.center().x, right_rect.max.y - 24.0 + y_offset);
+        let anchor_pos = Pos2::new(host_rect.center().x, host_rect.max.y - 24.0 + y_offset);
         let mut dismissed = false;
-        egui::Area::new(egui::Id::new("floating_toast_overlay"))
+        egui::Area::new(egui::Id::new(("floating_toast_overlay", surface)))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(anchor_pos)
             .show(ctx, |ui| {
-                let max_txt_w = (right_rect.width() - 80.0).max(120.0);
+                let max_txt_w = (host_rect.width() - 80.0).max(120.0);
                 let shown_msg = widgets::elide_text(
                     ui,
                     &msg,
@@ -614,7 +628,7 @@ impl GameAccelApp {
                     )
                 });
                 let pill_w =
-                    (14.0 + 7.0 + 8.0 + galley.size().x + 16.0).min(right_rect.width() - 32.0);
+                    (14.0 + 7.0 + 8.0 + galley.size().x + 16.0).min(host_rect.width() - 32.0);
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(pill_w, 34.0), egui::Sense::click());
                 let painter = ui.painter();
@@ -788,6 +802,7 @@ impl eframe::App for GameAccelApp {
                 .is_some_and(|r| r.min.x < -8000.0 || r.min.y < -8000.0)
         });
         let main_visible = !(is_minimized || main_offscreen);
+        self.main_window_visible = main_visible;
         self.step_brand_logo_anim(ctx, main_visible || self.tray_popover_open);
         if main_visible {
             // 无边框圆角窗口容器，只有一条清晰的 1 像素外框（不画双线）
@@ -916,7 +931,7 @@ impl eframe::App for GameAccelApp {
         }
 
         if toast_workspace_rect.is_positive() {
-            self.render_toast_overlay(ctx, toast_workspace_rect, p);
+            self.draw_toast(ctx, toast_workspace_rect, p, "main");
         }
 
         self.render_tun_admin_prompt(ctx, p);

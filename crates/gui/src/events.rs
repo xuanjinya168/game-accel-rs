@@ -478,6 +478,20 @@ impl GameAccelApp {
         {
             self.admin_refresh();
         }
+
+        // 搜索框停手之后才拉一次日志，别每敲一个字符发一次请求。
+        if self.active_tab == NavTab::Admin
+            && self.admin.sub_tab == crate::admin::AdminSubTab::Logs
+            && self
+                .admin
+                .is_logged_in_for(&self.cfg.active_admin_server_id)
+            && self
+                .admin
+                .log_search_dirty_at
+                .is_some_and(|at| at.elapsed() >= crate::admin::LOGS_SEARCH_DEBOUNCE)
+        {
+            self.admin_refresh_logs();
+        }
     }
 
     fn handle_admin_event(&mut self, aev: AdminEvent) {
@@ -526,8 +540,14 @@ impl GameAccelApp {
                     }
                 }
             }
-            AdminEvent::LogsData { server_id, result } => {
-                if !self.admin.is_logged_in_for(&server_id) {
+            AdminEvent::LogsData {
+                server_id,
+                seq,
+                result,
+            } => {
+                if !self.admin.is_logged_in_for(&server_id)
+                    || !self.admin.is_current_logs_request(seq)
+                {
                     return;
                 }
                 match result {

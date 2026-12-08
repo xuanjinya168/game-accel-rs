@@ -32,6 +32,7 @@ impl GameAccelApp {
                 self.sub_panel_open = !self.sub_panel_open;
                 self.import_panel_open = false;
                 self.node_editor = None;
+                self.sub_delete_confirm = None;
             }
             ui.add_enabled_ui(!self.cfg.nodes.is_empty(), |ui| {
                 if soft_btn(ui, "全部测速", p).clicked() {
@@ -115,9 +116,10 @@ impl GameAccelApp {
         if self.sub_panel_open {
             let ctx = ui.ctx().clone();
             let mut fetch_url: Option<String> = None;
+            let mut delete_url: Option<String> = None;
             let mut close_sub = false;
-            let subs = self.cfg.subscriptions.clone();
             let sub_loading = self.sub_loading;
+            let confirm_delete = self.sub_delete_confirm.clone();
             let dismissed = modal_dialog(&ctx, "sub_url_modal", "订阅管理", 480.0, p, |ui| {
                 aligned_row(ui, 32.0, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -142,7 +144,7 @@ impl GameAccelApp {
                         );
                     });
                 });
-                if !subs.is_empty() {
+                if !self.cfg.subscriptions.is_empty() {
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("已保存订阅")
@@ -150,29 +152,62 @@ impl GameAccelApp {
                             .color(p.text_muted),
                     );
                     ui.add_space(4.0);
-                    for sub in &subs {
-                        aligned_row(ui, 28.0, |ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if chip_btn(ui, "刷新", p, false).clicked() {
-                                    fetch_url = Some(sub.url.clone());
-                                }
-                                let max_w = ui.available_width().max(80.0);
-                                let raw = format!(
-                                    "{} · {} ({})",
-                                    sub.name,
-                                    sub.url,
-                                    sub.last_updated.as_deref().unwrap_or("-")
-                                );
-                                let shown =
-                                    elide_text(ui, &raw, FontId::proportional(FONT_SM), max_w);
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(shown).size(FONT_SM).color(p.text_secondary),
-                                    );
+                    ScrollArea::vertical()
+                        .id_salt("sub_list_scroll")
+                        .max_height(196.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for sub in &self.cfg.subscriptions {
+                                aligned_row(ui, 28.0, |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        // 删除要点两次：订阅 URL 里带着 token，误点一次就找不回来了。
+                                        let confirming =
+                                            confirm_delete.as_deref() == Some(sub.url.as_str());
+                                        let del_lbl = if confirming {
+                                            "确认删除?"
+                                        } else {
+                                            "删除"
+                                        };
+                                        if chip_btn(ui, del_lbl, p, true).clicked() {
+                                            if confirming {
+                                                delete_url = Some(sub.url.clone());
+                                            } else {
+                                                self.sub_delete_confirm = Some(sub.url.clone());
+                                            }
+                                        }
+                                        ui.add_enabled_ui(!sub_loading, |ui| {
+                                            if chip_btn(ui, "刷新", p, false).clicked() {
+                                                fetch_url = Some(sub.url.clone());
+                                            }
+                                        });
+                                        let max_w = ui.available_width().max(80.0);
+                                        let raw = format!(
+                                            "{} · {} ({})",
+                                            sub.name,
+                                            sub.url,
+                                            sub.last_updated.as_deref().unwrap_or("-")
+                                        );
+                                        let shown = elide_text(
+                                            ui,
+                                            &raw,
+                                            FontId::proportional(FONT_SM),
+                                            max_w,
+                                        );
+                                        ui.with_layout(
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(shown)
+                                                        .size(FONT_SM)
+                                                        .color(p.text_secondary),
+                                                );
+                                            },
+                                        );
+                                    });
                                 });
-                            });
+                            }
                         });
-                    }
                 }
                 ui.add_space(12.0);
                 aligned_row(ui, 30.0, |ui| {
@@ -183,11 +218,18 @@ impl GameAccelApp {
                     });
                 });
             });
+            if let Some(url) = delete_url {
+                self.cfg.subscriptions.retain(|s| s.url != url);
+                self.sub_delete_confirm = None;
+                save_config(&self.cfg);
+                self.show_toast("已删除订阅");
+            }
             if let Some(url) = fetch_url {
                 self.fetch_subscription(url);
             }
             if dismissed || close_sub {
                 self.sub_panel_open = false;
+                self.sub_delete_confirm = None;
             }
         }
 
@@ -216,6 +258,7 @@ impl GameAccelApp {
                                 .clicked()
                             {
                                 ed.protocol = NodeProtocol::Gacl;
+                                ed.error = None;
                             }
                             if accent_chip_btn(
                                 ui,
@@ -227,6 +270,7 @@ impl GameAccelApp {
                             {
                                 ed.protocol = NodeProtocol::Hysteria2;
                                 ed.game_dup = false;
+                                ed.error = None;
                             }
                             if accent_chip_btn(
                                 ui,
@@ -239,6 +283,7 @@ impl GameAccelApp {
                                 ed.protocol = NodeProtocol::AnyTls;
                                 ed.game_dup = false;
                                 ed.brutal_mbps = "0".to_string();
+                                ed.error = None;
                             }
                         });
                         ui.end_row();
@@ -256,7 +301,11 @@ impl GameAccelApp {
                                 .size(FONT_BODY)
                                 .color(p.text_secondary),
                         );
-                        styled_input(ui, &mut ed.server, "hk1.example.com:8443", 310.0, false, p);
+                        if styled_input(ui, &mut ed.server, "hk1.example.com:8443", 310.0, false, p)
+                            .changed()
+                        {
+                            ed.error = None;
+                        }
                         ui.end_row();
 
                         ui.label(
@@ -276,14 +325,18 @@ impl GameAccelApp {
                             Vec2::new(310.0, 30.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                styled_input(
+                                if styled_input(
                                     ui,
                                     &mut ed.token,
                                     "粘贴鉴权 Token",
                                     254.0,
                                     !ed.show_token,
                                     p,
-                                );
+                                )
+                                .changed()
+                                {
+                                    ed.error = None;
+                                }
                                 let lbl = if ed.show_token { "隐藏" } else { "显示" };
                                 if chip_btn(ui, lbl, p, false).clicked() {
                                     ed.show_token = !ed.show_token;
@@ -298,17 +351,26 @@ impl GameAccelApp {
                                     .size(FONT_BODY)
                                     .color(p.text_secondary),
                             );
-                            styled_input(
+                            if styled_input(
                                 ui,
                                 &mut ed.brutal_mbps,
                                 "0 (默认 BBR，单位 Mbps)",
                                 310.0,
                                 false,
                                 p,
-                            );
+                            )
+                            .changed()
+                            {
+                                ed.error = None;
+                            }
                             ui.end_row();
                         }
                     });
+
+                if let Some(err) = &ed.error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(err).size(FONT_SM).color(p.danger_text));
+                }
 
                 ui.add_space(12.0);
                 aligned_row(ui, 24.0, |ui| {
@@ -332,39 +394,46 @@ impl GameAccelApp {
                 aligned_row(ui, 30.0, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary_btn(ui, "保存", p).clicked() {
-                            let id = ed.editing_id.clone().unwrap_or_else(|| {
-                                format!("node-{}", Local::now().timestamp_millis())
-                            });
-                            let srv = ed.server.trim().to_string();
-                            let name = if ed.name.trim().is_empty() {
-                                format!("节点 {srv}")
-                            } else {
-                                ed.name.trim().to_string()
-                            };
-                            let sni = if ed.sni.trim().is_empty() {
-                                srv.rsplit_once(':')
-                                    .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
-                                    .unwrap_or_else(|| srv.clone())
-                            } else {
-                                ed.sni.trim().to_string()
-                            };
-                            let brutal_mbps = if ed.protocol.is_tcp() {
-                                0
-                            } else {
-                                ed.brutal_mbps.trim().parse::<u32>().unwrap_or(0).min(1000)
-                            };
-                            editor_save = Some(NodeProfile {
-                                id,
-                                name,
-                                server: srv,
-                                sni,
-                                token: ed.token.trim().to_string(),
-                                protocol: ed.protocol,
-                                game_dup: ed.protocol == NodeProtocol::Gacl && ed.game_dup,
-                                insecure: ed.insecure,
-                                brutal_mbps,
-                                source: None,
-                            });
+                            match validate_node_editor(
+                                ed.protocol,
+                                &ed.server,
+                                &ed.token,
+                                &ed.brutal_mbps,
+                            ) {
+                                Ok(fields) => {
+                                    let id = ed.editing_id.clone().unwrap_or_else(|| {
+                                        format!("node-{}", Local::now().timestamp_millis())
+                                    });
+                                    let name = if ed.name.trim().is_empty() {
+                                        format!("节点 {}", fields.server)
+                                    } else {
+                                        ed.name.trim().to_string()
+                                    };
+                                    let sni = if ed.sni.trim().is_empty() {
+                                        fields
+                                            .server
+                                            .rsplit_once(':')
+                                            .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
+                                            .unwrap_or_else(|| fields.server.clone())
+                                    } else {
+                                        ed.sni.trim().to_string()
+                                    };
+                                    ed.error = None;
+                                    editor_save = Some(NodeProfile {
+                                        id,
+                                        name,
+                                        server: fields.server,
+                                        sni,
+                                        token: fields.token,
+                                        protocol: ed.protocol,
+                                        game_dup: ed.protocol == NodeProtocol::Gacl && ed.game_dup,
+                                        insecure: ed.insecure,
+                                        brutal_mbps: fields.brutal_mbps,
+                                        source: None,
+                                    });
+                                }
+                                Err(msg) => ed.error = Some(msg),
+                            }
                         }
                         if soft_btn(ui, "取消", p).clicked() {
                             editor_cancel = true;
@@ -621,11 +690,13 @@ impl GameAccelApp {
             self.switch_active_node(id);
         }
         if let Some(id) = delete_id {
+            let was_domestic = self.cfg.domestic_node_id.as_deref() == Some(id.as_str());
+            let was_active = self.cfg.active_node_id == id;
             self.cfg.nodes.retain(|n| n.id != id);
-            if self.cfg.domestic_node_id.as_deref() == Some(id.as_str()) {
+            if was_domestic {
                 self.cfg.domestic_node_id = None;
             }
-            if self.cfg.active_node_id == id {
+            if was_active {
                 self.cfg.active_node_id = self
                     .cfg
                     .nodes
@@ -634,7 +705,24 @@ impl GameAccelApp {
                     .unwrap_or_default();
             }
             save_config(&self.cfg);
-            self.show_toast("节点已删除");
+            // 会话还在拿这个节点当国内出口：必须重连，否则界面显示「尚未选择国内出口」，
+            // 国内流量却还在走已经删掉的节点。
+            if session_dials_deleted_domestic(
+                self.state,
+                self.session_secondary_node_id.as_deref(),
+                &id,
+            ) {
+                self.push_log("国内出口节点已删除，正在重新建立连接...");
+                self.stop_connect();
+                self.start_connect();
+                if self.state != ConnState::Disconnected {
+                    self.show_toast("节点已删除，正在重新建立加速");
+                } else {
+                    self.show_toast("节点已删除");
+                }
+            } else {
+                self.show_toast("节点已删除");
+            }
         }
         if let Some(n) = probe_node {
             self.probe_single_node(n);
@@ -648,5 +736,149 @@ impl GameAccelApp {
             ui.ctx().copy_text(n.to_share_uri());
             self.show_toast(format!("已复制「{}」的分享链接", n.name));
         }
+    }
+}
+
+/// Brutal 速率的上限（Mbps）。
+const BRUTAL_MAX_MBPS: u32 = 1000;
+
+/// 节点编辑器里通过校验、可以写进 `NodeProfile` 的字段。
+struct NodeEditorFields {
+    server: String,
+    token: String,
+    brutal_mbps: u32,
+}
+
+/// 保存节点前校验输入：地址和密钥必填，地址要能被 `client` 解析；
+/// Brutal 速率必须是非负整数且不超过 `BRUTAL_MAX_MBPS`。
+fn validate_node_editor(
+    protocol: NodeProtocol,
+    server: &str,
+    token: &str,
+    brutal_mbps: &str,
+) -> Result<NodeEditorFields, String> {
+    let server = server.trim().to_string();
+    if server.is_empty() {
+        return Err("请填写服务器地址（IP:端口 或 域名:端口）".to_string());
+    }
+    if let Err(e) = client::validate_server_addr(&server) {
+        return Err(format!(
+            "服务器地址格式无效：{server}（{e}，支持 IP:端口 或 域名:端口）"
+        ));
+    }
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("请填写连接密钥".to_string());
+    }
+    let brutal_mbps = if protocol.is_tcp() {
+        0
+    } else {
+        parse_brutal_mbps(brutal_mbps)?
+    };
+    Ok(NodeEditorFields {
+        server,
+        token,
+        brutal_mbps,
+    })
+}
+
+/// 解析 Brutal 速率。写错或超限要当场报出来，不能悄悄变成 0 或被截断。
+fn parse_brutal_mbps(raw: &str) -> Result<u32, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    match raw.parse::<u32>() {
+        Ok(v) if v <= BRUTAL_MAX_MBPS => Ok(v),
+        Ok(_) => Err(format!(
+            "Brutal 速率最大 {BRUTAL_MAX_MBPS} Mbps（0 表示使用默认 BBR）"
+        )),
+        Err(_) => Err("Brutal 速率必须是非负整数，单位 Mbps（0 表示使用默认 BBR）".to_string()),
+    }
+}
+
+/// 正在跑的会话是否把被删的节点当作国内出口在拨。
+fn session_dials_deleted_domestic(
+    state: ConnState,
+    session_secondary: Option<&str>,
+    deleted_id: &str,
+) -> bool {
+    state != ConnState::Disconnected && session_secondary == Some(deleted_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_editor_requires_server_and_token() {
+        assert!(validate_node_editor(NodeProtocol::Gacl, "  ", "tok", "0").is_err());
+        assert!(
+            validate_node_editor(NodeProtocol::Gacl, "hk1.example.com:8443", " ", "0").is_err()
+        );
+    }
+
+    #[test]
+    fn node_editor_rejects_malformed_server_addr() {
+        for bad in ["1.2.3.4", "1.2.3.4:0", "1.2.3.4:99999", "[2001:db8::1]"] {
+            assert!(
+                validate_node_editor(NodeProtocol::Gacl, bad, "tok", "0").is_err(),
+                "{bad}"
+            );
+        }
+        for good in ["1.2.3.4:443", "hk1.example.com:8443", "[2001:db8::1]:8443"] {
+            let fields =
+                validate_node_editor(NodeProtocol::Gacl, good, "tok", "0").expect("valid addr");
+            assert_eq!(fields.server, good);
+        }
+    }
+
+    #[test]
+    fn node_editor_reports_bad_brutal_values_instead_of_silently_changing_them() {
+        for bad in ["abc", "-5", "1001", "1.5"] {
+            assert!(
+                validate_node_editor(NodeProtocol::Gacl, "1.2.3.4:443", "tok", bad).is_err(),
+                "{bad}"
+            );
+        }
+        let fields = validate_node_editor(NodeProtocol::Gacl, "1.2.3.4:443", "tok", " 300 ")
+            .expect("valid brutal");
+        assert_eq!(fields.brutal_mbps, 300);
+        let fields =
+            validate_node_editor(NodeProtocol::Gacl, "1.2.3.4:443", "tok", "").expect("empty");
+        assert_eq!(fields.brutal_mbps, 0);
+        // TCP 协议不用 Brutal，填了什么都不参与校验。
+        let fields = validate_node_editor(NodeProtocol::AnyTls, "1.2.3.4:443", "tok", "abc")
+            .expect("tcp ignores brutal");
+        assert_eq!(fields.brutal_mbps, 0);
+    }
+
+    #[test]
+    fn deleting_the_dialed_domestic_node_requires_reconnect() {
+        assert!(session_dials_deleted_domestic(
+            ConnState::Connected,
+            Some("cn-01"),
+            "cn-01"
+        ));
+        assert!(session_dials_deleted_domestic(
+            ConnState::Connecting,
+            Some("cn-01"),
+            "cn-01"
+        ));
+        assert!(!session_dials_deleted_domestic(
+            ConnState::Disconnected,
+            Some("cn-01"),
+            "cn-01"
+        ));
+        assert!(!session_dials_deleted_domestic(
+            ConnState::Connected,
+            Some("cn-02"),
+            "cn-01"
+        ));
+        assert!(!session_dials_deleted_domestic(
+            ConnState::Connected,
+            None,
+            "cn-01"
+        ));
     }
 }

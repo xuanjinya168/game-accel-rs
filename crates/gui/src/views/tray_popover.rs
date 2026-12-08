@@ -751,6 +751,11 @@ impl GameAccelApp {
                             });
                         });
                     });
+
+                // 主窗口收到托盘时，画在它上面的 toast 没人看得见：改画在弹层里。
+                if !self.main_window_visible {
+                    self.draw_toast(vctx, vctx.screen_rect(), p, "tray_popover");
+                }
             },
         );
 
@@ -758,6 +763,7 @@ impl GameAccelApp {
             self.close_tray_popover();
         }
 
+        let prev_toast_ts = self.toast.as_ref().map(|(_, ts)| *ts);
         for act in actions {
             match act {
                 PopoverAction::OpenMain(tab) => {
@@ -811,6 +817,12 @@ impl GameAccelApp {
                     });
                 }
             }
+        }
+
+        // 只有这一帧刚产生新 toast 时立刻补画一帧，避免静止显示期间 2.7 秒全帧率空转。
+        let curr_toast_ts = self.toast.as_ref().map(|(_, ts)| *ts);
+        if curr_toast_ts.is_some() && curr_toast_ts != prev_toast_ts {
+            ctx.request_repaint();
         }
     }
 }

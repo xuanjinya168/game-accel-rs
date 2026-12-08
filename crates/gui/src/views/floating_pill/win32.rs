@@ -123,7 +123,7 @@ pub(super) fn compute_card_menu_pos(
     }
 }
 
-/// 缓存的 HWND，免得每一帧都对所有顶层窗口做 `EnumWindows`。
+/// 浮动卡片的 HWND。命中时每帧只核对这一个窗口，没命中才 `EnumWindows`。
 #[cfg(target_os = "windows")]
 static CARD_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -418,6 +418,49 @@ fn find_own_window_by_size(
     }
 }
 
+/// 上一帧缓存的卡片窗口还在、还属于本进程、标题没变时，直接返回它和矩形。
+/// 呼吸灯动画每帧都要定位这个窗口，这样命中时不用 `EnumWindows`。
+#[cfg(target_os = "windows")]
+fn cached_card_window() -> Option<(isize, i32, i32, i32, i32)> {
+    use std::sync::atomic::Ordering;
+    let hwnd = CARD_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 || !hwnd_is_our_titled_window(hwnd, card_window_title()) {
+        return None;
+    }
+    let (x, y, w, h) = window_rect(hwnd)?;
+    Some((hwnd, x, y, w, h))
+}
+
+/// `hwnd` 仍然是本进程里标题正好是 `title` 的窗口。
+/// 先核对进程和标题，是因为 Win32 会把销毁掉的句柄重新发给别的窗口。
+#[cfg(target_os = "windows")]
+fn hwnd_is_our_titled_window(hwnd: isize, title: &str) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: *mut c_void, buf: *mut u16, max_count: i32) -> i32;
+    }
+    unsafe {
+        let hwnd = hwnd as *mut c_void;
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid != GetCurrentProcessId() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == title
+    }
+}
+
 /// 让浮动卡片脱离主窗口的所有者，遵守置顶和全屏可见性设置，
 /// 并把 Win32 区域裁成精确的圆角矩形。
 pub(super) fn ensure_floating_card_window(
@@ -467,18 +510,21 @@ pub(super) fn ensure_floating_card_window(
             fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
         }
 
-        // 先按标题找：每个视口的标题是唯一的，而且不依赖窗口已经是预期的像素大小
-        // （最初几帧、DPI 切换，以及圆角 `HRGN` 区域都会让按大小匹配失败）。
-        // 按大小探测留作回退，并让 `CARD_HWND` 对这个模块里的其他辅助函数保持可用。
+        // 先用上一帧缓存的句柄：呼吸灯每帧都进这里，按标题枚举所有顶层窗口太贵。
+        // 句柄失效、被复用，或最初几帧还没缓存时，才按标题枚举；按大小探测留作回退
+        // （DPI 切换和圆角区域会让尺寸对不上，所以不能只按大小找）。
         let exp_w = (card_w * ppp).round() as i32;
         let exp_h = (CARD_H * ppp).round() as i32;
-        let by_title = crate::tray::find_own_window(card_window_title());
-        let found = if by_title != 0 {
-            window_rect(by_title).map(|(x, y, w, h)| (by_title, x, y, w, h))
-        } else {
-            None
-        }
-        .or_else(|| find_own_window_by_size(&CARD_HWND, exp_w, exp_h));
+        let found = cached_card_window()
+            .or_else(|| {
+                let by_title = crate::tray::find_own_window(card_window_title());
+                if by_title != 0 {
+                    window_rect(by_title).map(|(x, y, w, h)| (by_title, x, y, w, h))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| find_own_window_by_size(&CARD_HWND, exp_w, exp_h));
         let Some((hwnd, x, y, w, h)) = found else {
             return;
         };

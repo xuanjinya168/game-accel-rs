@@ -14,6 +14,7 @@ use eframe::egui::{
     Sense, Stroke, Vec2,
 };
 use protocol::domain::LinkStatus;
+use std::time::Instant;
 
 impl GameAccelApp {
     pub(crate) fn render_admin(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: ThemePalette) {
@@ -231,6 +232,7 @@ impl GameAccelApp {
                 self.admin.confirm_action = None;
                 self.admin.confirm_clear_logs = false;
                 self.admin.log_link_picker_open = false;
+                self.admin.log_search_dirty_at = None;
                 if tab == AdminSubTab::Logs {
                     switch_to_logs = true;
                 }
@@ -774,7 +776,9 @@ impl GameAccelApp {
                         p,
                     );
                     if self.admin.log_search != prev_q {
-                        need_refresh = true;
+                        // 停手一小会儿之后由 `poll_async` 统一拉一次，别每敲一个字符发一次请求。
+                        self.admin.log_search_dirty_at = Some(Instant::now());
+                        ctx.request_repaint_after(crate::admin::LOGS_SEARCH_DEBOUNCE);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

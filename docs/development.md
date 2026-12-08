@@ -122,7 +122,9 @@ flowchart TD
 
 QUIC 的两条连接故意分开。TCP 车道可以用 Brutal 限速（`brutal_mbps > 0`），UDP 车道永远是 BBR，避免下载把游戏包的 RTT 拖坏。游戏双发只作用于小于 200 字节、且不是 53/443 端口的 UDP，由 `protocol/src/pacer.rs` 按 UDP 车道自己的丢包决定开或关。
 
-空闲超时是 `protocol::MAX_IDLE_TIMEOUT`（10 秒），保活间隔 3 秒。这是「路径已经黑了」的下限。切网和唤醒应由 `netwatch` 更早发现。
+QUIC 的空闲超时是 `protocol::MAX_IDLE_TIMEOUT`（10 秒），保活间隔 3 秒。这是「路径已经黑了」的下限。切网和唤醒应由 `netwatch` 更早发现。
+
+AnyTLS 的数据会话池和控制连接是分开的，不要套用上面的 QUIC 超时。遥测每 1 秒采样一次，定时器错过的节拍用 `Skip` 丢掉，避免一次心跳卡住之后把积压的探测一次补发出去。控制连接大约每 3 秒做一次 5 秒心跳；连接已经断了则不等下一拍，立刻走恢复。底层 TLS 还在时，单次心跳超时只记 `warn`，不拆隧道、也不动 TUN。连续 2 次超时，或控制连接自己断了，先在 8 秒内静默重拨一条新的控制连接换掉旧的，已有数据会话和 macOS / Windows 的 TUN 路由保持不断。只有重拨失败才关掉整个客户端，看门狗的断开原因里带上具体原因（连续心跳超时、重建失败或超时）。服务端发来 `CMD_ALERT` 时记成 `AuthRejected`，立刻断开，不再静默重拨。
 
 一个 UDP 包从游戏到节点的路径：
 
@@ -245,7 +247,7 @@ GUI 只调度和画界面。
 | `tray/` | 托盘图标和菜单。Win32 弹层在 `tray/win32.rs` |
 | `sys_proxy.rs` | 仅 Windows 注册表系统代理。macOS 不走这里 |
 | `autostart.rs` | 开机自启。Windows 计划任务或 HKCU Run；macOS 用户态 LaunchAgent `local.game-accel.gui`，和系统级网络助手不是同一个 plist |
-| `single_instance.rs` | 第二次启动只唤醒已有窗口。Windows 用会话互斥量加回环 TCP；macOS 用配置目录里的 Unix socket |
+| `single_instance.rs` | 第二次启动只唤醒已有窗口。Windows 用会话互斥量加回环 TCP；Unix / macOS 用配置目录里的 Unix socket（路径放不进 `sockaddr_un` 时改到临时目录）。`--replace-instance`（Windows UAC 重启、macOS 应用内更新交接）最多等 3 秒让即将退出的旧实例放开锁，不去唤醒它 |
 | `macos_launch_guard.rs` | DMG、下载目录、App Translocation |
 | `updater.rs` | 应用内更新。Windows 下载并校验 Inno Setup 安装包后静默启动；macOS（Apple Silicon）下载并校验 DMG，等待网络接管释放后挂载提取 `GameAccel.app` 校验签名并原子替换重启（无目录写权限时提权替换，非应用程序目录运行时打开 DMG） |
 | `theme.rs` | 颜色和字体。中文字体与等宽字体必须有多个候选路径；加载前先经 `epaint` 校验解析、必需字形与有效墨水轮廓，并按当前系统字体度量自动校准 `y_offset_factor`（比例、等宽及等宽中文回退），加载失败要打日志 |

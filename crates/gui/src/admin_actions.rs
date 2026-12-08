@@ -104,6 +104,7 @@ impl GameAccelApp {
         let Some(cookie) = self.admin.session_cookie.clone() else {
             return;
         };
+        let seq = self.admin.next_logs_request();
         let listen_addr = self.cfg.listen_addr.clone();
         let ev_tx = self.event_tx.clone();
         let server_id = server.id.clone();
@@ -116,6 +117,7 @@ impl GameAccelApp {
             let result = admin::api_fetch_logs(&server, &listen_addr, &cookie, query).await;
             let _ = ev_tx.send(AsyncEvent::Admin(AdminEvent::LogsData {
                 server_id,
+                seq,
                 result,
             }));
         });
