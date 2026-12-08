@@ -1,11 +1,11 @@
 name: Release
 
 on:
-  # Pull requests run the gate only (lint + tests). Packaging and uploading stay behind
-  # `env.IS_RELEASE` / the `release` job's tag condition, so nothing is published from a PR.
+  # 拉取请求只跑门禁（lint + 测试）。打包和上传仍由
+  # `env.IS_RELEASE` 以及 `release` job 的 tag 条件拦住，PR 不会发布任何东西。
   pull_request:
-  # Pushes to main build + test only. They also keep the Cargo cache warm: GitHub caches are
-  # scoped per ref, and only caches saved on the default branch can be restored by tag builds.
+  # 推送到 main 只编译和测试。同时让 Cargo 缓存保持热：GitHub 缓存按 ref 隔离，
+  # 只有默认分支上保存的缓存才能被后续 tag 构建恢复。
   push:
     branches:
       - main
@@ -23,22 +23,21 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Never cancel a release build; superseded main builds can go.
+  # 绝不取消发版构建；被取代的 main 构建可以取消。
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
-  # Package + upload artifacts only for tags and manual runs.
+  # 只有 tag 和手动运行才打包并上传产物。
   IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
 
 jobs:
-  # Style + lint gate. Kept as its own job so a lint failure shows up as a separate red check
-  # instead of hiding behind a compile error in the build jobs.
-  # - Formatting is platform independent, so it runs on the faster Linux runner together with
-  #   clippy for the platform-independent crates (`protocol`, `server`), which also lints their
-  #   `#[cfg(unix)]` code paths.
-  # - `client` and the GUI are Windows-only (eframe / tray-icon / Wintun FFI), so they are
-  #   linted on Windows.
+  # 格式与 lint 门禁。单独成 job，这样 lint 失败会显示成独立的红叉，
+  # 而不会被构建 job 里的编译错误盖住。
+  # - 格式化与平台无关，所以和平台无关 crate（`protocol`、`server`）的 clippy
+  #   一起跑在更快的 Linux runner 上，顺便检查它们的 `#[cfg(unix)]` 路径。
+  # - `client` 和 GUI 只在 Windows 上编译（eframe / tray-icon / Wintun FFI），
+  #   所以在 Windows 上做 lint。
   lint:
     name: "Lint (fmt, clippy, shellcheck)"
     runs-on: ubuntu-latest
@@ -48,10 +47,10 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        # This action always installs the `minimal` profile (rustc + rust-std + cargo), so
-        # rustfmt / clippy have to be requested explicitly. Without this they only exist when
-        # the runner image happens to ship the same stable it is asked for; once stable moves
-        # ahead of the image, `cargo fmt` / `cargo clippy` fail with "not installed".
+        # 这个 action 始终只装 `minimal` profile（rustc + rust-std + cargo），
+        # 所以 rustfmt / clippy 必须显式声明。否则它们只在 runner 镜像碰巧自带
+        # 同一版 stable 时才存在；stable 一旦超前于镜像，`cargo fmt` / `cargo clippy`
+        # 就会报 "not installed"。
         with:
           components: rustfmt, clippy
 
@@ -67,8 +66,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -p protocol -p server -- -D warnings
 
-      # Static guard for the two Win32 pitfalls recorded in
-      # docs/troubleshooting/windows-popup-caption-flash.md. Pure Node, no dependencies.
+      # Win32 两个坑的静态守卫，记录在
+      # docs/troubleshooting/windows-popup-caption-flash.md。纯 Node，无依赖。
       - name: Install Node
         uses: actions/setup-node@v5
         with:
@@ -77,8 +76,8 @@ jobs:
       - name: Win32 guards
         run: node scripts/check-win32-guards.mjs
 
-      # Shell scripts ship in the release tarball, so they get the same gate as Rust.
-      # Default severity (style and up): any finding fails the build.
+      # shell 脚本会打进发版压缩包，所以和 Rust 走同一道门禁。
+      # 默认严重级别（style 及以上）：任何发现都让构建失败。
       - name: Shellcheck
         run: |
           command -v shellcheck >/dev/null \
@@ -94,7 +93,7 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        # `minimal` profile only — see the note in the `lint` job above.
+        # 只装 `minimal` profile——见上面 `lint` job 的说明。
         with:
           components: clippy
 
@@ -108,10 +107,10 @@ jobs:
         shell: pwsh
         run: cargo clippy --all-targets -p client -p game-accel-gui -- -D warnings
 
-  # Debug-mode tests for the platform-independent crates, on pull requests only.
-  # Pushes and tags keep using the `--release` test run in `build-linux-server`, which shares
-  # compiled dependencies with the release build; this job must not add work to the tag path.
-  # It is deliberately not in `release.needs`: a tag build is gated by the jobs it already lists.
+  # 平台无关 crate 的 debug 测试，只在拉取请求上跑。
+  # 推送和 tag 继续用 `build-linux-server` 里的 `--release` 测试，
+  # 与发版构建共享已编译的依赖；这个 job 不能给 tag 路径加活。
+  # 故意不放进 `release.needs`：tag 构建只受它已经列出的 job 约束。
   test:
     name: "Test (protocol, server)"
     if: github.event_name == 'pull_request'
@@ -146,12 +145,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows-release
-          # Only main saves (tag-scoped caches are unreachable by later tags anyway).
+          # 只有 main 会保存（按 tag 隔离的缓存，后面的 tag 也用不上）。
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Tests run with --release so they share compiled dependencies with the release build
-      # below instead of compiling the whole tree a second time in debug mode.
-      # Platform-independent crates (protocol, server) are tested on the faster Linux runner.
+      # 测试用 --release，这样和下面的发版构建共享已编译依赖，
+      # 不必在 debug 模式把整棵树再编一遍。
+      # 平台无关 crate（protocol、server）在更快的 Linux runner 上测。
       - name: Run tests
         shell: pwsh
         run: cargo test --release -p client -p game-accel-gui
@@ -250,8 +249,8 @@ jobs:
         run: cargo test --locked --release -p protocol -p game-accel-gui
       - name: Test client
         run: |
-          # Two client tests have intermittently failed alongside other tests on macOS.
-          # Keep parallel coverage on main and PRs, isolate libtest cases when packaging.
+          # 有两个 client 测试在 macOS 上和其他测试一起跑时会偶发失败。
+          # main 和 PR 保持并行覆盖；打包时把 libtest 用例隔离开。
           if [[ "$IS_RELEASE" == true ]]; then export RUST_TEST_THREADS=1; fi
           cargo test --locked --release -p client
       - name: Package and verify disk image
@@ -267,7 +266,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    # Lint jobs are part of the gate: a tag must not publish if fmt / clippy fail.
+    # lint job 是门禁的一部分：fmt / clippy 失败时，tag 不得发布。
     needs: [lint, lint-windows, build-windows, build-linux-server, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -287,8 +286,8 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        # v2 runs on Node 20, which GitHub runners have deprecated (forced onto Node 24,
-        # warning on every release). v3 is the same action on the Node 24 runtime.
+        # v2 跑在 Node 20 上，GitHub runner 已弃用它（强制切到 Node 24，
+        # 每次发版都会警告）。v3 是同一 action 的 Node 24 运行时。
         uses: softprops/action-gh-release@v3
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}

@@ -10,7 +10,7 @@
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <!-- Run as a normal user by default; TUN mode asks to restart elevated on demand. -->
+        <!-- 默认以普通用户运行；TUN 模式需要时再请求提权重启。 -->
         <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>

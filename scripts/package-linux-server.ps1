@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$Glibc = "2.36",
@@ -26,7 +26,7 @@ $TargetDir = "x86_64-unknown-linux-gnu"
 Write-Host "==> Packaging game-accel-server v$Version (Linux x86_64, glibc $Glibc)" -ForegroundColor Cyan
 
 if (-not $SkipBuild) {
-    # Refresh PATH in case zig was just installed via winget
+    # 若刚用 winget 装过 zig，刷新 PATH
     $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $env:Path = "$machinePath;$userPath"

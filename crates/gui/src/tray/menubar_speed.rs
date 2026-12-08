@@ -1,23 +1,18 @@
-use crate::theme::{BRAND_BOLT_LOWER, BRAND_BOLT_UPPER, point_in_triangle};
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::Arc;
 
-/// macOS 顶部菜单栏 2x Retina 模板图尺寸（`64 × 22 pt`）。
+/// macOS 顶部菜单栏 2x Retina 纯双行网速模板图尺寸（`44 × 22 pt`）。
 /// `tray-icon` 会把 `height > 22` 的图像等比缩放到 `22 pt` 逻辑高度，
 /// 因此 `44 px` 物理高度在 Retina 屏上正好 1:1 物理像素对齐、不发糊，
-/// 固定 `128 px` 宽度可避免速率位数波动时菜单栏左右抖动。
-pub(crate) const MENUBAR_W: u32 = 128;
+/// 固定 `88 px` 宽度仅保留紧凑的上下网速，不占额外图标位，且位数波动时菜单栏零抖动。
+pub(crate) const MENUBAR_W: u32 = 88;
 pub(crate) const MENUBAR_H: u32 = 44;
 
-const ICON_LEFT: f32 = 2.0;
-const ICON_TOP: f32 = 5.0;
-const ICON_SIZE: f32 = 34.0;
-
-const ARROW_CX: f32 = 46.5;
+const ARROW_CX: f32 = 6.5;
 const ROW_UP_CY: f32 = 11.5;
 const ROW_DOWN_CY: f32 = 32.5;
-const TEXT_MIN_X: f32 = 55.0;
-const TEXT_RIGHT_X: f32 = 125.0;
+const TEXT_MIN_X: f32 = 15.0;
+const TEXT_RIGHT_X: f32 = 85.0;
 const SPEED_FONT_PX: f32 = 17.0;
 
 /// 把字节每秒速率格式化为紧凑字符串（最多 6 个字符，如 `0K/s`、`12K/s`、`1.4M/s`、`1.2G/s`）。
@@ -46,7 +41,7 @@ pub(crate) fn format_menubar_speed_lines(tx_bps: f64, rx_bps: f64) -> (String, S
     (compact_rate(tx_bps), compact_rate(rx_bps))
 }
 
-/// 缓存 `epaint` 等宽字体与图集，按秒将品牌图标与上下双行实时网速光栅化为 2x Retina 模板 RGBA。
+/// 缓存 `epaint` 等宽字体与图集，按秒将上下双行实时网速光栅化为 2x Retina 模板 RGBA。
 pub(crate) struct MenubarSpeedRenderer {
     fonts: egui::epaint::text::Fonts,
 }
@@ -90,17 +85,14 @@ impl MenubarSpeedRenderer {
         Self { fonts }
     }
 
-    /// 渲染 `128 × 44` 的 RGBA 模板图（RGB 固定黑色、信息在 Alpha 通道），
+    /// 渲染 `88 × 44` 的纯双行网速 RGBA 模板图（RGB 固定黑色、信息在 Alpha 通道），
     /// macOS `NSImage.isTemplate = true` 会按浅色/深色菜单栏与点击高亮自动着色。
     pub(crate) fn render_rgba(&mut self, up_text: &str, down_text: &str) -> Vec<u8> {
         let w = MENUBAR_W as usize;
         let h = MENUBAR_H as usize;
         let mut rgba = vec![0u8; w * h * 4];
 
-        // 1. 左侧品牌闪电圆角方块（镂空闪电，浅/深色菜单栏均清晰可辨）
-        draw_template_brand_mark(&mut rgba, w, h);
-
-        // 2. 右侧上下双行矢量箭头 + 等宽右对齐速度
+        // 上下双行矢量箭头 + 等宽右对齐速度（不绘制左侧品牌图标，极致紧凑）
         draw_template_arrow(&mut rgba, w, h, ARROW_CX, ROW_UP_CY, true);
         draw_template_arrow(&mut rgba, w, h, ARROW_CX, ROW_DOWN_CY, false);
 
@@ -173,49 +165,6 @@ fn blend_alpha(rgba: &mut [u8], w: usize, x: usize, y: usize, a: u8) {
     let idx = (y * w + x) * 4 + 3;
     if a > rgba[idx] {
         rgba[idx] = a;
-    }
-}
-
-/// 4×4 超采样绘制左侧 34×34 品牌圆角方块（闪电内部镂空为透明）。
-fn draw_template_brand_mark(rgba: &mut [u8], w: usize, h: usize) {
-    let half = ICON_SIZE * 0.5;
-    let cx = ICON_LEFT + half;
-    let cy = ICON_TOP + half;
-    let corner_r = ICON_SIZE * 0.25;
-    let inner_box = half - corner_r;
-
-    let x_start = (ICON_LEFT.floor() as isize).max(0) as usize;
-    let x_end = ((ICON_LEFT + ICON_SIZE).ceil() as usize).min(w);
-    let y_start = (ICON_TOP.floor() as isize).max(0) as usize;
-    let y_end = ((ICON_TOP + ICON_SIZE).ceil() as usize).min(h);
-
-    for y in y_start..y_end {
-        for x in x_start..x_end {
-            let mut hits = 0u32;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let fx = x as f32 + (sx as f32 + 0.5) * 0.25;
-                    let fy = y as f32 + (sy as f32 + 0.5) * 0.25;
-                    let dx = (fx - cx).abs() - inner_box;
-                    let dy = (fy - cy).abs() - inner_box;
-                    let dist = dx.max(0.0).hypot(dy.max(0.0));
-                    if dist <= corner_r {
-                        let nx = (fx - cx) / half;
-                        let ny = (fy - cy) / half;
-                        let in_bolt = point_in_triangle(nx, ny, BRAND_BOLT_UPPER)
-                            || point_in_triangle(nx, ny, BRAND_BOLT_LOWER)
-                            || (nx.abs() <= 0.06 && ny.abs() <= 0.045);
-                        if !in_bolt {
-                            hits += 1;
-                        }
-                    }
-                }
-            }
-            if hits > 0 {
-                let alpha = ((hits as f32 / 16.0) * 235.0).round() as u8;
-                blend_alpha(rgba, w, x, y, alpha);
-            }
-        }
     }
 }
 
@@ -346,8 +295,13 @@ mod tests {
                 );
             }
 
-            // 右边缘留白、文字不溢出
+            // 左右边缘留白、箭头与文字均不裁切或溢出
             for y in 0..h {
+                assert_eq!(
+                    alpha_at(0, y),
+                    0,
+                    "left edge clipped at y={y} for ({up}, {down})"
+                );
                 assert_eq!(
                     alpha_at(w - 1, y),
                     0,
@@ -355,20 +309,9 @@ mod tests {
                 );
             }
 
-            // 左侧品牌方块有实心外圈与透明闪电中心
-            assert!(
-                alpha_at(6, 10) > 200,
-                "brand squircle body should be opaque"
-            );
-            assert_eq!(
-                alpha_at(19, 22),
-                0,
-                "brand lightning center should be cutout"
-            );
-
-            // 上下两行文字之间在 y=21..=22 保持清晰分隔，无粘连
+            // 上下两行之间在 y=21..=22 保持清晰分隔，无粘连
             for y in 21..=22 {
-                for x in 40..w {
+                for x in 0..w {
                     assert_eq!(
                         alpha_at(x, y),
                         0,
@@ -377,9 +320,9 @@ mod tests {
                 }
             }
 
-            // 箭头与文字之间保持空隙（x=52..=53）
+            // 箭头与文字之间保持空隙（x=12..=13）
             for y in 0..h {
-                for x in 52..=53 {
+                for x in 12..=13 {
                     assert_eq!(
                         alpha_at(x, y),
                         0,
@@ -393,7 +336,7 @@ mod tests {
                 let mut min_y = usize::MAX;
                 let mut max_y = 0usize;
                 for y in y_range {
-                    for x in 54..w {
+                    for x in 14..w {
                         if alpha_at(x, y) > 64 {
                             min_y = min_y.min(y);
                             max_y = max_y.max(y);

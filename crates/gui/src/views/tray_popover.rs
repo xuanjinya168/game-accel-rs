@@ -725,7 +725,7 @@ impl GameAccelApp {
 
                         hairline_divider(ui, p);
 
-                        // 5. Footer bar (26px locked height -> port & 彻底退出 strictly centered!)
+                        // 5. 底栏（锁死 26px 高，端口和「彻底退出」严格垂直居中）
                         aligned_row(ui, 26.0, |ui| {
                             let addr = self.cfg.listen_addr.clone();
                             let addr_resp = ui

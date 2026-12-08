@@ -165,7 +165,7 @@ impl GameAccelApp {
                 ui.set_width(INNER_W);
                 ui.spacing_mut().item_spacing.y = 10.0;
 
-                // 1. Clean single-row header: Title + count pill (when non-empty) | [列表 | 批量文本] + [×]
+                // 1. 单行标题：标题 + 数量胶囊（非空时）| [列表 | 批量文本] + [×]
                 aligned_row(ui, 28.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(

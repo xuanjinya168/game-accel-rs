@@ -1,21 +1,21 @@
-# Rust build outputs
+# Rust 构建产物
 /target/
 /dist/
 **/*.rs.bk
 *.pdb
 
-# Platform binaries & third-party drivers
+# 平台二进制和第三方驱动
 *.exe
 *.dll
 
-# Local runtime state, secrets & logs
+# 本机运行状态、密钥和日志
 *.log
 *.pem
 *.key
 data.json
 config.json
 
-# OS / IDE artifacts
+# 操作系统和 IDE 杂项
 .DS_Store
 Thumbs.db
 .vscode/

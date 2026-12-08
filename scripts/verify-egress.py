@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Measure the public source addresses of fresh TCP and UDP connections."""
+"""测量新建 TCP 和 UDP 连接的公网源地址。"""
 import argparse
 import asyncio
 import ipaddress
 import socket
 import sys
 
-# The UDP response (one source IP) always fits inside the request.
+# UDP 响应（一个源 IP）始终塞得进请求长度里。
 REQUEST = b"GameAccel egress check v1".ljust(64, b" ") + b"\n"
 
 

@@ -9,7 +9,7 @@
     html, body { margin: 0; padding: 0; }
 
     /* =======================================================================
-       Norman Strict 1-to-1 Semantic Palette — synced 1:1 with crates/gui/src/theme.rs
+       与 crates/gui/src/theme.rs 一一对应的语义色板
        ======================================================================= */
     :root {
       --page-bg: #E5E2DA;
@@ -38,7 +38,7 @@
 
       --c-ink: #1B1A18;
       --c-ink-2: #514E48;
-      --c-muted: #6F6A60; /* v0.3.2 WCAG AA >=4.5:1 */
+      --c-muted: #6F6A60; /* v0.3.2 WCAG AA 对比度不低于 4.5:1 */
 
       --c-cta: #D97757;
       --c-cta-soft: #F9EBE4;
@@ -127,7 +127,7 @@
       white-space: nowrap;
     }
 
-    /* ================= PREVIEW CONTROL BAR ================= */
+    /* ================= 预览控制条 ================= */
     .control-bar {
       max-width: 920px;
       margin: 0 auto 16px;
@@ -177,7 +177,7 @@
     }
     .ctrl-check input { accent-color: #D97757; }
 
-    /* ================= MAIN STUDIO ROOT ================= */
+    /* ================= 预览工作室根容器 ================= */
     .studio-scope {
       max-width: 920px;
       margin: 0 auto;
@@ -194,11 +194,11 @@
       outline-offset: -1px;
     }
 
-    /* ================= 840x548 MAIN WINDOW (Win11 Native 8px DWM Corners) ================= */
+    /* ================= 840x548 主窗口（Win11 原生 8px DWM 圆角） ================= */
     .app-window {
       width: 840px;
       height: 548px;
-      border-radius: 8px; /* v0.3.4 Win11 DWMWCP_ROUND */
+      border-radius: 8px; /* v0.3.4 Win11 DWMWCP_ROUND 圆角 */
       background: var(--c-canvas);
       border: 1px solid var(--c-border-strong);
       box-shadow: var(--c-win-shadow);
@@ -208,7 +208,7 @@
       transition: background 0.15s ease, border-color 0.15s ease;
     }
 
-    /* 68px Ultra-Slim Icon Rail */
+    /* 68px 超窄图标栏 */
     .icon-rail {
       width: 68px;
       height: 100%;
@@ -261,7 +261,7 @@
     .rail-bottom { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 100%; }
     .rail-divider { width: 28px; height: 1px; background: var(--c-border); }
 
-    /* 772px Right Stage */
+    /* 772px 右侧舞台 */
     .stage {
       flex: 1;
       min-width: 0;
@@ -272,7 +272,7 @@
       overflow: hidden;
     }
 
-    /* 28px Topbar */
+    /* 28px 顶栏 */
     .topbar {
       height: 28px;
       margin-bottom: 12px;
@@ -306,7 +306,7 @@
     .win-btn:hover { background: var(--c-well); color: var(--c-ink); }
     .win-btn.close:hover { background: var(--c-err-soft); color: var(--c-err); }
 
-    /* Shared Bento Cards, Pills, Chips, Segments */
+    /* 共用的便当卡片、胶囊、小按钮和分段控件 */
     .bento-card {
       background: var(--c-surface);
       border: 1px solid var(--c-border);
@@ -346,7 +346,7 @@
     }
     .btn-primary:hover { opacity: 0.92; }
 
-    /* v0.3.1 crisp chip_btn: bg_card + 1px border_subtle so buttons inside recessed well rows stay clear */
+    /* v0.3.1 清晰的 chip_btn：bg_card 加 1px border_subtle，凹槽行里的按钮才看得清 */
     .chip-btn {
       height: 26px;
       padding: 0 9px;
@@ -445,7 +445,7 @@
     .page { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
     .hidden { display: none !important; }
 
-    /* ================= PAGE 1: COCKPIT ================= */
+    /* ================= 第 1 页：驾驶舱 ================= */
     .hero-deck {
       height: 114px;
       padding: 16px 20px;
@@ -546,7 +546,7 @@
     .quick-row.selected { background: var(--c-well); }
     .quick-rtt { width: 54px; text-align: right; font-size: 11.5px; flex-shrink: 0; }
 
-    /* ================= PAGE 2: NODES ================= */
+    /* ================= 第 2 页：线路 ================= */
     .toolbar-row { height: 30px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; }
     .toolbar-left { display: flex; align-items: center; gap: 6px; }
     .node-row-card {
@@ -558,7 +558,7 @@
       cursor: pointer;
     }
 
-    /* ================= PAGE 3: LOGS ================= */
+    /* ================= 第 3 页：日志 ================= */
     .log-box {
       flex: 1;
       min-height: 0;
@@ -567,7 +567,7 @@
       line-height: 1.7;
     }
 
-    /* ================= PAGE 4: SETTINGS ================= */
+    /* ================= 第 4 页：设置 ================= */
     .set-group-title { font-size: 11px; color: var(--c-muted); margin-bottom: 5px; }
     .set-card { padding: 4px 16px; }
     .set-row {
@@ -587,7 +587,7 @@
       gap: 12px;
     }
 
-    /* ================= PAGE 5: ADMIN OPS (v0.3.1 3-Tab Parity) ================= */
+    /* ================= 第 5 页：运维（v0.3.1 三个标签对齐） ================= */
     .admin-srv-bar {
       padding: 10px 14px;
       display: flex;
@@ -660,7 +660,7 @@
     .pop-item.danger { color: var(--c-ink-2); }
     .pop-item.danger:hover { background: var(--c-err-soft); color: var(--c-err); }
 
-    /* 7-column fixed-slot access log table */
+    /* 7 列固定槽位的访问日志表 */
     .alog-grid {
       display: grid;
       grid-template-columns: 82px 74px 50px minmax(110px, 1fr) 92px 98px 42px;
@@ -683,7 +683,7 @@
     }
     .field-lbl { font-size: 11px; color: var(--c-muted); margin-bottom: 4px; display: block; }
 
-    /* ================= COMPANION SURFACES SHOWCASE (Floating Pill + Menu + Tray Popover) ================= */
+    /* ================= 伴随界面展示（浮动卡片 + 菜单 + 托盘弹层） ================= */
     .companions-grid {
       width: 840px;
       display: grid;
@@ -707,7 +707,7 @@
       color: var(--c-ink-2);
     }
 
-    /* Simulated Windows 11 Taskbar stage for Floating Pill + Anchored Context Menu */
+    /* 模拟 Windows 11 任务栏，用来放浮动卡片和锚定右键菜单 */
     .taskbar-stage {
       flex: 1;
       min-height: 360px;
@@ -737,7 +737,7 @@
       text-overflow: ellipsis;
     }
 
-    /* 166x236 Floating Card Context Menu (Win11 8px corners, anchored 8px strictly above taskbar/card) */
+    /* 166x236 浮动卡片右键菜单（Win11 8px 圆角，严格锚定在任务栏或卡片上方 8px） */
     .pill-menu {
       width: 166px;
       padding: 7px 6px;
@@ -745,7 +745,7 @@
       background: var(--c-surface);
       border: 1px solid var(--c-border-strong);
       box-shadow: var(--c-pop-shadow);
-      margin-bottom: 16px; /* sits cleanly 8pt above the 60px simulated taskbar top */
+      margin-bottom: 16px; /* 干净地落在 60px 模拟任务栏顶边上方 8pt */
       display: flex;
       flex-direction: column;
       gap: 2px;
@@ -777,7 +777,7 @@
       justify-content: center;
     }
 
-    /* 98x44 Desktop Floating Speed Pill (Win11 8px corners, proportional font matching floating_pill.rs) */
+    /* 98x44 桌面浮动速度卡片（Win11 8px 圆角，比例字体对齐 floating_pill.rs） */
     .speed-pill {
       width: 98px;
       height: 44px;
@@ -807,7 +807,7 @@
     .pill-up { color: var(--c-pill-up); display: flex; align-items: center; gap: 3px; white-space: nowrap; }
     .pill-down { color: var(--c-pill-down); display: flex; align-items: center; gap: 3px; white-space: nowrap; }
 
-    /* 328px System Tray Popover (Win11 8px corners) */
+    /* 328px 系统托盘弹层（Win11 8px 圆角） */
     .tray-popover {
       width: 324px;
       border-radius: 8px;
@@ -829,7 +829,129 @@
       gap: 6px;
     }
 
-    /* Summary Spec Strip */
+    /* ================= macOS 顶部菜单栏实时网速展示（64×22 pt @ 2x Retina） ================= */
+    .macos-showcase {
+      width: 840px;
+      background: var(--c-surface);
+      border: 1px solid var(--c-border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .macos-wallpaper {
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--c-border);
+      position: relative;
+      background: linear-gradient(125deg, #DDE6F2 0%, #EFE8DF 48%, #DFCEBE 100%);
+      padding-bottom: 18px;
+    }
+    .studio-scope[data-theme="dark"] .macos-wallpaper {
+      background: linear-gradient(125deg, #1B2434 0%, #24212E 48%, #2C211D 100%);
+    }
+    .macos-menubar {
+      height: 28px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+      font-size: 12.5px;
+      background: rgba(248, 248, 250, 0.72);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      color: rgba(0, 0, 0, 0.88);
+      border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+    }
+    .studio-scope[data-theme="dark"] .macos-menubar {
+      background: rgba(28, 28, 30, 0.74);
+      color: rgba(255, 255, 255, 0.92);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    }
+    .macos-mb-left, .macos-mb-right {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+    .macos-mb-app { font-weight: 600; }
+    .macos-mb-menu { opacity: 0.82; }
+    .macos-status-item {
+      height: 22px;
+      padding: 0 4px;
+      border-radius: 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .macos-status-item:hover { background: rgba(0, 0, 0, 0.08); }
+    .studio-scope[data-theme="dark"] .macos-status-item:hover { background: rgba(255, 255, 255, 0.14); }
+    .macos-status-item.pressed {
+      background: rgba(0, 122, 255, 0.85) !important;
+      color: #FFFFFF !important;
+    }
+    .macos-legacy-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: Menlo, Consolas, ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      line-height: 1;
+      padding: 0 2px;
+      white-space: nowrap;
+    }
+    .macos-detail-row {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 14px;
+      align-items: center;
+    }
+    .macos-loupe-box {
+      padding: 10px 14px;
+      border-radius: 9px;
+      background: var(--c-well);
+      border: 1px solid var(--c-border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+    .macos-loupe-canvas {
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.65);
+      border: 1px dashed var(--c-border-strong);
+      image-rendering: pixelated;
+    }
+    .studio-scope[data-theme="dark"] .macos-loupe-canvas {
+      background: rgba(18, 18, 20, 0.82);
+    }
+    .macos-spec-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .macos-spec-chip {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--c-well);
+      border: 1px solid var(--c-border);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--c-ink-2);
+    }
+    .macos-spec-chip strong {
+      display: block;
+      font-size: 12px;
+      color: var(--c-ink);
+      margin-bottom: 2px;
+      font-weight: 600;
+    }
+
+    /* 规格摘要条 */
     .spec-strip {
       width: 840px;
       padding: 14px 16px;
@@ -853,7 +975,7 @@
       color: var(--page-ink);
     }
 
-    /* Custom Split-Routing Rules Entry & Modal */
+    /* 自定义分流入口和弹窗 */
     .hero-rule-link {
       font-size: 11px;
       color: var(--c-cta-ink);
@@ -968,7 +1090,7 @@
       padding-top: 2px;
     }
 
-    /* Toast Overlay inside main window */
+    /* 主窗口内的 toast 浮层 */
     .toast-pill {
       position: absolute;
       bottom: 16px;
@@ -989,7 +1111,7 @@
 </head>
 <body data-page-theme="light">
 
-  <!-- ==================== PREVIEW STUDIO CONTROL BAR ==================== -->
+  <!-- ==================== 预览工作室控制条 ==================== -->
   <div class="control-bar">
     <div class="control-group">
       <strong style="font-weight:600;">状态模拟：</strong>
@@ -1001,7 +1123,7 @@
     <div class="control-group">
       <button onclick="toggleStress()" id="btnStress" class="ctrl-btn">压力测试：正常文案</button>
       <label class="ctrl-check">
-        <input type="checkbox" onchange="document.getElementById('studioRoot').classList.toggle('show-slots', this.checked)" />
+        <input type="checkbox" onchange="document.getElementById('studioRoot').classList.toggle('show-slots', this.checked); renderMacosMenubar();" />
         <span>显示防挤压定宽槽</span>
       </label>
       <span class="ctrl-sep"></span>
@@ -1009,13 +1131,13 @@
     </div>
   </div>
 
-  <!-- ==================== STUDIO SCOPE ==================== -->
+  <!-- ==================== 预览范围 ==================== -->
   <div id="studioRoot" class="studio-scope" data-theme="light">
 
-    <!-- ==================== 1. MAIN WINDOW (840 x 548, Win11 8px DWM Corners) ==================== -->
+    <!-- ==================== 1. 主窗口（840 x 548，Win11 8px DWM 圆角） ==================== -->
     <div class="app-window">
 
-      <!-- 68px Ultra-Slim Icon Rail -->
+      <!-- 68px 超窄图标栏 -->
       <aside class="icon-rail">
         <div class="rail-top">
           <div class="brand-mark-slot" id="brandMainSlot" title="GameAccel · 点击触发微震波纹"
@@ -1067,9 +1189,9 @@
         </div>
       </aside>
 
-      <!-- 772px Right Stage -->
+      <!-- 772px 右侧舞台 -->
       <div class="stage">
-        <!-- 28px Topbar (with Minimize / Maximize / Close) -->
+        <!-- 28px 顶栏（最小化 / 最大化 / 关闭） -->
         <header class="topbar">
           <div class="topbar-left">
             <span id="viewTitle" class="view-title">连接总览</span>
@@ -1093,9 +1215,9 @@
           </div>
         </header>
 
-        <!-- ==================== PAGE 1: COCKPIT ==================== -->
+        <!-- ==================== 第 1 页：驾驶舱 ==================== -->
         <main id="page-cockpit" class="page">
-          <!-- Hero Command Deck -->
+          <!-- 主控台 -->
           <section id="heroDeck" class="bento-card hero-deck">
             <div class="hero-runway">
               <div class="hero-eyebrow">
@@ -1120,9 +1242,9 @@
             </div>
           </section>
 
-          <!-- Bottom Asymmetric 7:5 Bento Split -->
+          <!-- 底部不对称 7:5 便当分栏 -->
           <div class="bento-split">
-            <!-- Left Telemetry Bento -->
+            <!-- 左侧遥测便当 -->
             <section class="bento-card telemetry-card">
               <div class="metric-strip">
                 <div class="metric-cell slot-lock">
@@ -1159,7 +1281,7 @@
               </div>
             </section>
 
-            <!-- Right Stack -->
+            <!-- 右侧堆叠 -->
             <div class="right-stack">
               <section class="bento-card mode-card">
                 <div class="mode-row">
@@ -1206,7 +1328,7 @@
           </div>
         </main>
 
-        <!-- ==================== PAGE 2: NODES ==================== -->
+        <!-- ==================== 第 2 页：线路 ==================== -->
         <main id="page-nodes" class="page hidden">
           <div class="toolbar-row">
             <div class="toolbar-left">
@@ -1220,7 +1342,7 @@
           <div id="fullNodesBox" class="scroll" style="flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding-right:2px;"></div>
         </main>
 
-        <!-- ==================== PAGE 3: LOGS ==================== -->
+        <!-- ==================== 第 3 页：日志 ==================== -->
         <main id="page-logs" class="page hidden">
           <div class="toolbar-row">
             <div class="toolbar-left">
@@ -1237,7 +1359,7 @@
           <div id="fullLogsBox" class="bento-card log-box scroll mono"></div>
         </main>
 
-        <!-- ==================== PAGE 4: SETTINGS ==================== -->
+        <!-- ==================== 第 4 页：设置 ==================== -->
         <main id="page-settings" class="page hidden scroll" style="padding-right:2px;gap:10px;">
           <div>
             <div class="set-group-title">网络与权限</div>
@@ -1324,9 +1446,9 @@
           </div>
         </main>
 
-        <!-- ==================== PAGE 5: ADMIN OPS (v0.3.1 Full 3-Tab Parity) ==================== -->
+        <!-- ==================== 第 5 页：运维（v0.3.1 三个标签完整对齐） ==================== -->
         <main id="page-ops" class="page hidden scroll" style="padding-right:2px;gap:8px;">
-          <!-- 1. Server Selector Bar -->
+          <!-- 1. 服务器选择条 -->
           <div class="bento-card admin-srv-bar">
             <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
               <button class="chip-btn accent">当前加密隧道服务端</button>
@@ -1341,7 +1463,7 @@
             </div>
           </div>
 
-          <!-- 2. 4 Equal-Height KPI Cards -->
+          <!-- 2. 四张等高指标卡 -->
           <div class="admin-kpi-grid">
             <div class="bento-card admin-kpi">
               <div style="display:flex;align-items:center;justify-content:space-between;">
@@ -1368,7 +1490,7 @@
             </div>
           </div>
 
-          <!-- 3. Sub-Tab Bar (`分享链接 | 访问日志 | 节点与安全`) -->
+          <!-- 3. 子标签栏（`分享链接 | 访问日志 | 节点与安全`） -->
           <div class="admin-subbar">
             <div id="adminSubSeg" class="seg" style="width:268px;height:30px;grid-template-columns:repeat(3,1fr);">
               <button onclick="setAdminTab('links')" data-v="links" class="active">分享链接</button>
@@ -1378,12 +1500,12 @@
             <div id="adminRightActions" style="display:flex;align-items:center;gap:6px;"></div>
           </div>
 
-          <!-- Sub-Tab A: Links -->
+          <!-- 子标签 A：分享链接 -->
           <div id="admin-tab-links" class="bento-card" style="padding:12px 14px;display:flex;flex-direction:column;gap:8px;">
             <div id="adminLinksBox" style="display:flex;flex-direction:column;gap:7px;"></div>
           </div>
 
-          <!-- Sub-Tab B: Access Logs -->
+          <!-- 子标签 B：访问日志 -->
           <div id="admin-tab-logs" class="bento-card hidden" style="padding:12px 14px;display:flex;flex-direction:column;gap:8px;">
             <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
               <button class="chip-btn" onclick="toast('切换用户链接筛选')">
@@ -1402,7 +1524,7 @@
             <div id="adminLogsRows" style="display:flex;flex-direction:column;gap:3px;"></div>
           </div>
 
-          <!-- Sub-Tab C: Node & Security Settings -->
+          <!-- 子标签 C：节点与安全设置 -->
           <div id="admin-tab-settings" class="admin-settings-grid hidden">
             <div class="bento-card" style="padding:14px 16px;display:flex;flex-direction:column;gap:9px;">
               <div>
@@ -1454,7 +1576,7 @@
         </main>
       </div>
 
-      <!-- Custom Split-Routing Rules Modal -->
+      <!-- 自定义分流规则弹窗 -->
       <div id="rulesModalBackdrop" class="cr-backdrop hidden" onclick="if(event.target===this)closeRulesModal()">
         <div class="cr-modal">
           <div class="cr-head">
@@ -1507,13 +1629,13 @@
         </div>
       </div>
 
-      <!-- Toast Feedback -->
+      <!-- toast 反馈 -->
       <div id="toastPill" class="toast-pill"></div>
     </div>
 
-    <!-- ==================== 2. COMPANION WINDOWS SHOWCASE (Floating Pill + Menu + Tray Popover) ==================== -->
+    <!-- ==================== 2. 伴随窗口展示（浮动卡片 + 菜单 + 托盘弹层） ==================== -->
     <div class="companions-grid">
-      <!-- Left: 98x44 Desktop Speed Pill + 166x236 Anchored Context Menu -->
+      <!-- 左侧：98x44 桌面速度卡片 + 166x236 锚定右键菜单 -->
       <div class="showcase-panel">
         <div class="showcase-head">
           <span>网速悬浮窗（98×44）与右键菜单（166×236）</span>
@@ -1523,7 +1645,7 @@
         <div class="taskbar-stage" oncontextmenu="event.preventDefault(); togglePillMenu();">
           <span class="taskbar-hint">Win11 8px 原生圆角 · 右键或点击悬浮窗切换菜单（任务栏上方 8pt）</span>
 
-          <!-- 166x236 Context Menu -->
+          <!-- 166x236 右键菜单 -->
           <div id="pillContextMenu" class="pill-menu">
             <button class="pill-menu-row" onclick="togglePillOpt('topmost')">
               <span class="pill-check" id="chk-topmost"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="2.2,6.2 4.8,8.8 9.8,3.2"/></svg></span>窗口置顶显示
@@ -1543,7 +1665,7 @@
             <button class="pill-menu-row danger" onclick="toast('已隐藏桌面网速悬浮窗')">关闭流量悬浮窗</button>
           </div>
 
-          <!-- 98x44 Floating Speed Card -->
+          <!-- 98x44 浮动速度卡片 -->
           <div class="speed-pill" title="右键弹出菜单 · 左键拖拽 · 双击唤起主窗口" onclick="togglePillMenu()">
             <div class="pill-led-box">
               <canvas id="pillLedCanvas" width="24" height="24" style="width:12px;height:12px;"></canvas>
@@ -1562,7 +1684,7 @@
         </div>
       </div>
 
-      <!-- Right: 328px System Tray Popover -->
+      <!-- 右侧：328px 系统托盘弹层 -->
       <div class="showcase-panel" style="align-items:center;">
         <div class="showcase-head" style="width:100%;">
           <span>系统托盘快捷面板（328px）</span>
@@ -1629,7 +1751,84 @@
       </div>
     </div>
 
-    <!-- ==================== 3. DESIGN & ENGINEERING SPEC STRIP ==================== -->
+    <!-- ==================== 2.5 macOS 顶部菜单栏实时网速（44×22 pt @ 2x Retina） ==================== -->
+    <div class="macos-showcase">
+      <div class="showcase-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span>macOS 顶部菜单栏纯上下双行网速（44×22 pt · 2x Retina 模板图）</span>
+          <span class="pill pill-muted mono" id="macosWidthBadge">定宽 44×22 pt（旧版 ~146 pt）</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <div id="macosLayoutSeg" class="seg" style="width:184px;height:24px;grid-template-columns:1fr 1fr;">
+            <button onclick="setMacosLayout('stacked')" data-v="stacked" class="active" style="font-size:11px;">新版纯上下网速</button>
+            <button onclick="setMacosLayout('legacy')" data-v="legacy" style="font-size:11px;">旧版左右单行</button>
+          </div>
+          <button class="chip-btn" style="height:24px;font-size:11px;" onclick="cycleMacosPreset()" id="btnMacosPreset">速率样本：跟随状态</button>
+        </div>
+      </div>
+
+      <!-- 模拟 macOS 顶部菜单栏（1:1 真实尺寸，自动跟随全局浅色/深色主题与连接状态） -->
+      <div class="macos-wallpaper">
+        <div class="macos-menubar">
+          <div class="macos-mb-left">
+            <span style="font-size:14px;line-height:1;"></span>
+            <span class="macos-mb-app">GameAccel</span>
+            <span class="macos-mb-menu">文件</span>
+            <span class="macos-mb-menu">编辑</span>
+            <span class="macos-mb-menu">显示</span>
+            <span class="macos-mb-menu">窗口</span>
+          </div>
+          <div class="macos-mb-right">
+            <!-- GameAccel 状态栏图标（点击可模拟 macOS 菜单栏点击反白高亮） -->
+            <div id="macosStatusItem" class="macos-status-item slot-lock" onclick="toggleMacosHighlight()" title="点击模拟 macOS 菜单栏按下高亮（isTemplate 自动反白）">
+              <canvas id="macosMenubar1x" width="88" height="44" style="width:44px;height:22px;display:block;"></canvas>
+              <div id="macosLegacyInline" class="macos-legacy-inline hidden">
+                <canvas id="macosLegacyIcon" width="36" height="36" style="width:18px;height:18px;display:block;"></canvas>
+                <span id="macosLegacyText">↑ 1.2M/s  ↓ 14.8M/s</span>
+              </div>
+              <canvas id="macosIdleIcon" width="36" height="36" style="width:18px;height:18px;display:none;"></canvas>
+            </div>
+            <!-- 模拟系统 Wi-Fi / 控制中心 / 时钟 -->
+            <svg width="14" height="12" viewBox="0 0 16 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" style="opacity:0.86;">
+              <path d="M1.5 4.2a9.6 9.6 0 0 1 13 0"/><path d="M4.1 6.9a6 6 0 0 1 7.8 0"/><circle cx="8" cy="10" r="1.1" fill="currentColor" stroke="none"/>
+            </svg>
+            <svg width="14" height="12" viewBox="0 0 16 14" fill="none" stroke="currentColor" stroke-width="1.3" style="opacity:0.86;">
+              <rect x="1.5" y="1.5" width="13" height="4.5" rx="2.25"/><circle cx="4" cy="3.75" r="1.2" fill="currentColor" stroke="none"/>
+              <rect x="1.5" y="8" width="13" height="4.5" rx="2.25"/><circle cx="12" cy="10.25" r="1.2" fill="currentColor" stroke="none"/>
+            </svg>
+            <span style="font-variant-numeric:tabular-nums;opacity:0.9;">周二 10:42</span>
+          </div>
+        </div>
+        <div style="padding:10px 14px 0;font-size:11px;color:var(--c-muted);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span id="macosBarCaption">1:1 真实菜单栏尺寸 · 已加速时展示 44×22 pt 纯双行网速（点击可模拟按下反白）</span>
+          <span class="mono">crates/gui/src/tray/menubar_speed.rs</span>
+        </div>
+      </div>
+
+      <!-- 3× 放大像素对齐检视 + 核心规格 -->
+      <div class="macos-detail-row">
+        <div class="macos-loupe-box">
+          <canvas id="macosMenubar3x" width="264" height="132" style="width:132px;height:66px;display:block;" class="macos-loupe-canvas"></canvas>
+          <span class="mono" style="font-size:10.5px;color:var(--c-muted);">3× 像素检视（88×44 px @ 2x · 44×22 pt）</span>
+        </div>
+        <div class="macos-spec-grid">
+          <div class="macos-spec-chip">
+            <strong>极致紧凑零抖动</strong>
+            去掉左侧图标，画布锁定 <code class="mono">88×44 px</code>（<code class="mono">44×22 pt</code>），速率右对齐到 <code class="mono">x=85</code>，不推挤右侧图标。
+          </div>
+          <div class="macos-spec-chip">
+            <strong>原生浅 / 深色自适应</strong>
+            启用 <code class="mono">NSImage.isTemplate</code>，浅色壁纸黑字、深色壁纸白字、点击自动反白。
+          </div>
+          <div class="macos-spec-chip">
+            <strong>断开自动还原彩标</strong>
+            待机、重连或关闭「菜单栏网速」时，立即恢复 <code class="mono">18×18 pt</code> 彩色陶土品牌图标。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 3. 设计与工程规格条 ==================== -->
     <div class="spec-strip">
       <div>
         <strong>1. Win11 原生 DWM 8px 圆角（v0.3.4）</strong>
@@ -1663,6 +1862,9 @@
       pillLight: 'glow',
       pillMenuOpen: true,
       pillOpts: { topmost: true, edgeHide: false, fsHide: true, locked: false },
+      macosLayout: 'stacked',
+      macosPresetIdx: 0,
+      macosPressed: false,
       adminTab: 'links',
       adminLogsEnabled: true,
       adminProto: '',
@@ -1780,6 +1982,22 @@
     function togglePillOpt(key) {
       st.pillOpts[key] = !st.pillOpts[key];
       document.getElementById('chk-' + key).style.visibility = st.pillOpts[key] ? 'visible' : 'hidden';
+    }
+    const MACOS_PRESETS = [
+      { label: '跟随状态', up: null, down: null },
+      { label: '12K/s · 1.4M/s', up: '12K/s', down: '1.4M/s' },
+      { label: '0K/s · 0K/s', up: '0K/s', down: '0K/s' },
+      { label: '999K/s · 999M/s', up: '999K/s', down: '999M/s' },
+      { label: '12.8G/s · 1.2G/s', up: '12.8G/s', down: '1.2G/s' },
+    ];
+    function setMacosLayout(v) { st.macosLayout = v; renderMacosMenubar(); }
+    function cycleMacosPreset() {
+      st.macosPresetIdx = (st.macosPresetIdx + 1) % MACOS_PRESETS.length;
+      renderMacosMenubar();
+    }
+    function toggleMacosHighlight() {
+      st.macosPressed = !st.macosPressed;
+      renderMacosMenubar();
     }
     function setAdminTab(tab) {
       st.adminTab = tab;
@@ -2235,7 +2453,7 @@
 
       document.getElementById('portBadge').textContent = st.stress ? '127.0.0.1:65535' : '127.0.0.1:2080';
 
-      // Hero Deck
+      // 主控台
       const deck = document.getElementById('heroDeck');
       const badge = document.getElementById('heroStateBadge');
       const dot = document.getElementById('heroStateDot');
@@ -2319,7 +2537,7 @@
         document.getElementById('trayStatusDot').style.background = 'var(--c-muted)';
       }
 
-      // Metrics & Floating Pill Speeds
+      // 指标和浮动卡片速度
       const mRtt = document.getElementById('mRtt');
       const mJit = document.getElementById('mJitter');
       const mLoss = document.getElementById('mLoss');
@@ -2376,7 +2594,7 @@
       paintSeg('setTraySeg', st.trayStyle);
       paintSeg('setLightSeg', st.pillLight);
 
-      // Quick Nodes (Dashboard + Tray Popover)
+      // 快捷节点（仪表盘 + 托盘弹层）
       const quickHtml = nodes.map(n => {
         const sel = n.id === st.activeId;
         const rttCol = n.rtt === '超时' ? 'var(--c-err)' : (n.fast ? 'var(--c-ok)' : 'var(--c-warn)');
@@ -2404,7 +2622,7 @@
           </div>`;
       }).join('');
 
-      // Full Nodes Page
+      // 完整线路页
       document.getElementById('fullNodesBox').innerHTML = nodes.map(n => {
         const sel = n.id === st.activeId;
         const rttCol = n.rtt === '超时' ? 'var(--c-err)' : (n.fast ? 'var(--c-ok)' : 'var(--c-warn)');
@@ -2429,7 +2647,159 @@
 
       renderLogs();
       renderAdmin();
+      renderMacosMenubar();
       requestAnimationFrame(drawBentoChart);
+    }
+
+    function drawColoredMiniBrand(canvasId) {
+      const c = document.getElementById(canvasId);
+      if (!c) return;
+      const ctx = c.getContext('2d');
+      const sz = 32, off = 2, r = sz * 0.25, cx = 18, cy = 18, half = sz * 0.5;
+      ctx.clearRect(0, 0, c.width, c.height);
+      const g = ctx.createLinearGradient(off, off, off, off + sz);
+      g.addColorStop(0, '#E38667');
+      g.addColorStop(1, '#CC6848');
+      drawRoundRectPath(ctx, off, off, sz, sz, r);
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.beginPath();
+      BRAND_BOLT_OUTLINE.forEach(([nx, ny], i) => {
+        const px = cx + nx * half, py = cy + ny * half;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fill();
+    }
+
+    // 与 crates/gui/src/tray/menubar_speed.rs 逐像素坐标一致的 88×44 (2x Retina) 纯双行网速渲染器
+    function paintMenubarSpeedCanvas(canvas, upText, downText, inkRgb, showGuides) {
+      if (!canvas) return;
+      const scale = canvas.width / 88;
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // 先在离屏 88×44 缓冲按模板图（alpha-only）绘制，再缩放显示
+      const off = document.createElement('canvas');
+      off.width = 88;
+      off.height = 44;
+      const o = off.getContext('2d');
+
+      // 1. 左侧上下矢量箭头（ARROW_CX=6.5, ROW_UP_CY=11.5, ROW_DOWN_CY=32.5）
+      const drawArrow = (ay, up) => {
+        const ax = 6.5, halfH = 5.0, wing = 3.4;
+        const topY = ay - halfH, botY = ay + halfH;
+        o.strokeStyle = `rgba(${inkRgb}, 0.92)`;
+        o.lineWidth = 2.0;
+        o.lineCap = 'round';
+        o.lineJoin = 'round';
+        o.beginPath();
+        o.moveTo(ax, botY);
+        o.lineTo(ax, topY);
+        if (up) {
+          o.moveTo(ax - wing, topY + wing);
+          o.lineTo(ax, topY);
+          o.lineTo(ax + wing, topY + wing);
+        } else {
+          o.moveTo(ax - wing, botY - wing);
+          o.lineTo(ax, botY);
+          o.lineTo(ax + wing, botY - wing);
+        }
+        o.stroke();
+      };
+      drawArrow(11.5, true);
+      drawArrow(32.5, false);
+
+      // 2. 等宽右对齐速度（SPEED_FONT_PX=17, TEXT_RIGHT_X=85）
+      o.fillStyle = `rgba(${inkRgb}, 0.96)`;
+      o.font = '600 17px Menlo, Consolas, "Cascadia Mono", ui-monospace, monospace';
+      o.textAlign = 'right';
+      o.textBaseline = 'middle';
+      o.fillText(upText, 85, 12.2);
+      o.fillText(downText, 85, 33.2);
+
+      ctx.save();
+      ctx.imageSmoothingEnabled = scale < 2;
+      ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+
+      if (showGuides && scale >= 2) {
+        ctx.strokeStyle = 'rgba(217, 119, 87, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        // 行分隔中线 y=22
+        ctx.beginPath();
+        ctx.moveTo(0, 22 * scale);
+        ctx.lineTo(88 * scale, 22 * scale);
+        ctx.stroke();
+        // 箭头与文字安全间隙 x=13
+        ctx.beginPath();
+        ctx.moveTo(13 * scale, 0);
+        ctx.lineTo(13 * scale, 44 * scale);
+        ctx.stroke();
+        // 右对齐边界 x=85
+        ctx.beginPath();
+        ctx.moveTo(85 * scale, 0);
+        ctx.lineTo(85 * scale, 44 * scale);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function renderMacosMenubar() {
+      paintSeg('macosLayoutSeg', st.macosLayout);
+      const preset = MACOS_PRESETS[st.macosPresetIdx] || MACOS_PRESETS[0];
+      const presetBtn = document.getElementById('btnMacosPreset');
+      if (presetBtn) presetBtn.textContent = `速率样本：${preset.label}`;
+
+      const upText = preset.up !== null
+        ? preset.up
+        : (st.phase === 'connected' ? (st.stress ? '126M/s' : '1.2M/s') : '0K/s');
+      const downText = preset.down !== null
+        ? preset.down
+        : (st.phase === 'connected' ? (st.stress ? '985M/s' : '14.8M/s') : '0K/s');
+
+      const showSpeed = st.phase === 'connected' || preset.up !== null;
+      const item = document.getElementById('macosStatusItem');
+      if (item) item.classList.toggle('pressed', st.macosPressed);
+
+      const c1x = document.getElementById('macosMenubar1x');
+      const legacyEl = document.getElementById('macosLegacyInline');
+      const idleEl = document.getElementById('macosIdleIcon');
+      const badge = document.getElementById('macosWidthBadge');
+      const caption = document.getElementById('macosBarCaption');
+
+      drawColoredMiniBrand('macosLegacyIcon');
+      drawColoredMiniBrand('macosIdleIcon');
+
+      const isDarkBar = st.theme === 'dark';
+      const barInk = st.macosPressed ? '255, 255, 255' : (isDarkBar ? '255, 255, 255' : '0, 0, 0');
+      const loupeInk = isDarkBar ? '255, 255, 255' : '0, 0, 0';
+      const showGuides = document.getElementById('studioRoot').classList.contains('show-slots');
+
+      if (!showSpeed) {
+        c1x.style.display = 'none';
+        legacyEl.classList.add('hidden');
+        idleEl.style.display = 'block';
+        if (badge) badge.textContent = '待机彩标 18×18 pt';
+        if (caption) caption.textContent = '未连接状态 · 自动还原彩色陶土品牌图标（不占用网速宽度）';
+      } else if (st.macosLayout === 'stacked') {
+        c1x.style.display = 'block';
+        legacyEl.classList.add('hidden');
+        idleEl.style.display = 'none';
+        paintMenubarSpeedCanvas(c1x, upText, downText, barInk, false);
+        if (badge) badge.textContent = '定宽 44×22 pt（比旧版省 ~70% 宽度）';
+        if (caption) caption.textContent = `1:1 真实菜单栏尺寸 · 纯上下网速模板图：↑ ${upText} / ↓ ${downText}（点击模拟按下反白）`;
+      } else {
+        c1x.style.display = 'none';
+        legacyEl.classList.remove('hidden');
+        idleEl.style.display = 'none';
+        document.getElementById('macosLegacyText').textContent = `↑ ${upText}  ↓ ${downText}`;
+        if (badge) badge.textContent = '旧版左右单行 ~146 pt（会随位数抖动）';
+        if (caption) caption.textContent = `对比旧版单行模式：图标 + 横向两段文字（宽 ~146 pt，容易被刘海遮挡）`;
+      }
+
+      paintMenubarSpeedCanvas(document.getElementById('macosMenubar3x'), upText, downText, loupeInk, showGuides);
     }
 
     function drawBentoChart() {
@@ -2530,7 +2900,7 @@
       ctx.fillStyle = mainCol; ctx.fill();
     }
 
-    // Hollow-to-Solid Terracotta Brand Logo Animation (exact 1:1 mirror of crates/gui/src/icons.rs)
+    // 空心到实心的陶土品牌标志动画（与 crates/gui/src/icons.rs 一一对应）
     const BRAND_BOLT_OUTLINE = [
       [0.12, -0.58], [-0.43, 0.06], [-0.0225, 0.06],
       [-0.12, 0.58], [0.43, -0.06], [0.0225, -0.06],
@@ -2643,7 +3013,7 @@
       drawBrandBoltLogo('brandLogoTray', 22, brandAnim.hoverTrayCur);
     }
 
-    // Animated Floating Pill Breathing LED (4 exact styles: Glow / Ripple / Orbit / Bars)
+    // 浮动卡片呼吸灯动画（四种样式：光晕 / 涟漪 / 环绕 / 条形）
     function animatePillLed(ts) {
       stepBrandLogo(ts);
       const c = document.getElementById('pillLedCanvas');

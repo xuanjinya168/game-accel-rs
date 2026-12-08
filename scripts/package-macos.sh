@@ -62,7 +62,7 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
 fi
 
 version="$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)"
-# Keep Apple's numeric marketing version and encode the RC in the build identifier.
+# 保留 Apple 的数字营销版本号，把 RC 编进构建标识。
 marketing_version="${version%%-*}"
 build_version="$marketing_version"
 if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.([1-9][0-9]?)$ ]]; then

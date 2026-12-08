@@ -30,7 +30,7 @@ const GEOIP_RESOLVE_TIMEOUT: Duration = Duration::from_millis(800);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
 const DNS_CACHE_MAX: usize = 8192;
 
-/// User-facing routing mode (大陆直连 / 双节点 / 全局 / 直连).
+/// 面向用户的路由模式（大陆直连 / 双节点 / 全局 / 直连）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RouteMode {
     /// 分流：国内直连，境外走主节点（默认）。
@@ -530,7 +530,7 @@ impl CustomRulesCell {
 /// GUI 实时命中测试用的同步路由预览结果。
 #[derive(Debug, Clone)]
 pub struct RoutePreview {
-    /// Human-readable description of which rule matched (e.g. `自定义 steampowered.com` or `内置代理表`).
+    /// 命中了哪条规则的可读说明（例如 `自定义 steampowered.com` 或 `内置代理表`）。
     pub source: String,
     pub action: CustomRuleAction,
     /// 动作为 `Domestic`，但当前路由模式不是 `Dual` 时为真（此时会退回直连）。

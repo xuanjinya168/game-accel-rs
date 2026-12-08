@@ -502,7 +502,7 @@ impl GameAccelApp {
                         FontId::proportional(11.5),
                         p.text_muted,
                     );
-                    // Proportional 14.5px for CJK/mixed labels (`TCP 复用`, `0.5% 双发`) so they
+                    // 中英混合标签（`TCP 复用`、`0.5% 双发`）用 14.5px 比例字体，
                     // 和 17px 等宽数字指标的光学高度、字重对齐干净；按真实墨水中线对齐到同一水平线。
                     let has_cjk = val.chars().any(|c| c as u32 > 0x2E7F);
                     let val_font = if has_cjk {
@@ -1018,7 +1018,7 @@ impl GameAccelApp {
             self.switch_domestic_node(dom_id);
         }
 
-        // Bottom Card: Borderless Quick Node Switcher (`快捷换线` + `全部线路 ›`, matches HTML!)
+        // 底部卡片：无边框的快捷换线（`快捷换线` + `全部线路 ›`，对齐 HTML）
         let bot_card_h = (col_h - top_card_h - gap).max(120.0);
         let mut picked_node_id: Option<String> = None;
         let mut trigger_probe_all = false;

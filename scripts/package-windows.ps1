@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$WintunDll = "",
@@ -36,7 +36,7 @@ if (-not (Test-Path $GuiExe)) {
     throw "Missing binary: $GuiExe"
 }
 
-# Resolve wintun.dll (user arg -> repo root -> cached download -> download official zip)
+# 解析 wintun.dll（用户参数 -> 仓库根目录 -> 缓存 -> 下载官方 zip）
 $WintunCacheDir = Join-Path $RepoRoot "target\wintun"
 $CachedWintunDll = Join-Path $WintunCacheDir "wintun\bin\amd64\wintun.dll"
 
@@ -69,7 +69,7 @@ if (-not [string]::IsNullOrWhiteSpace($WintunDll)) {
 }
 Write-Host "==> Using wintun.dll: $ResolvedWintun"
 
-# Prepare staging directory
+# 准备暂存目录
 $DistDir = Join-Path $RepoRoot "dist"
 $StageDir = Join-Path $DistDir "stage"
 if (Test-Path $StageDir) {
@@ -86,7 +86,7 @@ if (Test-Path (Join-Path $RepoRoot "README.md")) {
     Copy-Item (Join-Path $RepoRoot "README.md") $StageDir
 }
 
-# 1. Portable ZIP
+# 1. 便携 ZIP
 $ZipName = "game-accel-v$Version-windows-x64-portable.zip"
 $ZipPath = Join-Path $DistDir $ZipName
 if (Test-Path $ZipPath) {
@@ -95,7 +95,7 @@ if (Test-Path $ZipPath) {
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-Host "==> Created portable archive: $ZipPath" -ForegroundColor Green
 
-# 2. Inno Setup Installer (if ISCC.exe is installed)
+# 2. Inno Setup 安装包（已安装 ISCC.exe 时）
 $IsccCandidates = @(
     @(
         (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
@@ -125,7 +125,7 @@ if ($IsccCandidates.Count -gt 0) {
     Write-Host "==> Inno Setup (ISCC.exe) not found; skipping installer build (portable zip is ready)." -ForegroundColor Yellow
 }
 
-# 3. SHA256SUMS.txt
+# 3. 生成 SHA256SUMS.txt
 $Artifacts = @($ZipPath)
 if (Test-Path $SetupPath) {
     $Artifacts += $SetupPath

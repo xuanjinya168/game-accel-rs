@@ -423,7 +423,7 @@ pub fn dropdown_chip_btn(
     resp
 }
 
-/// Highlighted compact chip (`选用` / active filter tab).
+/// 高亮的紧凑胶囊（`选用` / 当前筛选项）。
 pub fn accent_chip_btn(
     ui: &mut egui::Ui,
     text: &str,

@@ -208,7 +208,7 @@ impl GameAccelApp {
             ui.add_space(8.0);
         }
 
-        // 4. Sub-Tab Bar (`分享链接 | 访问日志 | 节点与安全`) + Contextual Right Actions
+        // 4. 子标签栏（`分享链接 | 访问日志 | 节点与安全`）和右侧随上下文变化的操作
         let mut switch_to_logs = false;
         let mut toggle_logs = false;
         let mut clear_logs = false;
@@ -544,7 +544,7 @@ impl GameAccelApp {
                                     },
                                 );
 
-                                // Right: Primary copy actions + crisp vector-chevron `更多` trigger
+                                // 右侧：主要复制操作，以及带清晰矢量箭头的「更多」触发器
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let is_open =
@@ -592,7 +592,7 @@ impl GameAccelApp {
                     }
                 }
 
-                // Floating `更多` action menu
+                // 浮动的「更多」操作菜单
                 if let Some((l, btn_rect)) = active_more_anchor {
                     let menu_w = 132.0;
                     let pos = Pos2::new(btn_rect.right() - menu_w, btn_rect.bottom() + 4.0);

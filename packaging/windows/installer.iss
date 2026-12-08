@@ -50,8 +50,8 @@ Name: "{autodesktop}\GameAccel"; Filename: "{app}\game-accel.exe"; Tasks: deskto
 
 [Run]
 Filename: "{app}\game-accel.exe"; Description: "{cm:LaunchProgram,GameAccel}"; Flags: nowait postinstall skipifsilent shellexec
-; In-app auto-update runs this installer with /SILENT: relaunch the new version afterwards,
-; as the normal user unless the updating instance was elevated (/relaunchadmin=1).
+; 应用内自动更新会用 /SILENT 跑这个安装包：装完再拉起新版本。
+; 除非正在更新的实例已提权（/relaunchadmin=1），否则以普通用户启动。
 Filename: "{app}\game-accel.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent and not RelaunchAsAdmin
 Filename: "{app}\game-accel.exe"; Flags: nowait; Check: WizardSilent and RelaunchAsAdmin
 

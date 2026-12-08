@@ -76,7 +76,7 @@
   }
   input:focus { border-color: var(--accent); }
 
-  /* Login */
+  /* 登录 */
   .login-wrap {
     min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
   }
@@ -92,7 +92,7 @@
   .field { margin-bottom: 14px; }
   .field label { display: block; font-size: 12.5px; color: var(--text-2); margin-bottom: 5px; }
 
-  /* App layout */
+  /* 应用布局 */
   .layout { max-width: 1040px; margin: 0 auto; padding: 24px 20px 60px; }
   .topbar {
     display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; gap: 12px; flex-wrap: wrap;
@@ -166,7 +166,7 @@
   .domain-main { font-weight: 600; color: var(--text); }
   .domain-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 
-  /* Modal */
+  /* 弹窗 */
   .modal-bg {
     position: fixed; inset: 0; background: rgba(0,0,0,0.38); display: flex;
     align-items: center; justify-content: center; padding: 16px; z-index: 50;
@@ -190,7 +190,7 @@
 <body>
 <div id="toast" class="toast hidden"></div>
 
-<!-- Login View -->
+<!-- 登录视图 -->
 <div id="loginView" class="login-wrap hidden">
   <div class="login-card">
     <div class="brand">
@@ -212,7 +212,7 @@
   </div>
 </div>
 
-<!-- Main Panel View -->
+<!-- 主面板视图 -->
 <div id="appView" class="layout hidden">
   <div class="topbar">
     <div class="topbar-left">
@@ -232,7 +232,7 @@
     </div>
   </div>
 
-  <!-- Overview KPIs -->
+  <!-- 总览指标 -->
   <div class="kpis">
     <div class="card">
       <div class="kpi-label">QUIC 监听节点</div>
@@ -256,14 +256,14 @@
     </div>
   </div>
 
-  <!-- Tabs -->
+  <!-- 标签页 -->
   <div class="tabs">
     <button class="tab active" id="tabLinks" onclick="switchTab('links')">分享链接</button>
     <button class="tab" id="tabLogs" onclick="switchTab('logs')">访问日志</button>
     <button class="tab" id="tabSettings" onclick="switchTab('settings')">节点与安全</button>
   </div>
 
-  <!-- Tab 1: Links -->
+  <!-- 标签 1：分享链接 -->
   <div id="panelLinks" class="card">
     <div class="section-head">
       <div class="section-title">分享链接</div>
@@ -272,7 +272,7 @@
     <div id="linkList" class="link-list"></div>
   </div>
 
-  <!-- Tab 2: Access Logs -->
+  <!-- 标签 2：访问日志 -->
   <div id="panelLogs" class="card hidden">
     <div class="section-head">
       <div class="section-title">访问日志</div>
@@ -316,7 +316,7 @@
     </div>
   </div>
 
-  <!-- Tab 3: Settings -->
+  <!-- 标签 3：设置 -->
   <div id="panelSettings" class="grid-2 hidden">
     <div class="card">
       <div class="section-title" style="margin-bottom:12px">节点对外信息</div>
@@ -357,7 +357,7 @@
   </div>
 </div>
 
-<!-- Create / Edit Link Modal -->
+<!-- 新建 / 编辑分享链接弹窗 -->
 <div id="linkModal" class="modal-bg hidden">
   <div class="modal">
     <div class="modal-title" id="modalTitle">新建分享链接</div>
@@ -676,8 +676,8 @@ document.addEventListener('click', e => {
   }
 });
 
-// Delegated handler: never interpolate user-controlled strings into inline JS handlers,
-// and resolve share/token data from linksCache instead of embedding it in HTML attributes.
+// 用事件委托：不要把用户可控字符串拼进内联 JS 处理函数，
+// 分享链接和 token 从 linksCache 取，不要嵌进 HTML 属性。
 document.getElementById('linkList').addEventListener('click', e => {
   const btn = e.target.closest('button[data-act]');
   if (!btn) return;
@@ -845,7 +845,7 @@ async function changePassword() {
   } catch (e) { toast(e.message); }
 }
 
-// Boot
+// 启动
 (async function boot() {
   try {
     await api('/api/overview');

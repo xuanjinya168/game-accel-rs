@@ -18,7 +18,7 @@ use eframe::egui::{
 impl GameAccelApp {
     /// 画 68 像素的超窄垂直图标栏，对应 `v03_cockpit_preview.html`：
     /// 顶部是陶土品牌标记，4 个玩家标签用干净的表面卡片高亮（没有橙色条）。
-    /// and `运维` cleanly isolated at the bottom.
+    /// 「运维」单独隔在最底部。
     pub(crate) fn render_sidebar_contents(
         &mut self,
         ui: &mut egui::Ui,
