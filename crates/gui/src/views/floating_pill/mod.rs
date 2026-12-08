@@ -142,23 +142,7 @@ impl GameAccelApp {
         }
 
         // 开启时每 500 毫秒查一次全屏状态
-        if self.cfg.floating_pill_hide_fullscreen {
-            if self.floating_pill.last_fs_check.elapsed() >= Duration::from_millis(500) {
-                self.floating_pill.last_fs_check = Instant::now();
-                let fs = is_another_app_fullscreen();
-                if fs != self.floating_pill.fs_hidden {
-                    self.floating_pill.fs_hidden = fs;
-                    if fs {
-                        self.close_floating_menu();
-                    } else {
-                        self.floating_pill.raise_frames = 6;
-                    }
-                }
-            }
-        } else if self.floating_pill.fs_hidden {
-            self.floating_pill.fs_hidden = false;
-            self.floating_pill.raise_frames = 6;
-        }
+        self.poll_pill_fullscreen_hide();
 
         let ppp = ctx.pixels_per_point().max(1.0);
         let light_animated = self.cfg.floating_pill_light != PillLightStyle::Off;
@@ -176,28 +160,7 @@ impl GameAccelApp {
         });
 
         let now_secs = ctx.input(|i| i.time);
-
-        // 随速度变化的呼吸灯。用 `dt * rate` 推进相位，而不是算 `sin(t * rate)`，
-        // 这样速率变化时指示灯会平滑加快或放慢，不会跳。
-        let (activity, phase) = if light_animated {
-            let dt = (now_secs - self.floating_pill.led_last).clamp(0.0, 0.25);
-            self.floating_pill.led_last = now_secs;
-            let target_k = led_activity(self.telemetry.tx_speed_bps + self.telemetry.rx_speed_bps);
-            // 大约 0.6 秒缓动活跃度，这样 1 秒一次的速度采样不会让速率台阶式跳变。
-            let ease = 1.0 - (-dt / 0.6).exp();
-            self.floating_pill.led_k += (target_k - self.floating_pill.led_k) * ease as f32;
-            let activity = self.floating_pill.led_k;
-            let period = if self.state == ConnState::Connecting {
-                1.15
-            } else {
-                3.0 - 1.5 * f64::from(activity)
-            };
-            self.floating_pill.led_phase = (self.floating_pill.led_phase + dt / period).fract();
-            (activity, self.floating_pill.led_phase as f32)
-        } else {
-            self.floating_pill.led_last = now_secs;
-            (0.0, 0.0)
-        };
+        let (activity, phase) = self.step_pill_led_anim(now_secs, light_animated);
         let anim_interval = self.pill_anim_interval();
         let force_raise = if self.floating_pill.raise_frames > 0 {
             self.floating_pill.raise_frames -= 1;
@@ -295,103 +258,112 @@ impl GameAccelApp {
                             open_menu = Some((vppp, vctx.input(|i| i.viewport().outer_rect)));
                         }
 
-                        let painter = ui.painter();
-                        #[cfg(target_os = "macos")]
-                        let card_fill_radius = CornerRadius::same(CARD_RADIUS as u8);
-                        #[cfg(not(target_os = "macos"))]
-                        let card_fill_radius = CornerRadius::ZERO;
-                        painter.rect_filled(rect, card_fill_radius, p.bg_card);
-
-                        let border_col = if resp.hovered() {
-                            p.border_strong
-                        } else {
-                            p.border_subtle
-                        };
-                        painter.rect_stroke(
+                        paint_pill_surface(
+                            ui,
                             rect,
-                            CornerRadius::same(CARD_RADIUS as u8),
-                            Stroke::new(1.0_f32, border_col),
-                            StrokeKind::Inside,
+                            resp.hovered(),
+                            self.state,
+                            self.cfg.floating_pill_light,
+                            light_animated,
+                            activity,
+                            phase,
+                            self.telemetry.tx_speed_bps,
+                            self.telemetry.rx_speed_bps,
+                            p,
                         );
-
-                        let cy = rect.center().y;
-
-                        // 语义色：上传暖琥珀，下载鲜翠绿
-                        let (up_col, down_col) = if p.is_dark {
-                            (
-                                Color32::from_rgb(245, 166, 86),
-                                Color32::from_rgb(92, 214, 128),
-                            )
-                        } else {
-                            (
-                                Color32::from_rgb(217, 119, 36),
-                                Color32::from_rgb(38, 152, 68),
-                            )
-                        };
-
-                        // 左侧呼吸状态灯（设成关闭时完全不显示）
-                        if light_animated {
-                            let led_center = Pos2::new(rect.left() + 13.0, cy);
-                            if self.state == ConnState::Disconnected {
-                                painter.circle_filled(led_center, 2.7, p.border_strong);
-                            } else {
-                                let connecting = self.state == ConnState::Connecting;
-                                draw_light(
-                                    painter,
-                                    led_center,
-                                    self.cfg.floating_pill_light,
-                                    phase,
-                                    if connecting { 0.3 } else { activity },
-                                    if connecting { up_col } else { down_col },
-                                );
-                            }
-                        }
-
-                        // 两行清晰叠放：上面上传，下面下载。
-                        let up_y = cy - 8.5;
-                        let down_y = cy + 8.5;
-
-                        let alpha_mul = if self.state == ConnState::Disconnected {
-                            0.72
-                        } else {
-                            1.0
-                        };
-                        let up_tint = up_col.gamma_multiply(alpha_mul);
-                        let down_tint = down_col.gamma_multiply(alpha_mul);
-
-                        let up_galley = ui.fonts(|f| {
-                            f.layout_no_wrap(
-                                format_card_speed(self.telemetry.tx_speed_bps),
-                                FontId::proportional(12.5),
-                                up_tint,
-                            )
-                        });
-                        let down_galley = ui.fonts(|f| {
-                            f.layout_no_wrap(
-                                format_card_speed(self.telemetry.rx_speed_bps),
-                                FontId::proportional(12.5),
-                                down_tint,
-                            )
-                        });
-
-                        // 普通和紧凑模式都固定水平锚点，数值波动时箭头和速度数字不会左右抖。
-                        let (arrow_x, text_x) = if light_animated {
-                            (rect.left() + 25.5, rect.left() + 33.5)
-                        } else {
-                            (rect.left() + 11.5, rect.left() + 19.0)
-                        };
-
-                        draw_arrow(painter, Pos2::new(arrow_x, up_y), true, up_tint);
-                        let up_ty = galley_center_y_at(up_y, &up_galley);
-                        painter.galley(Pos2::new(text_x, up_ty), up_galley, up_tint);
-
-                        draw_arrow(painter, Pos2::new(arrow_x, down_y), false, down_tint);
-                        let down_ty = galley_center_y_at(down_y, &down_galley);
-                        painter.galley(Pos2::new(text_x, down_ty), down_galley, down_tint);
                     });
             },
         );
 
+        self.sync_pill_edge_hide_and_pos(
+            ppp,
+            card_w,
+            fs_hidden,
+            is_hovered,
+            is_dragging,
+            latest_outer_pos,
+        );
+
+        if open_main {
+            self.window_hidden_to_tray = false;
+            wake_window(ctx);
+            self.floating_pill.raise_frames = 8;
+        }
+
+        if let Some((card_vppp, card_outer)) = open_menu {
+            let (logical_pos, phys_pos) = compute_card_menu_pos(card_vppp, card_w, card_outer);
+            self.floating_pill.menu_pos = logical_pos;
+            self.floating_pill.menu_phys_pos = phys_pos;
+            self.floating_pill.menu_ever_focused = false;
+            if self.floating_pill.menu_open
+                && matches!(
+                    self.floating_pill.menu_stage,
+                    PopupStage::VisibleWaitRelease | PopupStage::VisibleArmed
+                )
+            {
+                self.floating_pill.menu_stage = PopupStage::Reveal;
+            } else {
+                self.floating_pill.menu_stage = PopupStage::HiddenSetup;
+                self.floating_pill.menu_open = true;
+            }
+            ctx.request_repaint();
+        }
+
+        self.render_floating_card_menu(ctx, p);
+    }
+
+    fn poll_pill_fullscreen_hide(&mut self) {
+        if self.cfg.floating_pill_hide_fullscreen {
+            if self.floating_pill.last_fs_check.elapsed() >= Duration::from_millis(500) {
+                self.floating_pill.last_fs_check = Instant::now();
+                let fs = is_another_app_fullscreen();
+                if fs != self.floating_pill.fs_hidden {
+                    self.floating_pill.fs_hidden = fs;
+                    if fs {
+                        self.close_floating_menu();
+                    } else {
+                        self.floating_pill.raise_frames = 6;
+                    }
+                }
+            }
+        } else if self.floating_pill.fs_hidden {
+            self.floating_pill.fs_hidden = false;
+            self.floating_pill.raise_frames = 6;
+        }
+    }
+
+    fn step_pill_led_anim(&mut self, now_secs: f64, light_animated: bool) -> (f32, f32) {
+        // 随速度变化的呼吸灯。用 `dt * rate` 推进相位，而不是算 `sin(t * rate)`，
+        // 这样速率变化时指示灯会平滑加快或放慢，不会跳。
+        if !light_animated {
+            self.floating_pill.led_last = now_secs;
+            return (0.0, 0.0);
+        }
+        let dt = (now_secs - self.floating_pill.led_last).clamp(0.0, 0.25);
+        self.floating_pill.led_last = now_secs;
+        let target_k = led_activity(self.telemetry.tx_speed_bps + self.telemetry.rx_speed_bps);
+        // 大约 0.6 秒缓动活跃度，这样 1 秒一次的速度采样不会让速率台阶式跳变。
+        let ease = 1.0 - (-dt / 0.6).exp();
+        self.floating_pill.led_k += (target_k - self.floating_pill.led_k) * ease as f32;
+        let activity = self.floating_pill.led_k;
+        let period = if self.state == ConnState::Connecting {
+            1.15
+        } else {
+            3.0 - 1.5 * f64::from(activity)
+        };
+        self.floating_pill.led_phase = (self.floating_pill.led_phase + dt / period).fract();
+        (activity, self.floating_pill.led_phase as f32)
+    }
+
+    fn sync_pill_edge_hide_and_pos(
+        &mut self,
+        ppp: f32,
+        card_w: f32,
+        fs_hidden: bool,
+        is_hovered: bool,
+        is_dragging: bool,
+        latest_outer_pos: Option<[f32; 2]>,
+    ) {
         // 贴边自动隐藏（停靠并收进屏幕左、右或上边缘）
         if is_hovered || is_dragging || self.floating_pill.menu_open {
             self.floating_pill.last_hover = Instant::now();
@@ -449,33 +421,6 @@ impl GameAccelApp {
             self.floating_pill.pos_dirty = None;
             save_config(&self.cfg);
         }
-
-        if open_main {
-            self.window_hidden_to_tray = false;
-            wake_window(ctx);
-            self.floating_pill.raise_frames = 8;
-        }
-
-        if let Some((card_vppp, card_outer)) = open_menu {
-            let (logical_pos, phys_pos) = compute_card_menu_pos(card_vppp, card_w, card_outer);
-            self.floating_pill.menu_pos = logical_pos;
-            self.floating_pill.menu_phys_pos = phys_pos;
-            self.floating_pill.menu_ever_focused = false;
-            if self.floating_pill.menu_open
-                && matches!(
-                    self.floating_pill.menu_stage,
-                    PopupStage::VisibleWaitRelease | PopupStage::VisibleArmed
-                )
-            {
-                self.floating_pill.menu_stage = PopupStage::Reveal;
-            } else {
-                self.floating_pill.menu_stage = PopupStage::HiddenSetup;
-                self.floating_pill.menu_open = true;
-            }
-            ctx.request_repaint();
-        }
-
-        self.render_floating_card_menu(ctx, p);
     }
 
     fn render_floating_card_menu(&mut self, ctx: &egui::Context, p: ThemePalette) {
@@ -532,53 +477,8 @@ impl GameAccelApp {
                     corner_diam: (MENU_RADIUS * 2.0 * vppp).round().max(10.0) as i32,
                 };
 
-                let focused = vctx.input(|i| i.viewport().focused);
-                match self.floating_pill.menu_stage {
-                    PopupStage::Closed => {}
-                    PopupStage::HiddenSetup => {
-                        prepare_popup_window(FLOATING_MENU_TITLE, mrect);
-                        self.floating_pill.menu_stage = PopupStage::HiddenPaint;
-                        vctx.request_repaint();
-                        ctx.request_repaint();
-                    }
-                    PopupStage::HiddenPaint => {
-                        self.floating_pill.menu_stage = PopupStage::Reveal;
-                        vctx.request_repaint();
-                        ctx.request_repaint();
-                    }
-                    PopupStage::Reveal => {
-                        reveal_popup_window(FLOATING_MENU_TITLE, mrect, vctx, menu_pos);
-                        self.floating_pill.menu_stage = PopupStage::VisibleWaitRelease;
-                        vctx.request_repaint();
-                        ctx.request_repaint();
-                    }
-                    PopupStage::VisibleWaitRelease => {
-                        if focused == Some(true) {
-                            self.floating_pill.menu_ever_focused = true;
-                        } else if self.floating_pill.menu_ever_focused && focused == Some(false) {
-                            close_menu = true;
-                        }
-                        if !any_mouse_button_down() {
-                            self.floating_pill.menu_stage = PopupStage::VisibleArmed;
-                        } else {
-                            vctx.request_repaint_after(Duration::from_millis(16));
-                        }
-                    }
-                    PopupStage::VisibleArmed => {
-                        if focused == Some(true) {
-                            self.floating_pill.menu_ever_focused = true;
-                        } else if self.floating_pill.menu_ever_focused && focused == Some(false) {
-                            close_menu = true;
-                        }
-                        if is_popup_dismissed(
-                            FLOATING_MENU_TITLE,
-                            &mut self.floating_pill.menu_ever_focused,
-                        ) {
-                            close_menu = true;
-                        } else if !self.floating_pill.menu_ever_focused {
-                            vctx.request_repaint_after(Duration::from_millis(50));
-                        }
-                    }
+                if self.step_floating_menu_stage(ctx, vctx, mrect, menu_pos) {
+                    close_menu = true;
                 }
 
                 if vctx
@@ -656,50 +556,221 @@ impl GameAccelApp {
         }
 
         if let Some(act) = picked {
-            match act {
-                CardMenuAction::ToggleTopmost => {
-                    self.cfg.floating_pill_always_on_top = !self.cfg.floating_pill_always_on_top;
-                    save_config(&self.cfg);
-                    self.floating_pill.raise_frames = 4;
+            self.apply_floating_menu_action(ctx, act);
+        }
+    }
+
+    fn step_floating_menu_stage(
+        &mut self,
+        ctx: &egui::Context,
+        vctx: &egui::Context,
+        mrect: PopupRect,
+        menu_pos: Pos2,
+    ) -> bool {
+        let mut close_menu = false;
+        let focused = vctx.input(|i| i.viewport().focused);
+        match self.floating_pill.menu_stage {
+            PopupStage::Closed => {}
+            PopupStage::HiddenSetup => {
+                prepare_popup_window(FLOATING_MENU_TITLE, mrect);
+                self.floating_pill.menu_stage = PopupStage::HiddenPaint;
+                vctx.request_repaint();
+                ctx.request_repaint();
+            }
+            PopupStage::HiddenPaint => {
+                self.floating_pill.menu_stage = PopupStage::Reveal;
+                vctx.request_repaint();
+                ctx.request_repaint();
+            }
+            PopupStage::Reveal => {
+                reveal_popup_window(FLOATING_MENU_TITLE, mrect, vctx, menu_pos);
+                self.floating_pill.menu_stage = PopupStage::VisibleWaitRelease;
+                vctx.request_repaint();
+                ctx.request_repaint();
+            }
+            PopupStage::VisibleWaitRelease => {
+                if focused == Some(true) {
+                    self.floating_pill.menu_ever_focused = true;
+                } else if self.floating_pill.menu_ever_focused && focused == Some(false) {
+                    close_menu = true;
                 }
-                #[cfg(not(target_os = "macos"))]
-                CardMenuAction::ToggleFullscreenHide => {
-                    self.cfg.floating_pill_hide_fullscreen =
-                        !self.cfg.floating_pill_hide_fullscreen;
-                    if !self.cfg.floating_pill_hide_fullscreen {
-                        self.floating_pill.fs_hidden = false;
-                    }
-                    save_config(&self.cfg);
+                if !any_mouse_button_down() {
+                    self.floating_pill.menu_stage = PopupStage::VisibleArmed;
+                } else {
+                    vctx.request_repaint_after(Duration::from_millis(16));
                 }
-                #[cfg(not(target_os = "macos"))]
-                CardMenuAction::ToggleEdgeHide => {
-                    self.cfg.floating_pill_edge_hide = !self.cfg.floating_pill_edge_hide;
-                    save_config(&self.cfg);
+            }
+            PopupStage::VisibleArmed => {
+                if focused == Some(true) {
+                    self.floating_pill.menu_ever_focused = true;
+                } else if self.floating_pill.menu_ever_focused && focused == Some(false) {
+                    close_menu = true;
                 }
-                CardMenuAction::ToggleLock => {
-                    self.cfg.floating_pill_locked = !self.cfg.floating_pill_locked;
-                    save_config(&self.cfg);
-                }
-                CardMenuAction::ToggleConnect => match self.state {
-                    ConnState::Disconnected => self.start_connect(),
-                    ConnState::Connecting | ConnState::Connected => self.stop_connect(),
-                },
-                CardMenuAction::OpenDashboard => {
-                    self.active_tab = NavTab::Dashboard;
-                    self.window_hidden_to_tray = false;
-                    wake_window(ctx);
-                    self.floating_pill.raise_frames = 8;
-                }
-                CardMenuAction::CloseCard => {
-                    self.cfg.show_floating_pill = false;
-                    self.floating_pill.pos_dirty = None;
-                    self.floating_pill.edge_tucked = false;
-                    save_config(&self.cfg);
-                    self.show_toast("已隐藏桌面网速悬浮窗");
+                if is_popup_dismissed(
+                    FLOATING_MENU_TITLE,
+                    &mut self.floating_pill.menu_ever_focused,
+                ) {
+                    close_menu = true;
+                } else if !self.floating_pill.menu_ever_focused {
+                    vctx.request_repaint_after(Duration::from_millis(50));
                 }
             }
         }
+        close_menu
     }
+
+    fn apply_floating_menu_action(&mut self, ctx: &egui::Context, act: CardMenuAction) {
+        match act {
+            CardMenuAction::ToggleTopmost => {
+                self.cfg.floating_pill_always_on_top = !self.cfg.floating_pill_always_on_top;
+                save_config(&self.cfg);
+                self.floating_pill.raise_frames = 4;
+            }
+            #[cfg(not(target_os = "macos"))]
+            CardMenuAction::ToggleFullscreenHide => {
+                self.cfg.floating_pill_hide_fullscreen = !self.cfg.floating_pill_hide_fullscreen;
+                if !self.cfg.floating_pill_hide_fullscreen {
+                    self.floating_pill.fs_hidden = false;
+                }
+                save_config(&self.cfg);
+            }
+            #[cfg(not(target_os = "macos"))]
+            CardMenuAction::ToggleEdgeHide => {
+                self.cfg.floating_pill_edge_hide = !self.cfg.floating_pill_edge_hide;
+                save_config(&self.cfg);
+            }
+            CardMenuAction::ToggleLock => {
+                self.cfg.floating_pill_locked = !self.cfg.floating_pill_locked;
+                save_config(&self.cfg);
+            }
+            CardMenuAction::ToggleConnect => match self.state {
+                ConnState::Disconnected => self.start_connect(),
+                ConnState::Connecting | ConnState::Connected => self.stop_connect(),
+            },
+            CardMenuAction::OpenDashboard => {
+                self.active_tab = NavTab::Dashboard;
+                self.window_hidden_to_tray = false;
+                wake_window(ctx);
+                self.floating_pill.raise_frames = 8;
+            }
+            CardMenuAction::CloseCard => {
+                self.cfg.show_floating_pill = false;
+                self.floating_pill.pos_dirty = None;
+                self.floating_pill.edge_tucked = false;
+                save_config(&self.cfg);
+                self.show_toast("已隐藏桌面网速悬浮窗");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pill_surface(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    hovered: bool,
+    state: ConnState,
+    light_style: PillLightStyle,
+    light_animated: bool,
+    activity: f32,
+    phase: f32,
+    tx_speed_bps: f64,
+    rx_speed_bps: f64,
+    p: ThemePalette,
+) {
+    let painter = ui.painter();
+    #[cfg(target_os = "macos")]
+    let card_fill_radius = CornerRadius::same(CARD_RADIUS as u8);
+    #[cfg(not(target_os = "macos"))]
+    let card_fill_radius = CornerRadius::ZERO;
+    painter.rect_filled(rect, card_fill_radius, p.bg_card);
+
+    let border_col = if hovered {
+        p.border_strong
+    } else {
+        p.border_subtle
+    };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(CARD_RADIUS as u8),
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    let cy = rect.center().y;
+
+    // 语义色：上传暖琥珀，下载鲜翠绿
+    let (up_col, down_col) = if p.is_dark {
+        (
+            Color32::from_rgb(245, 166, 86),
+            Color32::from_rgb(92, 214, 128),
+        )
+    } else {
+        (
+            Color32::from_rgb(217, 119, 36),
+            Color32::from_rgb(38, 152, 68),
+        )
+    };
+
+    // 左侧呼吸状态灯（设成关闭时完全不显示）
+    if light_animated {
+        let led_center = Pos2::new(rect.left() + 13.0, cy);
+        if state == ConnState::Disconnected {
+            painter.circle_filled(led_center, 2.7, p.border_strong);
+        } else {
+            let connecting = state == ConnState::Connecting;
+            draw_light(
+                painter,
+                led_center,
+                light_style,
+                phase,
+                if connecting { 0.3 } else { activity },
+                if connecting { up_col } else { down_col },
+            );
+        }
+    }
+
+    // 两行清晰叠放：上面上传，下面下载。
+    let up_y = cy - 8.5;
+    let down_y = cy + 8.5;
+
+    let alpha_mul = if state == ConnState::Disconnected {
+        0.72
+    } else {
+        1.0
+    };
+    let up_tint = up_col.gamma_multiply(alpha_mul);
+    let down_tint = down_col.gamma_multiply(alpha_mul);
+
+    let up_galley = ui.fonts(|f| {
+        f.layout_no_wrap(
+            format_card_speed(tx_speed_bps),
+            FontId::proportional(12.5),
+            up_tint,
+        )
+    });
+    let down_galley = ui.fonts(|f| {
+        f.layout_no_wrap(
+            format_card_speed(rx_speed_bps),
+            FontId::proportional(12.5),
+            down_tint,
+        )
+    });
+
+    // 普通和紧凑模式都固定水平锚点，数值波动时箭头和速度数字不会左右抖。
+    let (arrow_x, text_x) = if light_animated {
+        (rect.left() + 25.5, rect.left() + 33.5)
+    } else {
+        (rect.left() + 11.5, rect.left() + 19.0)
+    };
+
+    draw_arrow(painter, Pos2::new(arrow_x, up_y), true, up_tint);
+    let up_ty = galley_center_y_at(up_y, &up_galley);
+    painter.galley(Pos2::new(text_x, up_ty), up_galley, up_tint);
+
+    draw_arrow(painter, Pos2::new(arrow_x, down_y), false, down_tint);
+    let down_ty = galley_center_y_at(down_y, &down_galley);
+    painter.galley(Pos2::new(text_x, down_ty), down_galley, down_tint);
 }
 
 fn menu_row(

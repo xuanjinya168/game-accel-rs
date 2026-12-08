@@ -183,533 +183,15 @@ impl GameAccelApp {
 
                 // 3. 主体：列表面板或批量文本面板
                 match modal.tab {
-                    EditorTab::List => {
-                        let mut do_add = false;
-                        let has_input = !modal.new_pattern.trim().is_empty();
-                        let kind_badge = has_input.then(|| {
-                            let valid = CustomRule::normalize_pattern(&modal.new_pattern).is_some();
-                            let lbl = if valid {
-                                CustomRule::kind_label(&modal.new_pattern)
-                            } else {
-                                "格式待完善"
-                            };
-                            (lbl, valid)
-                        });
-
-                        aligned_row(ui, 30.0, |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let seg_w = 168.0;
-                            let btn_w = 76.0;
-                            let inline_kind = kind_badge.map(|(lbl, valid)| {
-                                let fg = if valid {
-                                    p.text_secondary
-                                } else {
-                                    p.danger_text
-                                };
-                                let g = ui.fonts(|f| {
-                                    f.layout_no_wrap(
-                                        lbl.to_string(),
-                                        FontId::proportional(FONT_XXS),
-                                        fg,
-                                    )
-                                });
-                                let w = g.size().x + 14.0;
-                                (g, w, valid, fg)
-                            });
-                            let extra_kind_w =
-                                inline_kind.as_ref().map_or(0.0, |(_, w, _, _)| *w + 6.0);
-                            let input_w =
-                                (INNER_W - seg_w - btn_w - 12.0 - extra_kind_w).max(140.0);
-
-                            let resp = styled_input_exact(
-                                ui,
-                                &mut modal.new_pattern,
-                                "域名 / full:精确域名 / IP / CIDR",
-                                Vec2::new(input_w, 30.0),
-                                FONT_SM,
-                                false,
-                                p,
-                            );
-                            if resp.changed() {
-                                modal.list_error = None;
-                            }
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                do_add = true;
-                            }
-
-                            if let Some((g, w, valid, fg)) = inline_kind {
-                                let (kr, _) =
-                                    ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
-                                let (bg, bd) = if valid {
-                                    (p.bg_card, p.border_subtle)
-                                } else {
-                                    (p.danger_soft, p.danger_text.gamma_multiply(0.4))
-                                };
-                                ui.painter().rect(
-                                    kr,
-                                    CornerRadius::same(11),
-                                    bg,
-                                    Stroke::new(1.0_f32, bd),
-                                    StrokeKind::Inside,
-                                );
-                                let ty = galley_center_y(kr, &g);
-                                ui.painter().galley(
-                                    Pos2::new(kr.center().x - g.size().x * 0.5, ty),
-                                    g,
-                                    fg,
-                                );
-                            }
-
-                            if let Some(act) = segmented_control(
-                                ui,
-                                "custom_rule_new_act",
-                                modal.new_action,
-                                &[
-                                    (CustomRuleAction::Direct, "直连", None),
-                                    (CustomRuleAction::Domestic, "国内节点", None),
-                                    (CustomRuleAction::Primary, "主节点", None),
-                                ],
-                                Vec2::new(seg_w, 30.0),
-                                FONT_XS,
-                                p,
-                            ) {
-                                modal.new_action = act;
-                            }
-
-                            if primary_btn(ui, "+ 添加", p).clicked() {
-                                do_add = true;
-                            }
-                        });
-
-                        if do_add {
-                            if let Some(pattern) = CustomRule::normalize_pattern(&modal.new_pattern)
-                            {
-                                if let Some(existing) =
-                                    modal.draft_rules.iter_mut().find(|r| r.pattern == pattern)
-                                {
-                                    existing.action = modal.new_action;
-                                    existing.enabled = true;
-                                } else {
-                                    modal.draft_rules.insert(
-                                        0,
-                                        CustomRule {
-                                            pattern,
-                                            action: modal.new_action,
-                                            enabled: true,
-                                        },
-                                    );
-                                }
-                                modal.new_pattern.clear();
-                                modal.list_error = None;
-                                modal.draft_rev = modal.draft_rev.wrapping_add(1);
-                            } else {
-                                modal.list_error = Some(
-                                    "域名或 IP 格式无效（示例：steampowered.com、full:a.b.com 或 104.16.0.0/16）"
-                                        .into(),
-                                );
-                            }
-                        }
-
-                        if let Some(ref err) = modal.list_error {
-                            ui.label(RichText::new(err).size(FONT_XS).color(p.danger_text));
-                        }
-
-                        // 单层干净的规则列表，对应 `.cr-list` / `.cr-row`（不要双层框）
-                        let mut toggle_idx: Option<usize> = None;
-                        let mut cycle_idx: Option<usize> = None;
-                        let mut delete_idx: Option<usize> = None;
-
-                        if modal.draft_rules.is_empty() {
-                            Frame::new()
-                                .fill(p.bg_card_alt)
-                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(12, 22))
-                                .show(ui, |ui| {
-                                    ui.set_width((INNER_W - 24.0).max(200.0));
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new("暂无自定义规则")
-                                                .size(FONT_SM)
-                                                .color(p.text_muted),
-                                        );
-                                    });
-                                });
-                        } else {
-                            ScrollArea::vertical()
-                                .id_salt("custom_rules_list_scroll")
-                                .max_height(196.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.set_width(INNER_W);
-                                    ui.spacing_mut().item_spacing.y = 5.0;
-                                    let is_dual = route_mode == RouteMode::Dual;
-                                    let row_inner_w = (INNER_W - 20.0).max(200.0);
-
-                                    for (idx, rule) in modal.draft_rules.iter().enumerate() {
-                                        let row_fill = if rule.enabled {
-                                            p.bg_card_alt
-                                        } else {
-                                            p.bg_card_alt.gamma_multiply(0.65)
-                                        };
-                                        Frame::new()
-                                            .fill(row_fill)
-                                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(10, 5))
-                                            .show(ui, |ui| {
-                                                ui.set_width(row_inner_w);
-                                                aligned_row(ui, 24.0, |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                                                    // 启用或停用的复选框
-                                                    let (cb_r, cb_resp) = ui.allocate_exact_size(
-                                                        Vec2::splat(16.0),
-                                                        Sense::click(),
-                                                    );
-                                                    if cb_resp.hovered() {
-                                                        ui.ctx().set_cursor_icon(
-                                                            egui::CursorIcon::PointingHand,
-                                                        );
-                                                    }
-                                                    let cb_fill = if rule.enabled {
-                                                        p.accent
-                                                    } else {
-                                                        p.bg_input
-                                                    };
-                                                    let cb_stroke = if rule.enabled {
-                                                        p.accent
-                                                    } else {
-                                                        p.border_strong
-                                                    };
-                                                    ui.painter().rect(
-                                                        cb_r,
-                                                        CornerRadius::same(4),
-                                                        cb_fill,
-                                                        Stroke::new(1.0_f32, cb_stroke),
-                                                        StrokeKind::Inside,
-                                                    );
-                                                    if rule.enabled {
-                                                        let c = cb_r.center();
-                                                        let s = Stroke::new(1.6_f32, Color32::WHITE);
-                                                        ui.painter().line_segment(
-                                                            [
-                                                                Pos2::new(c.x - 3.6, c.y + 0.2),
-                                                                Pos2::new(c.x - 1.0, c.y + 2.8),
-                                                            ],
-                                                            s,
-                                                        );
-                                                        ui.painter().line_segment(
-                                                            [
-                                                                Pos2::new(c.x - 1.0, c.y + 2.8),
-                                                                Pos2::new(c.x + 3.8, c.y - 2.6),
-                                                            ],
-                                                            s,
-                                                        );
-                                                    }
-                                                    if cb_resp
-                                                        .on_hover_text(if rule.enabled {
-                                                            "点击暂停此规则"
-                                                        } else {
-                                                            "点击启用此规则"
-                                                        })
-                                                        .clicked()
-                                                    {
-                                                        toggle_idx = Some(idx);
-                                                    }
-
-                                                    // 白底胶囊 `.cr-kind` 徽章
-                                                    let kind =
-                                                        CustomRule::kind_label(&rule.pattern);
-                                                    let kind_fg = if rule.enabled {
-                                                        p.text_secondary
-                                                    } else {
-                                                        p.text_muted
-                                                    };
-                                                    let kind_galley = ui.fonts(|f| {
-                                                        f.layout_no_wrap(
-                                                            kind.to_string(),
-                                                            FontId::proportional(FONT_XXS),
-                                                            kind_fg,
-                                                        )
-                                                    });
-                                                    let (kr, _) = ui.allocate_exact_size(
-                                                        Vec2::new(
-                                                            kind_galley.size().x + 12.0,
-                                                            20.0,
-                                                        ),
-                                                        Sense::hover(),
-                                                    );
-                                                    ui.painter().rect(
-                                                        kr,
-                                                        CornerRadius::same(10),
-                                                        p.bg_card,
-                                                        Stroke::new(1.0_f32, p.border_subtle),
-                                                        StrokeKind::Inside,
-                                                    );
-                                                    let k_ty = galley_center_y(kr, &kind_galley);
-                                                    ui.painter().galley(
-                                                        Pos2::new(
-                                                            kr.center().x
-                                                                - kind_galley.size().x * 0.5,
-                                                            k_ty,
-                                                        ),
-                                                        kind_galley,
-                                                        kind_fg,
-                                                    );
-
-                                                    // 等宽的模式（暂停时加删除线）
-                                                    let text_col = if rule.enabled {
-                                                        p.text_primary
-                                                    } else {
-                                                        p.text_muted
-                                                    };
-                                                    let max_pat_w =
-                                                        (ui.available_width() - 152.0).max(80.0);
-                                                    let shown = elide_text(
-                                                        ui,
-                                                        &rule.pattern,
-                                                        FontId::monospace(FONT_SM),
-                                                        max_pat_w,
-                                                    );
-                                                    let mut pat_rt = RichText::new(shown)
-                                                        .size(FONT_SM)
-                                                        .monospace()
-                                                        .color(text_col);
-                                                    if !rule.enabled {
-                                                        pat_rt = pat_rt.strikethrough();
-                                                    }
-                                                    ui.label(pat_rt).on_hover_text(&rule.pattern);
-
-                                                    // 右侧控件：带边框的 `×`、胶囊动作徽章，以及回退提示
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                                            if icon_close_btn(
-                                                                ui, 22.0, true, true, p,
-                                                            )
-                                                            .on_hover_text("删除规则")
-                                                            .clicked()
-                                                            {
-                                                                delete_idx = Some(idx);
-                                                            }
-
-                                                            let (act_bg, act_fg, act_bd) =
-                                                                action_style(rule.action, p);
-                                                            let act_galley = ui.fonts(|f| {
-                                                                f.layout_no_wrap(
-                                                                    rule.action
-                                                                        .label()
-                                                                        .to_string(),
-                                                                    FontId::proportional(FONT_XS),
-                                                                    act_fg,
-                                                                )
-                                                            });
-                                                            let act_w =
-                                                                (act_galley.size().x + 18.0)
-                                                                    .max(48.0);
-                                                            let (act_r, act_resp) =
-                                                                ui.allocate_exact_size(
-                                                                    Vec2::new(act_w, 22.0),
-                                                                    Sense::click(),
-                                                                );
-                                                            if act_resp.hovered() {
-                                                                ui.ctx().set_cursor_icon(
-                                                                    egui::CursorIcon::PointingHand,
-                                                                );
-                                                            }
-                                                            ui.painter().rect(
-                                                                act_r,
-                                                                CornerRadius::same(11),
-                                                                act_bg,
-                                                                Stroke::new(1.0_f32, act_bd),
-                                                                StrokeKind::Inside,
-                                                            );
-                                                            let ty =
-                                                                galley_center_y(act_r, &act_galley);
-                                                            ui.painter().galley(
-                                                                Pos2::new(
-                                                                    act_r.center().x
-                                                                        - act_galley.size().x
-                                                                            * 0.5,
-                                                                    ty,
-                                                                ),
-                                                                act_galley,
-                                                                act_fg,
-                                                            );
-                                                            if act_resp
-                                                                .on_hover_text(
-                                                                    "点击循环切换出口：直连 → 国内节点 → 主节点",
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                cycle_idx = Some(idx);
-                                                            }
-
-                                                            if rule.enabled
-                                                                && rule.action
-                                                                    == CustomRuleAction::Domestic
-                                                                && !is_dual
-                                                            {
-                                                                ui.label(
-                                                                    RichText::new("→ 直连")
-                                                                        .size(FONT_XXS)
-                                                                        .color(p.warn_text),
-                                                                )
-                                                                .on_hover_text(
-                                                                    "当前非双节点模式，国内节点规则将自动回落为直连",
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                            });
-                                    }
-                                });
-                        }
-
-                        if let Some(i) = toggle_idx
-                            && let Some(r) = modal.draft_rules.get_mut(i)
-                        {
-                            r.enabled = !r.enabled;
-                            modal.draft_rev = modal.draft_rev.wrapping_add(1);
-                        }
-                        if let Some(i) = cycle_idx
-                            && let Some(r) = modal.draft_rules.get_mut(i)
-                        {
-                            r.action = r.action.next();
-                            modal.draft_rev = modal.draft_rev.wrapping_add(1);
-                        }
-                        if let Some(i) = delete_idx
-                            && i < modal.draft_rules.len()
-                        {
-                            modal.draft_rules.remove(i);
-                            modal.draft_rev = modal.draft_rev.wrapping_add(1);
-                        }
-                    }
-                    EditorTab::Bulk => {
-                        if styled_multiline(
-                            ui,
-                            &mut modal.bulk_text,
-                            "每行一条：目标, direct | domestic | primary（# 注释，! 暂停）\nsteampowered.com, direct\n45.67.89.10/32, domestic",
-                            9,
-                            p,
-                        )
-                        .changed()
-                        {
-                            modal.bulk_error = None;
-                        }
-                        if let Some(ref err) = modal.bulk_error {
-                            ui.label(RichText::new(err).size(FONT_XS).color(p.danger_text));
-                        }
-                    }
+                    EditorTab::List => render_list_tab(ui, &mut modal, route_mode, p),
+                    EditorTab::Bulk => render_bulk_tab(ui, &mut modal, p),
                 }
 
                 // 4. 实时路由命中模拟（`.cr-test-bar`，结果优先的布局，带缓存）
-                Frame::new()
-                    .fill(p.bg_card_alt)
-                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width((INNER_W - 20.0).max(200.0));
-                        aligned_row(ui, 28.0, |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(
-                                RichText::new("命中测试")
-                                    .font(font_bold(FONT_XS))
-                                    .color(p.text_secondary),
-                            );
-                            styled_input_exact(
-                                ui,
-                                &mut modal.test_input,
-                                "输入域名或 IP 测出口…",
-                                Vec2::new(200.0, 28.0),
-                                FONT_SM,
-                                false,
-                                p,
-                            );
-                            let avail_res_w = ui.available_width().max(80.0);
-                            match modal.eval_preview(route_mode) {
-                                Err(err) => {
-                                    let shown = elide_text(
-                                        ui,
-                                        err,
-                                        FontId::proportional(FONT_XS),
-                                        avail_res_w,
-                                    );
-                                    ui.label(
-                                        RichText::new(shown).size(FONT_XS).color(p.danger_text),
-                                    )
-                                    .on_hover_text(err);
-                                }
-                                Ok(Some(res)) => {
-                                    let (lbl, col) = if res.domestic_fallback_to_direct {
-                                        ("直连（回落）", p.warn_text)
-                                    } else {
-                                        let (_, fg, _) = action_style(res.action, p);
-                                        (res.action.label(), fg)
-                                    };
-                                    let head = format!("→ {lbl}");
-                                    let head_w = ui.fonts(|f| {
-                                        f.layout_no_wrap(head.clone(), font_bold(FONT_XS), col)
-                                            .size()
-                                            .x
-                                    });
-                                    let tail_raw = format!(" · {}", res.source);
-                                    let tail_shown = elide_text(
-                                        ui,
-                                        &tail_raw,
-                                        FontId::proportional(FONT_XS),
-                                        (avail_res_w - head_w - 4.0).max(40.0),
-                                    );
-                                    let mut job = egui::text::LayoutJob::default();
-                                    job.append(
-                                        &head,
-                                        0.0,
-                                        egui::TextFormat::simple(font_bold(FONT_XS), col),
-                                    );
-                                    job.append(
-                                        &tail_shown,
-                                        0.0,
-                                        egui::TextFormat::simple(
-                                            FontId::proportional(FONT_XS),
-                                            p.text_secondary,
-                                        ),
-                                    );
-                                    ui.label(job).on_hover_text(format!("{head}{tail_raw}"));
-                                }
-                                Ok(None) => {
-                                    ui.label(
-                                        RichText::new(format!("当前：{}", route_mode.label()))
-                                            .size(FONT_XS)
-                                            .color(p.text_muted),
-                                    );
-                                }
-                            }
-                        });
-                    });
+                render_hit_test_bar(ui, &mut modal, route_mode, p);
 
                 // 5. 页脚：干净的操作按钮（只有列表里有规则时才给安静的提示）
-                aligned_row(ui, 30.0, |ui| {
-                    if modal.tab == EditorTab::List && !modal.draft_rules.is_empty() {
-                        ui.label(
-                            RichText::new("点击出口标签可循环切换")
-                                .size(FONT_XS)
-                                .color(p.text_muted),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if primary_btn(ui, "保存并生效", p).clicked() {
-                            save_requested = true;
-                        }
-                        if soft_btn(ui, "取消", p).clicked() {
-                            close_modal = true;
-                        }
-                    });
-                });
+                render_modal_footer(ui, &modal, p, &mut save_requested, &mut close_modal);
             },
         );
         if dismissed {
@@ -767,6 +249,491 @@ impl GameAccelApp {
             self.custom_rules_modal = Some(modal);
         }
     }
+}
+
+enum RuleRowAction {
+    Toggle,
+    CycleAction,
+    Delete,
+}
+
+fn render_list_tab(
+    ui: &mut egui::Ui,
+    modal: &mut CustomRulesModalState,
+    route_mode: RouteMode,
+    p: ThemePalette,
+) {
+    let mut do_add = false;
+    let has_input = !modal.new_pattern.trim().is_empty();
+    let kind_badge = has_input.then(|| {
+        let valid = CustomRule::normalize_pattern(&modal.new_pattern).is_some();
+        let lbl = if valid {
+            CustomRule::kind_label(&modal.new_pattern)
+        } else {
+            "格式待完善"
+        };
+        (lbl, valid)
+    });
+
+    aligned_row(ui, 30.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let seg_w = 168.0;
+        let btn_w = 76.0;
+        let inline_kind = kind_badge.map(|(lbl, valid)| {
+            let fg = if valid {
+                p.text_secondary
+            } else {
+                p.danger_text
+            };
+            let g =
+                ui.fonts(|f| f.layout_no_wrap(lbl.to_string(), FontId::proportional(FONT_XXS), fg));
+            let w = g.size().x + 14.0;
+            (g, w, valid, fg)
+        });
+        let extra_kind_w = inline_kind.as_ref().map_or(0.0, |(_, w, _, _)| *w + 6.0);
+        let input_w = (INNER_W - seg_w - btn_w - 12.0 - extra_kind_w).max(140.0);
+
+        let resp = styled_input_exact(
+            ui,
+            &mut modal.new_pattern,
+            "域名 / full:精确域名 / IP / CIDR",
+            Vec2::new(input_w, 30.0),
+            FONT_SM,
+            false,
+            p,
+        );
+        if resp.changed() {
+            modal.list_error = None;
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            do_add = true;
+        }
+
+        if let Some((g, w, valid, fg)) = inline_kind {
+            let (kr, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+            let (bg, bd) = if valid {
+                (p.bg_card, p.border_subtle)
+            } else {
+                (p.danger_soft, p.danger_text.gamma_multiply(0.4))
+            };
+            ui.painter().rect(
+                kr,
+                CornerRadius::same(11),
+                bg,
+                Stroke::new(1.0_f32, bd),
+                StrokeKind::Inside,
+            );
+            let ty = galley_center_y(kr, &g);
+            ui.painter()
+                .galley(Pos2::new(kr.center().x - g.size().x * 0.5, ty), g, fg);
+        }
+
+        if let Some(act) = segmented_control(
+            ui,
+            "custom_rule_new_act",
+            modal.new_action,
+            &[
+                (CustomRuleAction::Direct, "直连", None),
+                (CustomRuleAction::Domestic, "国内节点", None),
+                (CustomRuleAction::Primary, "主节点", None),
+            ],
+            Vec2::new(seg_w, 30.0),
+            FONT_XS,
+            p,
+        ) {
+            modal.new_action = act;
+        }
+
+        if primary_btn(ui, "+ 添加", p).clicked() {
+            do_add = true;
+        }
+    });
+
+    if do_add {
+        if let Some(pattern) = CustomRule::normalize_pattern(&modal.new_pattern) {
+            if let Some(existing) = modal.draft_rules.iter_mut().find(|r| r.pattern == pattern) {
+                existing.action = modal.new_action;
+                existing.enabled = true;
+            } else {
+                modal.draft_rules.insert(
+                    0,
+                    CustomRule {
+                        pattern,
+                        action: modal.new_action,
+                        enabled: true,
+                    },
+                );
+            }
+            modal.new_pattern.clear();
+            modal.list_error = None;
+            modal.draft_rev = modal.draft_rev.wrapping_add(1);
+        } else {
+            modal.list_error = Some(
+                "域名或 IP 格式无效（示例：steampowered.com、full:a.b.com 或 104.16.0.0/16）"
+                    .into(),
+            );
+        }
+    }
+
+    if let Some(ref err) = modal.list_error {
+        ui.label(RichText::new(err).size(FONT_XS).color(p.danger_text));
+    }
+
+    if modal.draft_rules.is_empty() {
+        Frame::new()
+            .fill(p.bg_card_alt)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 22))
+            .show(ui, |ui| {
+                ui.set_width((INNER_W - 24.0).max(200.0));
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("暂无自定义规则")
+                            .size(FONT_SM)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+        return;
+    }
+
+    let mut pending_action: Option<(usize, RuleRowAction)> = None;
+    ScrollArea::vertical()
+        .id_salt("custom_rules_list_scroll")
+        .max_height(196.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_width(INNER_W);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let is_dual = route_mode == RouteMode::Dual;
+            let row_inner_w = (INNER_W - 20.0).max(200.0);
+
+            for (idx, rule) in modal.draft_rules.iter().enumerate() {
+                if let Some(act) = render_rule_row(ui, rule, row_inner_w, is_dual, p) {
+                    pending_action = Some((idx, act));
+                }
+            }
+        });
+
+    if let Some((i, act)) = pending_action {
+        match act {
+            RuleRowAction::Toggle => {
+                if let Some(r) = modal.draft_rules.get_mut(i) {
+                    r.enabled = !r.enabled;
+                    modal.draft_rev = modal.draft_rev.wrapping_add(1);
+                }
+            }
+            RuleRowAction::CycleAction => {
+                if let Some(r) = modal.draft_rules.get_mut(i) {
+                    r.action = r.action.next();
+                    modal.draft_rev = modal.draft_rev.wrapping_add(1);
+                }
+            }
+            RuleRowAction::Delete => {
+                if i < modal.draft_rules.len() {
+                    modal.draft_rules.remove(i);
+                    modal.draft_rev = modal.draft_rev.wrapping_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn render_rule_row(
+    ui: &mut egui::Ui,
+    rule: &CustomRule,
+    row_inner_w: f32,
+    is_dual: bool,
+    p: ThemePalette,
+) -> Option<RuleRowAction> {
+    let mut action = None;
+    let row_fill = if rule.enabled {
+        p.bg_card_alt
+    } else {
+        p.bg_card_alt.gamma_multiply(0.65)
+    };
+    Frame::new()
+        .fill(row_fill)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(row_inner_w);
+            aligned_row(ui, 24.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // 启用或停用的复选框
+                let (cb_r, cb_resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                if cb_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let (cb_fill, cb_stroke) = if rule.enabled {
+                    (p.accent, p.accent)
+                } else {
+                    (p.bg_input, p.border_strong)
+                };
+                ui.painter().rect(
+                    cb_r,
+                    CornerRadius::same(4),
+                    cb_fill,
+                    Stroke::new(1.0_f32, cb_stroke),
+                    StrokeKind::Inside,
+                );
+                if rule.enabled {
+                    let c = cb_r.center();
+                    let s = Stroke::new(1.6_f32, Color32::WHITE);
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(c.x - 3.6, c.y + 0.2),
+                            Pos2::new(c.x - 1.0, c.y + 2.8),
+                        ],
+                        s,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(c.x - 1.0, c.y + 2.8),
+                            Pos2::new(c.x + 3.8, c.y - 2.6),
+                        ],
+                        s,
+                    );
+                }
+                if cb_resp
+                    .on_hover_text(if rule.enabled {
+                        "点击暂停此规则"
+                    } else {
+                        "点击启用此规则"
+                    })
+                    .clicked()
+                {
+                    action = Some(RuleRowAction::Toggle);
+                }
+
+                // 白底胶囊 `.cr-kind` 徽章
+                let kind = CustomRule::kind_label(&rule.pattern);
+                let kind_fg = if rule.enabled {
+                    p.text_secondary
+                } else {
+                    p.text_muted
+                };
+                let kind_galley = ui.fonts(|f| {
+                    f.layout_no_wrap(kind.to_string(), FontId::proportional(FONT_XXS), kind_fg)
+                });
+                let (kr, _) = ui.allocate_exact_size(
+                    Vec2::new(kind_galley.size().x + 12.0, 20.0),
+                    Sense::hover(),
+                );
+                ui.painter().rect(
+                    kr,
+                    CornerRadius::same(10),
+                    p.bg_card,
+                    Stroke::new(1.0_f32, p.border_subtle),
+                    StrokeKind::Inside,
+                );
+                let k_ty = galley_center_y(kr, &kind_galley);
+                ui.painter().galley(
+                    Pos2::new(kr.center().x - kind_galley.size().x * 0.5, k_ty),
+                    kind_galley,
+                    kind_fg,
+                );
+
+                // 等宽的模式（暂停时加删除线）
+                let text_col = if rule.enabled {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                };
+                let max_pat_w = (ui.available_width() - 152.0).max(80.0);
+                let shown = elide_text(ui, &rule.pattern, FontId::monospace(FONT_SM), max_pat_w);
+                let mut pat_rt = RichText::new(shown)
+                    .size(FONT_SM)
+                    .monospace()
+                    .color(text_col);
+                if !rule.enabled {
+                    pat_rt = pat_rt.strikethrough();
+                }
+                ui.label(pat_rt).on_hover_text(&rule.pattern);
+
+                // 右侧控件：带边框的 `×`、胶囊动作徽章，以及回退提示
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if icon_close_btn(ui, 22.0, true, true, p)
+                        .on_hover_text("删除规则")
+                        .clicked()
+                    {
+                        action = Some(RuleRowAction::Delete);
+                    }
+
+                    let (act_bg, act_fg, act_bd) = action_style(rule.action, p);
+                    let act_galley = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            rule.action.label().to_string(),
+                            FontId::proportional(FONT_XS),
+                            act_fg,
+                        )
+                    });
+                    let act_w = (act_galley.size().x + 18.0).max(48.0);
+                    let (act_r, act_resp) =
+                        ui.allocate_exact_size(Vec2::new(act_w, 22.0), Sense::click());
+                    if act_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.painter().rect(
+                        act_r,
+                        CornerRadius::same(11),
+                        act_bg,
+                        Stroke::new(1.0_f32, act_bd),
+                        StrokeKind::Inside,
+                    );
+                    let ty = galley_center_y(act_r, &act_galley);
+                    ui.painter().galley(
+                        Pos2::new(act_r.center().x - act_galley.size().x * 0.5, ty),
+                        act_galley,
+                        act_fg,
+                    );
+                    if act_resp
+                        .on_hover_text("点击循环切换出口：直连 → 国内节点 → 主节点")
+                        .clicked()
+                    {
+                        action = Some(RuleRowAction::CycleAction);
+                    }
+
+                    if rule.enabled && rule.action == CustomRuleAction::Domestic && !is_dual {
+                        ui.label(RichText::new("→ 直连").size(FONT_XXS).color(p.warn_text))
+                            .on_hover_text("当前非双节点模式，国内节点规则将自动回落为直连");
+                    }
+                });
+            });
+        });
+    action
+}
+
+fn render_bulk_tab(ui: &mut egui::Ui, modal: &mut CustomRulesModalState, p: ThemePalette) {
+    if styled_multiline(
+        ui,
+        &mut modal.bulk_text,
+        "每行一条：目标, direct | domestic | primary（# 注释，! 暂停）\nsteampowered.com, direct\n45.67.89.10/32, domestic",
+        9,
+        p,
+    )
+    .changed()
+    {
+        modal.bulk_error = None;
+    }
+    if let Some(ref err) = modal.bulk_error {
+        ui.label(RichText::new(err).size(FONT_XS).color(p.danger_text));
+    }
+}
+
+fn render_hit_test_bar(
+    ui: &mut egui::Ui,
+    modal: &mut CustomRulesModalState,
+    route_mode: RouteMode,
+    p: ThemePalette,
+) {
+    Frame::new()
+        .fill(p.bg_card_alt)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width((INNER_W - 20.0).max(200.0));
+            aligned_row(ui, 28.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("命中测试")
+                        .font(font_bold(FONT_XS))
+                        .color(p.text_secondary),
+                );
+                styled_input_exact(
+                    ui,
+                    &mut modal.test_input,
+                    "输入域名或 IP 测出口…",
+                    Vec2::new(200.0, 28.0),
+                    FONT_SM,
+                    false,
+                    p,
+                );
+                let avail_res_w = ui.available_width().max(80.0);
+                match modal.eval_preview(route_mode) {
+                    Err(err) => {
+                        let shown = elide_text(ui, err, FontId::proportional(FONT_XS), avail_res_w);
+                        ui.label(RichText::new(shown).size(FONT_XS).color(p.danger_text))
+                            .on_hover_text(err);
+                    }
+                    Ok(Some(res)) => {
+                        let (lbl, col) = if res.domestic_fallback_to_direct {
+                            ("直连（回落）", p.warn_text)
+                        } else {
+                            let (_, fg, _) = action_style(res.action, p);
+                            (res.action.label(), fg)
+                        };
+                        let head = format!("→ {lbl}");
+                        let head_w = ui.fonts(|f| {
+                            f.layout_no_wrap(head.clone(), font_bold(FONT_XS), col)
+                                .size()
+                                .x
+                        });
+                        let tail_raw = format!(" · {}", res.source);
+                        let tail_shown = elide_text(
+                            ui,
+                            &tail_raw,
+                            FontId::proportional(FONT_XS),
+                            (avail_res_w - head_w - 4.0).max(40.0),
+                        );
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            &head,
+                            0.0,
+                            egui::TextFormat::simple(font_bold(FONT_XS), col),
+                        );
+                        job.append(
+                            &tail_shown,
+                            0.0,
+                            egui::TextFormat::simple(
+                                FontId::proportional(FONT_XS),
+                                p.text_secondary,
+                            ),
+                        );
+                        ui.label(job).on_hover_text(format!("{head}{tail_raw}"));
+                    }
+                    Ok(None) => {
+                        ui.label(
+                            RichText::new(format!("当前：{}", route_mode.label()))
+                                .size(FONT_XS)
+                                .color(p.text_muted),
+                        );
+                    }
+                }
+            });
+        });
+}
+
+fn render_modal_footer(
+    ui: &mut egui::Ui,
+    modal: &CustomRulesModalState,
+    p: ThemePalette,
+    save_requested: &mut bool,
+    close_modal: &mut bool,
+) {
+    aligned_row(ui, 30.0, |ui| {
+        if modal.tab == EditorTab::List && !modal.draft_rules.is_empty() {
+            ui.label(
+                RichText::new("点击出口标签可循环切换")
+                    .size(FONT_XS)
+                    .color(p.text_muted),
+            );
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if primary_btn(ui, "保存并生效", p).clicked() {
+                *save_requested = true;
+            }
+            if soft_btn(ui, "取消", p).clicked() {
+                *close_modal = true;
+            }
+        });
+    });
 }
 
 fn action_style(action: CustomRuleAction, p: ThemePalette) -> (Color32, Color32, Color32) {

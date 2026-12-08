@@ -25,9 +25,15 @@ impl GameAccelApp {
     }
 
     fn render_settings_inner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: ThemePalette) {
-        let setting_card = |p: ThemePalette| card_frame(p).inner_margin(Margin::symmetric(18, 10));
+        self.render_network_section(ui, ctx, p);
+        ui.add_space(12.0);
+        self.render_appearance_section(ui, ctx, p);
+        ui.add_space(12.0);
+        self.render_update_and_data_section(ui, ctx, p);
+    }
 
-        // 第 1 组：网络和权限
+    /// 第 1 组：网络和权限。
+    fn render_network_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: ThemePalette) {
         ui.label(
             RichText::new("网络与权限")
                 .size(FONT_XS)
@@ -177,90 +183,99 @@ impl GameAccelApp {
                 }
             });
 
-            // 游戏加速让之后每次连接都不再要密码。探测和安装卸载都会和 launchd 说话，
-            // 所以都放到界面线程外面做。
             #[cfg(target_os = "macos")]
-            {
-                use client::macos_network::ResidentServiceStatus;
-                hairline_divider(ui, p);
-                self.request_resident_status(ctx);
-                let disconnected = self.state == ConnState::Disconnected;
-                let (status_txt, status_col, action, primary, enabled) = match self.resident_service
-                {
-                    crate::ResidentServiceUi::Ready(ResidentServiceStatus::Running) => (
-                        "已安装并运行（开启加速免重复授权）",
-                        p.text_muted,
-                        "卸载",
-                        false,
-                        disconnected,
-                    ),
-                    crate::ResidentServiceUi::Ready(ResidentServiceStatus::InstalledNotRunning) => {
-                        ("已安装，等待服务启动", p.text_muted, "卸载", false, disconnected)
-                    }
-                    crate::ResidentServiceUi::Ready(ResidentServiceStatus::NeedsUpgrade) => (
-                        "已安装，需升级以匹配当前版本",
-                        p.warn_text,
-                        "升级",
-                        true,
-                        disconnected,
-                    ),
-                    crate::ResidentServiceUi::Ready(ResidentServiceStatus::NotInstalled) => (
-                        "未安装（每次开启加速需系统授权）",
-                        p.text_muted,
-                        "安装",
-                        true,
-                        disconnected,
-                    ),
-                    crate::ResidentServiceUi::Busy => {
-                        ("正在等待系统授权…", p.text_muted, "请稍候", false, false)
-                    }
-                    crate::ResidentServiceUi::Unknown | crate::ResidentServiceUi::Pending => (
-                        "正在检测游戏加速…",
-                        p.text_muted,
-                        "请稍候",
-                        false,
-                        false,
-                    ),
-                };
-                aligned_row(ui, 34.0, |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        RichText::new("游戏加速")
-                            .size(FONT_BODY)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.label(RichText::new(status_txt).size(FONT_SM).color(status_col));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(enabled, |ui| {
-                            let btn = if primary {
-                                primary_btn(ui, action, p)
-                            } else {
-                                soft_btn(ui, action, p)
-                            };
-                            let btn = if !disconnected
-                                && matches!(
-                                    self.resident_service,
-                                    crate::ResidentServiceUi::Ready(_)
-                                ) {
-                                btn.on_disabled_hover_text(
-                                    "请先断开加速后再安装、升级或卸载游戏加速",
-                                )
-                            } else {
-                                btn
-                            };
-                            if btn.clicked() {
-                                self.toggle_resident_service(ctx);
-                            }
-                        });
-                    });
-                });
-            }
+            self.render_macos_resident_row(ui, ctx, p);
+            #[cfg(not(target_os = "macos"))]
+            let _ = ctx;
         });
+    }
 
-        ui.add_space(12.0);
+    /// macOS 常驻特权助手状态与安装/升级/卸载行。
+    #[cfg(target_os = "macos")]
+    fn render_macos_resident_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        p: ThemePalette,
+    ) {
+        use client::macos_network::ResidentServiceStatus;
+        hairline_divider(ui, p);
+        self.request_resident_status(ctx);
+        let disconnected = self.state == ConnState::Disconnected;
+        let (status_txt, status_col, action, primary, enabled) = match self.resident_service {
+            crate::ResidentServiceUi::Ready(ResidentServiceStatus::Running) => (
+                "已安装并运行（开启加速免重复授权）",
+                p.text_muted,
+                "卸载",
+                false,
+                disconnected,
+            ),
+            crate::ResidentServiceUi::Ready(ResidentServiceStatus::InstalledNotRunning) => (
+                "已安装，等待服务启动",
+                p.text_muted,
+                "卸载",
+                false,
+                disconnected,
+            ),
+            crate::ResidentServiceUi::Ready(ResidentServiceStatus::NeedsUpgrade) => (
+                "已安装，需升级以匹配当前版本",
+                p.warn_text,
+                "升级",
+                true,
+                disconnected,
+            ),
+            crate::ResidentServiceUi::Ready(ResidentServiceStatus::NotInstalled) => (
+                "未安装（每次开启加速需系统授权）",
+                p.text_muted,
+                "安装",
+                true,
+                disconnected,
+            ),
+            crate::ResidentServiceUi::Busy => {
+                ("正在等待系统授权…", p.text_muted, "请稍候", false, false)
+            }
+            crate::ResidentServiceUi::Unknown | crate::ResidentServiceUi::Pending => {
+                ("正在检测游戏加速…", p.text_muted, "请稍候", false, false)
+            }
+        };
+        aligned_row(ui, 34.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new("游戏加速")
+                    .size(FONT_BODY)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.label(RichText::new(status_txt).size(FONT_SM).color(status_col));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    let btn = if primary {
+                        primary_btn(ui, action, p)
+                    } else {
+                        soft_btn(ui, action, p)
+                    };
+                    let btn = if !disconnected
+                        && matches!(self.resident_service, crate::ResidentServiceUi::Ready(_))
+                    {
+                        btn.on_disabled_hover_text("请先断开加速后再安装、升级或卸载游戏加速")
+                    } else {
+                        btn
+                    };
+                    if btn.clicked() {
+                        self.toggle_resident_service(ctx);
+                    }
+                });
+            });
+        });
+    }
 
-        // 第 2 组：外观和交互（单行，统一开关，渐进展开）
+    /// 第 2 组：外观和交互（单行，统一开关，渐进展开）。
+    fn render_appearance_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        p: ThemePalette,
+    ) {
         ui.label(
             RichText::new("外观与交互")
                 .size(FONT_XS)
@@ -332,93 +347,7 @@ impl GameAccelApp {
             }
 
             #[cfg(not(target_os = "macos"))]
-            {
-                // 2.2 托盘右键菜单样式
-                aligned_row(ui, 34.0, |ui| {
-                    ui.label(
-                        RichText::new("托盘右键菜单")
-                            .size(FONT_BODY)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(style) = segmented_control(
-                            ui,
-                            "set_tray_seg",
-                            self.cfg.tray_style,
-                            &[
-                                (TrayStyle::Panel, "悬浮面板", None),
-                                (TrayStyle::Menu, "原生菜单", None),
-                            ],
-                            Vec2::new(148.0, 28.0),
-                            FONT_SM,
-                            p,
-                        ) {
-                            self.cfg.tray_style = style;
-                            save_config(&self.cfg);
-                            if style == TrayStyle::Menu {
-                                self.close_tray_popover();
-                            }
-                            if let Some(ref tray) = self.tray {
-                                tray.set_style(style);
-                            }
-                            self.show_toast(match style {
-                                TrayStyle::Panel => "已切换为托盘悬浮面板",
-                                TrayStyle::Menu => "已切换为系统原生菜单",
-                            });
-                        }
-                    });
-                });
-
-                hairline_divider(ui, p);
-
-                // 2.3 桌面浮动速度胶囊，以及呼吸灯样式的渐进展开
-                aligned_row(ui, 34.0, |ui| {
-                    ui.label(
-                        RichText::new("桌面网速悬浮窗")
-                            .size(FONT_BODY)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::pill_toggle(ui, &mut self.cfg.show_floating_pill, p).changed() {
-                            save_config(&self.cfg);
-                            self.show_toast(if self.cfg.show_floating_pill {
-                                "已开启桌面网速悬浮窗"
-                            } else {
-                                "已隐藏桌面网速悬浮窗"
-                            });
-                        }
-                    });
-                });
-
-                if self.cfg.show_floating_pill {
-                    sub_option_row(ui, "悬浮窗呼吸灯效", p, |ui| {
-                        if let Some(style) = segmented_control(
-                            ui,
-                            "set_light_seg",
-                            self.cfg.floating_pill_light,
-                            &[
-                                (
-                                    PillLightStyle::Off,
-                                    "关闭",
-                                    Some("隐藏悬浮窗左侧呼吸灯，并降低后台刷新频率"),
-                                ),
-                                (PillLightStyle::Glow, "柔光", None),
-                                (PillLightStyle::Ripple, "波纹", None),
-                                (PillLightStyle::Orbit, "星轨", None),
-                                (PillLightStyle::Bars, "律动", None),
-                            ],
-                            Vec2::new(284.0, 27.0),
-                            FONT_XS,
-                            p,
-                        ) {
-                            self.cfg.floating_pill_light = style;
-                            save_config(&self.cfg);
-                        }
-                    });
-                }
-            }
+            self.render_windows_tray_and_pill_rows(ui, p);
 
             hairline_divider(ui, p);
 
@@ -516,9 +445,95 @@ impl GameAccelApp {
                 }
             }
         });
+    }
 
-        ui.add_space(12.0);
-        self.render_update_and_data_section(ui, ctx, p);
+    #[cfg(not(target_os = "macos"))]
+    fn render_windows_tray_and_pill_rows(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        // 2.2 托盘右键菜单样式
+        aligned_row(ui, 34.0, |ui| {
+            ui.label(
+                RichText::new("托盘右键菜单")
+                    .size(FONT_BODY)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(style) = segmented_control(
+                    ui,
+                    "set_tray_seg",
+                    self.cfg.tray_style,
+                    &[
+                        (TrayStyle::Panel, "悬浮面板", None),
+                        (TrayStyle::Menu, "原生菜单", None),
+                    ],
+                    Vec2::new(148.0, 28.0),
+                    FONT_SM,
+                    p,
+                ) {
+                    self.cfg.tray_style = style;
+                    save_config(&self.cfg);
+                    if style == TrayStyle::Menu {
+                        self.close_tray_popover();
+                    }
+                    if let Some(ref tray) = self.tray {
+                        tray.set_style(style);
+                    }
+                    self.show_toast(match style {
+                        TrayStyle::Panel => "已切换为托盘悬浮面板",
+                        TrayStyle::Menu => "已切换为系统原生菜单",
+                    });
+                }
+            });
+        });
+
+        hairline_divider(ui, p);
+
+        // 2.3 桌面浮动速度胶囊，以及呼吸灯样式的渐进展开
+        aligned_row(ui, 34.0, |ui| {
+            ui.label(
+                RichText::new("桌面网速悬浮窗")
+                    .size(FONT_BODY)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::pill_toggle(ui, &mut self.cfg.show_floating_pill, p).changed() {
+                    save_config(&self.cfg);
+                    self.show_toast(if self.cfg.show_floating_pill {
+                        "已开启桌面网速悬浮窗"
+                    } else {
+                        "已隐藏桌面网速悬浮窗"
+                    });
+                }
+            });
+        });
+
+        if self.cfg.show_floating_pill {
+            sub_option_row(ui, "悬浮窗呼吸灯效", p, |ui| {
+                if let Some(style) = segmented_control(
+                    ui,
+                    "set_light_seg",
+                    self.cfg.floating_pill_light,
+                    &[
+                        (
+                            PillLightStyle::Off,
+                            "关闭",
+                            Some("隐藏悬浮窗左侧呼吸灯，并降低后台刷新频率"),
+                        ),
+                        (PillLightStyle::Glow, "柔光", None),
+                        (PillLightStyle::Ripple, "波纹", None),
+                        (PillLightStyle::Orbit, "星轨", None),
+                        (PillLightStyle::Bars, "律动", None),
+                    ],
+                    Vec2::new(284.0, 27.0),
+                    FONT_XS,
+                    p,
+                ) {
+                    self.cfg.floating_pill_light = style;
+                    save_config(&self.cfg);
+                }
+            });
+        }
     }
 
     /// 第 3 组：更新、数据和日志。
@@ -695,6 +710,10 @@ impl GameAccelApp {
                 });
             });
     }
+}
+
+fn setting_card(p: ThemePalette) -> egui::Frame {
+    card_frame(p).inner_margin(Margin::symmetric(18, 10))
 }
 
 fn sub_option_row(

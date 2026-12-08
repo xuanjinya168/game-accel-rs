@@ -389,9 +389,6 @@ impl GameAccelApp {
         card_h: f32,
         p: ThemePalette,
     ) {
-        let lq = self.stats.link_quality();
-        let tcp = self.stats.active_tcp.load(Ordering::Relaxed);
-        let udp = self.stats.active_udp.load(Ordering::Relaxed);
         let tx = self.stats.tx_bytes.load(Ordering::Relaxed);
         let rx = self.stats.rx_bytes.load(Ordering::Relaxed);
         let is_live = self.state == ConnState::Connected;
@@ -406,272 +403,12 @@ impl GameAccelApp {
                 ui.spacing_mut().item_spacing.y = 10.0;
 
                 // 1. 干净的两行四列等宽指标条（对应 v03_cockpit_preview.html）
-                let strip_w = ui.available_width();
-                let (strip_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(strip_w, 42.0), Sense::hover());
-                let col_w = strip_w / 4.0;
-
-                let (rtt_val, rtt_col) = if is_live && lq.rtt_ms > 0 {
-                    (format!("{} ms", lq.rtt_ms), rtt_color(lq.rtt_ms, p))
-                } else {
-                    ("--".to_string(), p.text_muted)
-                };
-
-                let (jit_val, jit_col) = if is_live && lq.rtt_ms > 0 {
-                    let j = lq.jitter_ms();
-                    let c = if j < 5.0 {
-                        p.text_primary
-                    } else if j < 15.0 {
-                        p.warn_text
-                    } else {
-                        p.danger_text
-                    };
-                    (format!("±{j:.1} ms"), c)
-                } else {
-                    ("--".to_string(), p.text_muted)
-                };
-
-                let is_tcp_node = self.cfg.active_node().is_some_and(|n| n.protocol.is_tcp());
-                let (loss_title, loss_val, loss_col) = if is_tcp_node {
-                    (
-                        "传输通道",
-                        if is_live {
-                            "TCP 复用".to_string()
-                        } else {
-                            "--".to_string()
-                        },
-                        if is_live {
-                            p.text_primary
-                        } else {
-                            p.text_muted
-                        },
-                    )
-                } else if is_live {
-                    let pct = lq.loss_percent();
-                    if lq.dup_active {
-                        ("丢包双发", format!("{pct:.1}% 双发"), p.warn_text)
-                    } else if pct >= 1.0 {
-                        ("丢包双发", format!("{pct:.1}%"), p.warn_text)
-                    } else {
-                        ("丢包双发", format!("{pct:.1}%"), p.text_primary)
-                    }
-                } else {
-                    ("丢包双发", "--".to_string(), p.text_muted)
-                };
-
-                let (conn_val, conn_col) = if is_live {
-                    (format!("{}", tcp + udp), p.text_primary)
-                } else {
-                    ("0".to_string(), p.text_muted)
-                };
-
-                let rtt_title = if is_tcp_node {
-                    "链路延迟"
-                } else {
-                    "游戏延迟"
-                };
-                let cells = [
-                    (rtt_title, rtt_val, rtt_col),
-                    ("网络抖动", jit_val, jit_col),
-                    (loss_title, loss_val, loss_col),
-                    ("活跃并发", conn_val, conn_col),
-                ];
-
-                let painter = ui.painter();
-                for (i, (title, val, val_col)) in cells.iter().enumerate() {
-                    let x0 = strip_rect.left() + col_w * (i as f32);
-                    let cell_rect = egui::Rect::from_min_size(
-                        Pos2::new(x0, strip_rect.top()),
-                        Vec2::new(col_w, strip_rect.height()),
-                    );
-                    if i > 0 {
-                        painter.line_segment(
-                            [
-                                Pos2::new(x0, strip_rect.top() + 2.0),
-                                Pos2::new(x0, strip_rect.bottom() - 2.0),
-                            ],
-                            Stroke::new(1.0_f32, p.border_subtle),
-                        );
-                    }
-                    let pad_x = if i == 0 { 0.0 } else { 10.0 };
-                    let max_cell_w = (col_w - pad_x - 4.0).max(32.0);
-                    paint_text_optical_y(
-                        ui,
-                        painter,
-                        Pos2::new(cell_rect.left() + pad_x, cell_rect.top() + 7.5),
-                        Align::Min,
-                        *title,
-                        FontId::proportional(FONT_COMPACT),
-                        p.text_muted,
-                    );
-                    // 中英混合标签（`TCP 复用`、`0.5% 双发`）用 14.5px 比例字体，
-                    // 和 17px 等宽数字指标的光学高度、字重对齐干净；按真实墨水中线对齐到同一水平线。
-                    let has_cjk = val.chars().any(|c| c as u32 > 0x2E7F);
-                    let val_font = if has_cjk {
-                        font_bold(14.5)
-                    } else {
-                        font_mono_bold(17.0)
-                    };
-                    let shown_val = elide_text(ui, val, val_font.clone(), max_cell_w);
-                    paint_text_optical_y(
-                        ui,
-                        painter,
-                        Pos2::new(cell_rect.left() + pad_x, cell_rect.bottom() - 10.0),
-                        Align::Min,
-                        shown_val,
-                        val_font,
-                        *val_col,
-                    );
-                }
+                self.render_kpi_strip(ui, is_live, p);
 
                 hairline_divider(ui, p);
 
                 // 2. 火花线标题（锁定高度 26px）
-                aligned_row(ui, 26.0, |ui| {
-                    if let Some(cm) = segmented_control(
-                        ui,
-                        "bento_chart_seg",
-                        self.chart_mode,
-                        &[
-                            (ChartMode::Traffic, "实时吞吐", None),
-                            (ChartMode::Rtt, "延迟曲线", None),
-                        ],
-                        Vec2::new(138.0, 25.0),
-                        FONT_COMPACT,
-                        p,
-                    ) {
-                        self.chart_mode = cm;
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        match self.chart_mode {
-                            ChartMode::Traffic => {
-                                let (rx_txt, tx_txt) = if is_live {
-                                    (
-                                        format_speed(self.telemetry.rx_speed_bps),
-                                        format_speed(self.telemetry.tx_speed_bps),
-                                    )
-                                } else {
-                                    ("0 B/s".to_string(), "0 B/s".to_string())
-                                };
-                                let paint_speed_item =
-                                    |ui: &mut egui::Ui,
-                                     up: bool,
-                                     arrow_col: Color32,
-                                     txt_col: Color32,
-                                     text: String,
-                                     tip: String| {
-                                        let galley = ui.fonts(|f| {
-                                            f.layout_no_wrap(
-                                                text,
-                                                FontId::monospace(FONT_COMPACT),
-                                                txt_col,
-                                            )
-                                        });
-                                        let w = 9.0 + 4.0 + galley.size().x;
-                                        let (r, resp) = ui.allocate_exact_size(
-                                            Vec2::new(w, 18.0),
-                                            Sense::hover(),
-                                        );
-                                        icons::draw_flow_arrow(
-                                            ui.painter(),
-                                            Pos2::new(r.left() + 4.5, r.center().y),
-                                            up,
-                                            arrow_col,
-                                        );
-                                        let ty = galley_center_y(r, &galley);
-                                        ui.painter().galley(
-                                            Pos2::new(r.left() + 13.0, ty),
-                                            galley,
-                                            txt_col,
-                                        );
-                                        resp.on_hover_text(tip);
-                                    };
-                                paint_speed_item(
-                                    ui,
-                                    true,
-                                    p.data_secondary,
-                                    p.text_muted,
-                                    tx_txt,
-                                    format!("累计上传 {}", format_bytes(tx)),
-                                );
-                                ui.add_space(2.0);
-                                paint_speed_item(
-                                    ui,
-                                    false,
-                                    p.data_primary,
-                                    p.text_secondary,
-                                    rx_txt,
-                                    format!("累计下载 {}", format_bytes(rx)),
-                                );
-                            }
-                            ChartMode::Rtt => {
-                                let sec_live = is_live
-                                    && self.cfg.route_mode == RouteMode::Dual
-                                    && self.stats.secondary_connected.load(Ordering::Relaxed);
-                                let sec_rtt = self.stats.secondary_rtt_ms.load(Ordering::Relaxed);
-                                if sec_live
-                                    && sec_rtt > 0
-                                    && let Some(&last) = self.telemetry.rtt_history.back()
-                                {
-                                    // 从右到左排：点和标签紧贴 5px，组与组之间 12px
-                                    let paint_legend_item =
-                                        |ui: &mut egui::Ui, dot_col: Color32, text: String| {
-                                            let galley = ui.fonts(|f| {
-                                                f.layout_no_wrap(
-                                                    text,
-                                                    FontId::monospace(FONT_COMPACT),
-                                                    p.text_secondary,
-                                                )
-                                            });
-                                            let w = 6.0 + 5.0 + galley.size().x;
-                                            let (r, _) = ui.allocate_exact_size(
-                                                Vec2::new(w, 18.0),
-                                                Sense::hover(),
-                                            );
-                                            let cy = r.center().y;
-                                            ui.painter().circle_filled(
-                                                Pos2::new(r.left() + 3.0, cy),
-                                                3.0,
-                                                dot_col,
-                                            );
-                                            let ty = galley_center_y_at(cy, &galley);
-                                            ui.painter().galley(
-                                                Pos2::new(r.left() + 11.0, ty),
-                                                galley,
-                                                p.text_secondary,
-                                            );
-                                        };
-                                    paint_legend_item(
-                                        ui,
-                                        p.success_text,
-                                        format!("国内 {sec_rtt} ms"),
-                                    );
-                                    ui.add_space(2.0);
-                                    paint_legend_item(ui, p.data_primary, format!("主 {last} ms"));
-                                } else {
-                                    let summary = if is_live
-                                        && let Some(&last) = self.telemetry.rtt_history.back()
-                                    {
-                                        let avg: u64 =
-                                            self.telemetry.rtt_history.iter().sum::<u64>()
-                                                / self.telemetry.rtt_history.len().max(1) as u64;
-                                        format!("当前 {last} ms · 均值 {avg} ms")
-                                    } else {
-                                        "1s 实时采样".to_string()
-                                    };
-                                    ui.label(
-                                        RichText::new(summary)
-                                            .size(FONT_COMPACT)
-                                            .monospace()
-                                            .color(p.text_muted),
-                                    );
-                                }
-                            }
-                        }
-                    });
-                });
+                self.render_chart_header(ui, is_live, tx, rx, p);
 
                 // 3. 实时画布，填满剩下的精确高度
                 match self.chart_mode {
@@ -688,6 +425,269 @@ impl GameAccelApp {
         );
     }
 
+    fn render_kpi_strip(&self, ui: &mut egui::Ui, is_live: bool, p: ThemePalette) {
+        let lq = self.stats.link_quality();
+        let tcp = self.stats.active_tcp.load(Ordering::Relaxed);
+        let udp = self.stats.active_udp.load(Ordering::Relaxed);
+
+        let strip_w = ui.available_width();
+        let (strip_rect, _) = ui.allocate_exact_size(Vec2::new(strip_w, 42.0), Sense::hover());
+        let col_w = strip_w / 4.0;
+
+        let (rtt_val, rtt_col) = if is_live && lq.rtt_ms > 0 {
+            (format!("{} ms", lq.rtt_ms), rtt_color(lq.rtt_ms, p))
+        } else {
+            ("--".to_string(), p.text_muted)
+        };
+
+        let (jit_val, jit_col) = if is_live && lq.rtt_ms > 0 {
+            let j = lq.jitter_ms();
+            let c = if j < 5.0 {
+                p.text_primary
+            } else if j < 15.0 {
+                p.warn_text
+            } else {
+                p.danger_text
+            };
+            (format!("±{j:.1} ms"), c)
+        } else {
+            ("--".to_string(), p.text_muted)
+        };
+
+        let is_tcp_node = self.cfg.active_node().is_some_and(|n| n.protocol.is_tcp());
+        let (loss_title, loss_val, loss_col) = if is_tcp_node {
+            (
+                "传输通道",
+                if is_live {
+                    "TCP 复用".to_string()
+                } else {
+                    "--".to_string()
+                },
+                if is_live {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                },
+            )
+        } else if is_live {
+            let pct = lq.loss_percent();
+            if lq.dup_active {
+                ("丢包双发", format!("{pct:.1}% 双发"), p.warn_text)
+            } else if pct >= 1.0 {
+                ("丢包双发", format!("{pct:.1}%"), p.warn_text)
+            } else {
+                ("丢包双发", format!("{pct:.1}%"), p.text_primary)
+            }
+        } else {
+            ("丢包双发", "--".to_string(), p.text_muted)
+        };
+
+        let (conn_val, conn_col) = if is_live {
+            (format!("{}", tcp + udp), p.text_primary)
+        } else {
+            ("0".to_string(), p.text_muted)
+        };
+
+        let rtt_title = if is_tcp_node {
+            "链路延迟"
+        } else {
+            "游戏延迟"
+        };
+        let cells = [
+            (rtt_title, rtt_val, rtt_col),
+            ("网络抖动", jit_val, jit_col),
+            (loss_title, loss_val, loss_col),
+            ("活跃并发", conn_val, conn_col),
+        ];
+
+        let painter = ui.painter();
+        for (i, (title, val, val_col)) in cells.iter().enumerate() {
+            let x0 = strip_rect.left() + col_w * (i as f32);
+            let cell_rect = egui::Rect::from_min_size(
+                Pos2::new(x0, strip_rect.top()),
+                Vec2::new(col_w, strip_rect.height()),
+            );
+            if i > 0 {
+                painter.line_segment(
+                    [
+                        Pos2::new(x0, strip_rect.top() + 2.0),
+                        Pos2::new(x0, strip_rect.bottom() - 2.0),
+                    ],
+                    Stroke::new(1.0_f32, p.border_subtle),
+                );
+            }
+            let pad_x = if i == 0 { 0.0 } else { 10.0 };
+            let max_cell_w = (col_w - pad_x - 4.0).max(32.0);
+            paint_text_optical_y(
+                ui,
+                painter,
+                Pos2::new(cell_rect.left() + pad_x, cell_rect.top() + 7.5),
+                Align::Min,
+                *title,
+                FontId::proportional(FONT_COMPACT),
+                p.text_muted,
+            );
+            // 中英混合标签（`TCP 复用`、`0.5% 双发`）用 14.5px 比例字体，
+            // 和 17px 等宽数字指标的光学高度、字重对齐干净；按真实墨水中线对齐到同一水平线。
+            let has_cjk = val.chars().any(|c| c as u32 > 0x2E7F);
+            let val_font = if has_cjk {
+                font_bold(14.5)
+            } else {
+                font_mono_bold(17.0)
+            };
+            let shown_val = elide_text(ui, val, val_font.clone(), max_cell_w);
+            paint_text_optical_y(
+                ui,
+                painter,
+                Pos2::new(cell_rect.left() + pad_x, cell_rect.bottom() - 10.0),
+                Align::Min,
+                shown_val,
+                val_font,
+                *val_col,
+            );
+        }
+    }
+
+    fn render_chart_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        is_live: bool,
+        tx: u64,
+        rx: u64,
+        p: ThemePalette,
+    ) {
+        aligned_row(ui, 26.0, |ui| {
+            if let Some(cm) = segmented_control(
+                ui,
+                "bento_chart_seg",
+                self.chart_mode,
+                &[
+                    (ChartMode::Traffic, "实时吞吐", None),
+                    (ChartMode::Rtt, "延迟曲线", None),
+                ],
+                Vec2::new(138.0, 25.0),
+                FONT_COMPACT,
+                p,
+            ) {
+                self.chart_mode = cm;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                match self.chart_mode {
+                    ChartMode::Traffic => {
+                        let (rx_txt, tx_txt) = if is_live {
+                            (
+                                format_speed(self.telemetry.rx_speed_bps),
+                                format_speed(self.telemetry.tx_speed_bps),
+                            )
+                        } else {
+                            ("0 B/s".to_string(), "0 B/s".to_string())
+                        };
+                        let paint_speed_item =
+                            |ui: &mut egui::Ui,
+                             up: bool,
+                             arrow_col: Color32,
+                             txt_col: Color32,
+                             text: String,
+                             tip: String| {
+                                let galley = ui.fonts(|f| {
+                                    f.layout_no_wrap(text, FontId::monospace(FONT_COMPACT), txt_col)
+                                });
+                                let w = 9.0 + 4.0 + galley.size().x;
+                                let (r, resp) =
+                                    ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+                                icons::draw_flow_arrow(
+                                    ui.painter(),
+                                    Pos2::new(r.left() + 4.5, r.center().y),
+                                    up,
+                                    arrow_col,
+                                );
+                                let ty = galley_center_y(r, &galley);
+                                ui.painter().galley(
+                                    Pos2::new(r.left() + 13.0, ty),
+                                    galley,
+                                    txt_col,
+                                );
+                                resp.on_hover_text(tip);
+                            };
+                        paint_speed_item(
+                            ui,
+                            true,
+                            p.data_secondary,
+                            p.text_muted,
+                            tx_txt,
+                            format!("累计上传 {}", format_bytes(tx)),
+                        );
+                        ui.add_space(2.0);
+                        paint_speed_item(
+                            ui,
+                            false,
+                            p.data_primary,
+                            p.text_secondary,
+                            rx_txt,
+                            format!("累计下载 {}", format_bytes(rx)),
+                        );
+                    }
+                    ChartMode::Rtt => {
+                        let sec_live = is_live
+                            && self.cfg.route_mode == RouteMode::Dual
+                            && self.stats.secondary_connected.load(Ordering::Relaxed);
+                        let sec_rtt = self.stats.secondary_rtt_ms.load(Ordering::Relaxed);
+                        if sec_live
+                            && sec_rtt > 0
+                            && let Some(&last) = self.telemetry.rtt_history.back()
+                        {
+                            let paint_legend_item =
+                                |ui: &mut egui::Ui, dot_col: Color32, text: String| {
+                                    let galley = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            text,
+                                            FontId::monospace(FONT_COMPACT),
+                                            p.text_secondary,
+                                        )
+                                    });
+                                    let w = 6.0 + 5.0 + galley.size().x;
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+                                    let cy = r.center().y;
+                                    ui.painter().circle_filled(
+                                        Pos2::new(r.left() + 3.0, cy),
+                                        3.0,
+                                        dot_col,
+                                    );
+                                    let ty = galley_center_y_at(cy, &galley);
+                                    ui.painter().galley(
+                                        Pos2::new(r.left() + 11.0, ty),
+                                        galley,
+                                        p.text_secondary,
+                                    );
+                                };
+                            paint_legend_item(ui, p.success_text, format!("国内 {sec_rtt} ms"));
+                            ui.add_space(2.0);
+                            paint_legend_item(ui, p.data_primary, format!("主 {last} ms"));
+                        } else {
+                            let summary =
+                                if is_live && let Some(&last) = self.telemetry.rtt_history.back() {
+                                    let avg: u64 = self.telemetry.rtt_history.iter().sum::<u64>()
+                                        / self.telemetry.rtt_history.len().max(1) as u64;
+                                    format!("当前 {last} ms · 均值 {avg} ms")
+                                } else {
+                                    "1s 实时采样".to_string()
+                                };
+                            ui.label(
+                                RichText::new(summary)
+                                    .size(FONT_COMPACT)
+                                    .monospace()
+                                    .color(p.text_muted),
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     fn render_control_stack(
         &mut self,
         ui: &mut egui::Ui,
@@ -696,11 +696,26 @@ impl GameAccelApp {
         gap: f32,
         p: ThemePalette,
     ) {
+        let top_card_h = if self.cfg.route_mode == RouteMode::Dual {
+            132.0_f32
+        } else {
+            94.0_f32
+        };
+        let bot_card_h = (col_h - top_card_h - gap).max(120.0);
+        self.render_mode_card(ui, col_w, top_card_h, p);
+        self.render_quick_nodes_card(ui, col_w, bot_card_h, p);
+    }
+
+    fn render_mode_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        col_w: f32,
+        top_card_h: f32,
+        p: ThemePalette,
+    ) {
         let is_dual = self.cfg.route_mode == RouteMode::Dual;
-        let top_card_h = if is_dual { 132.0_f32 } else { 94.0_f32 };
         let mut picked_proxy: Option<ProxyMode> = None;
         let mut picked_route: Option<RouteMode> = None;
-        let mut picked_domestic_node: Option<String> = None;
         let mut domestic_trigger_rect: Option<egui::Rect> = None;
         let domestic_popup_id = egui::Id::new("bento_domestic_node_popup");
         let mut domestic_popup_open = ui
@@ -878,139 +893,18 @@ impl GameAccelApp {
             },
         );
 
-        // 行内下拉，用来把任意节点选成国内出口（不用跳页面）
-        if domestic_popup_open && let Some(trigger_rect) = domestic_trigger_rect {
-            let popup_pos = Pos2::new(trigger_rect.left(), trigger_rect.bottom() + 4.0);
-            let popup_w = trigger_rect.width().max(200.0);
-            let area_resp = egui::Area::new(domestic_popup_id)
-                .order(egui::Order::Foreground)
-                .fixed_pos(popup_pos)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(p.bg_card)
-                        .stroke(Stroke::new(1.0_f32, p.border_strong))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(5))
-                        .shadow(egui::Shadow {
-                            offset: [0, 4],
-                            blur: 14,
-                            spread: 0,
-                            color: Color32::from_black_alpha(if p.is_dark { 100 } else { 28 }),
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width((popup_w - 10.0).max(180.0));
-                            if self.cfg.nodes.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("暂无可选节点，请先导入线路")
-                                        .size(FONT_SM)
-                                        .color(p.text_muted),
-                                );
-                                ui.add_space(4.0);
-                            } else {
-                                let row_w = ui.available_width();
-                                egui::ScrollArea::vertical()
-                                    .max_height(196.0)
-                                    .show(ui, |ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        for node in &self.cfg.nodes {
-                                            let is_sel = self.cfg.domestic_node_id.as_deref()
-                                                == Some(node.id.as_str());
-                                            let (r, resp) = ui.allocate_exact_size(
-                                                Vec2::new(row_w, 28.0),
-                                                Sense::click(),
-                                            );
-                                            if resp.hovered() {
-                                                ui.ctx().set_cursor_icon(
-                                                    egui::CursorIcon::PointingHand,
-                                                );
-                                            }
-                                            if is_sel {
-                                                ui.painter().rect_filled(
-                                                    r,
-                                                    CornerRadius::same(6),
-                                                    p.bg_card_alt,
-                                                );
-                                            } else if resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    r,
-                                                    CornerRadius::same(6),
-                                                    p.bg_nav_hover,
-                                                );
-                                            }
-                                            ui.painter().circle_filled(
-                                                Pos2::new(r.left() + 10.0, r.center().y),
-                                                2.8,
-                                                if is_sel { p.accent } else { p.border_strong },
-                                            );
-
-                                            let (rtt_txt, rtt_col) = match self.probes.get(&node.id)
-                                            {
-                                                Some(ProbeState::Ok(ms)) => {
-                                                    (format!("{ms} ms"), rtt_color(*ms, p))
-                                                }
-                                                Some(ProbeState::Probing) => {
-                                                    ("…".to_string(), p.text_muted)
-                                                }
-                                                Some(ProbeState::Err(_)) => {
-                                                    ("超时".to_string(), p.danger_text)
-                                                }
-                                                None => ("--".to_string(), p.text_muted),
-                                            };
-                                            let rtt_galley = ui.fonts(|f| {
-                                                f.layout_no_wrap(
-                                                    rtt_txt,
-                                                    FontId::monospace(FONT_XXS),
-                                                    rtt_col,
-                                                )
-                                            });
-                                            let rtt_w = rtt_galley.size().x;
-                                            let shown = elide_text(
-                                                ui,
-                                                &node.name,
-                                                FontId::proportional(FONT_SM),
-                                                (row_w - rtt_w - 34.0).max(50.0),
-                                            );
-                                            let name_galley = ui.fonts(|f| {
-                                                f.layout_no_wrap(
-                                                    shown,
-                                                    FontId::proportional(FONT_SM),
-                                                    p.text_primary,
-                                                )
-                                            });
-                                            let name_y = galley_center_y(r, &name_galley);
-                                            let rtt_y = galley_center_y(r, &rtt_galley);
-                                            ui.painter().galley(
-                                                Pos2::new(r.left() + 20.0, name_y),
-                                                name_galley,
-                                                p.text_primary,
-                                            );
-                                            ui.painter().galley(
-                                                Pos2::new(r.right() - 8.0 - rtt_w, rtt_y),
-                                                rtt_galley,
-                                                rtt_col,
-                                            );
-                                            if resp.clicked() {
-                                                picked_domestic_node = Some(node.id.clone());
-                                                domestic_popup_open = false;
-                                            }
-                                        }
-                                    });
-                            }
-                        });
-                });
-
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            let clicked_outside = ui.input(|i| {
-                i.pointer.primary_clicked()
-                    && i.pointer.interact_pos().is_some_and(|pos| {
-                        !area_resp.response.rect.contains(pos) && !trigger_rect.contains(pos)
-                    })
-            });
-            if esc || clicked_outside {
-                domestic_popup_open = false;
-            }
-        }
+        let picked_domestic_node =
+            if domestic_popup_open && let Some(trigger_rect) = domestic_trigger_rect {
+                self.render_domestic_node_popup(
+                    ui,
+                    domestic_popup_id,
+                    trigger_rect,
+                    &mut domestic_popup_open,
+                    p,
+                )
+            } else {
+                None
+            };
         ui.ctx()
             .memory_mut(|m| m.data.insert_temp(domestic_popup_id, domestic_popup_open));
 
@@ -1023,9 +917,155 @@ impl GameAccelApp {
         if let Some(dom_id) = picked_domestic_node {
             self.switch_domestic_node(dom_id);
         }
+    }
 
-        // 底部卡片：无边框的快捷换线（`快捷换线` + `全部线路 ›`，对齐 HTML）
-        let bot_card_h = (col_h - top_card_h - gap).max(120.0);
+    fn render_domestic_node_popup(
+        &self,
+        ui: &mut egui::Ui,
+        domestic_popup_id: egui::Id,
+        trigger_rect: egui::Rect,
+        domestic_popup_open: &mut bool,
+        p: ThemePalette,
+    ) -> Option<String> {
+        let mut picked_domestic_node: Option<String> = None;
+        let popup_pos = Pos2::new(trigger_rect.left(), trigger_rect.bottom() + 4.0);
+        let popup_w = trigger_rect.width().max(200.0);
+        let area_resp = egui::Area::new(domestic_popup_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(5))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if p.is_dark { 100 } else { 28 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width((popup_w - 10.0).max(180.0));
+                        if self.cfg.nodes.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("暂无可选节点，请先导入线路")
+                                    .size(FONT_SM)
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(4.0);
+                        } else {
+                            let row_w = ui.available_width();
+                            egui::ScrollArea::vertical()
+                                .max_height(196.0)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    for node in &self.cfg.nodes {
+                                        let is_sel = self.cfg.domestic_node_id.as_deref()
+                                            == Some(node.id.as_str());
+                                        let (r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 28.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if is_sel {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(6),
+                                                p.bg_card_alt,
+                                            );
+                                        } else if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(6),
+                                                p.bg_nav_hover,
+                                            );
+                                        }
+                                        ui.painter().circle_filled(
+                                            Pos2::new(r.left() + 10.0, r.center().y),
+                                            2.8,
+                                            if is_sel { p.accent } else { p.border_strong },
+                                        );
+
+                                        let (rtt_txt, rtt_col) = match self.probes.get(&node.id) {
+                                            Some(ProbeState::Ok(ms)) => {
+                                                (format!("{ms} ms"), rtt_color(*ms, p))
+                                            }
+                                            Some(ProbeState::Probing) => {
+                                                ("…".to_string(), p.text_muted)
+                                            }
+                                            Some(ProbeState::Err(_)) => {
+                                                ("超时".to_string(), p.danger_text)
+                                            }
+                                            None => ("--".to_string(), p.text_muted),
+                                        };
+                                        let rtt_galley = ui.fonts(|f| {
+                                            f.layout_no_wrap(
+                                                rtt_txt,
+                                                FontId::monospace(FONT_XXS),
+                                                rtt_col,
+                                            )
+                                        });
+                                        let rtt_w = rtt_galley.size().x;
+                                        let shown = elide_text(
+                                            ui,
+                                            &node.name,
+                                            FontId::proportional(FONT_SM),
+                                            (row_w - rtt_w - 34.0).max(50.0),
+                                        );
+                                        let name_galley = ui.fonts(|f| {
+                                            f.layout_no_wrap(
+                                                shown,
+                                                FontId::proportional(FONT_SM),
+                                                p.text_primary,
+                                            )
+                                        });
+                                        let name_y = galley_center_y(r, &name_galley);
+                                        let rtt_y = galley_center_y(r, &rtt_galley);
+                                        ui.painter().galley(
+                                            Pos2::new(r.left() + 20.0, name_y),
+                                            name_galley,
+                                            p.text_primary,
+                                        );
+                                        ui.painter().galley(
+                                            Pos2::new(r.right() - 8.0 - rtt_w, rtt_y),
+                                            rtt_galley,
+                                            rtt_col,
+                                        );
+                                        if resp.clicked() {
+                                            picked_domestic_node = Some(node.id.clone());
+                                            *domestic_popup_open = false;
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let clicked_outside = ui.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer.interact_pos().is_some_and(|pos| {
+                    !area_resp.response.rect.contains(pos) && !trigger_rect.contains(pos)
+                })
+        });
+        if esc || clicked_outside {
+            *domestic_popup_open = false;
+        }
+        picked_domestic_node
+    }
+
+    fn render_quick_nodes_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        col_w: f32,
+        bot_card_h: f32,
+        p: ThemePalette,
+    ) {
         let mut picked_node_id: Option<String> = None;
         let mut trigger_probe_all = false;
         let mut open_nodes_tab = false;

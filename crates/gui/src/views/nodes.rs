@@ -24,8 +24,76 @@ pub(crate) struct NodesUiState {
     pub(crate) sub_delete_confirm: Option<String>,
 }
 
+enum NodeCardAction {
+    None,
+    Select,
+    Delete,
+    Probe,
+    Edit,
+    Share,
+}
+
 impl GameAccelApp {
     pub(super) fn render_nodes(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        self.render_nodes_toolbar(ui, p);
+        ui.add_space(6.0);
+
+        let ctx = ui.ctx().clone();
+        self.render_import_modal(&ctx, p);
+        self.render_subscription_modal(&ctx, p);
+        self.render_node_editor_modal(&ctx, p);
+
+        if self.cfg.nodes.is_empty() {
+            self.render_nodes_empty_state(ui, p);
+            return;
+        }
+
+        // 节点列表卡片（整张卡片一点就选中；当前已连接时会热重连）
+        let nodes = self.cfg.nodes.clone();
+        let modal_open = self.nodes_ui.editor.is_some()
+            || self.nodes_ui.import_panel_open
+            || self.nodes_ui.sub_panel_open;
+        let mut select_id: Option<String> = None;
+        let mut delete_id: Option<String> = None;
+        let mut probe_node: Option<NodeProfile> = None;
+        let mut edit_node: Option<NodeProfile> = None;
+        let mut share_node: Option<NodeProfile> = None;
+
+        ScrollArea::vertical().show(ui, |ui| {
+            for node in &nodes {
+                match self.render_node_card(ui, node, modal_open, p) {
+                    NodeCardAction::None => {}
+                    NodeCardAction::Select => select_id = Some(node.id.clone()),
+                    NodeCardAction::Delete => delete_id = Some(node.id.clone()),
+                    NodeCardAction::Probe => probe_node = Some(node.clone()),
+                    NodeCardAction::Edit => edit_node = Some(node.clone()),
+                    NodeCardAction::Share => share_node = Some(node.clone()),
+                }
+                ui.add_space(8.0);
+            }
+        });
+
+        if let Some(id) = select_id {
+            self.switch_active_node(id);
+        }
+        if let Some(id) = delete_id {
+            self.delete_node(&id);
+        }
+        if let Some(n) = probe_node {
+            self.probe_single_node(n);
+        }
+        if let Some(n) = edit_node {
+            self.nodes_ui.editor = Some(NodeEditorState::from_node(&n));
+            self.nodes_ui.import_panel_open = false;
+            self.nodes_ui.sub_panel_open = false;
+        }
+        if let Some(n) = share_node {
+            ui.ctx().copy_text(n.to_share_uri());
+            self.show_toast(format!("已复制「{}」的分享链接", n.name));
+        }
+    }
+
+    fn render_nodes_toolbar(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
         // 统一的顶部操作工具条（锁定高度 32px；导出从设置挪到这里）
         aligned_row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -70,189 +138,182 @@ impl GameAccelApp {
                 });
             });
         });
+    }
 
-        ui.add_space(6.0);
-
-        // 弹层 A：导入分享链接或 JSON
-        if self.nodes_ui.import_panel_open {
-            let ctx = ui.ctx().clone();
-            let mut close_import = false;
-            let mut do_import = false;
-            let dismissed = modal_dialog(
-                &ctx,
-                "import_nodes_modal",
-                "导入节点链接",
-                460.0,
-                p,
-                |ui| {
-                    styled_multiline(
-                        ui,
-                        &mut self.nodes_ui.import_text,
-                        "粘贴 gacl://、hysteria2://、anytls:// 分享链接（支持多行）或订阅 JSON…",
-                        5,
-                        p,
-                    );
-                    ui.add_space(14.0);
-                    aligned_row(ui, 30.0, |ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if primary_btn(ui, "导入", p).clicked() {
-                                do_import = true;
-                            }
-                            if soft_btn(ui, "取消", p).clicked() {
-                                close_import = true;
-                            }
-                        });
-                    });
-                },
-            );
-            if do_import {
-                match parse_import_text(&self.nodes_ui.import_text) {
-                    Ok(nodes) => {
-                        let total = nodes.len();
-                        let added = self.merge_imported_nodes(nodes, None);
-                        self.nodes_ui.import_text.clear();
-                        self.nodes_ui.import_panel_open = false;
-                        self.show_toast(format!("导入成功：解析 {total} 个节点（新增 {added}）"));
-                    }
-                    Err(e) => {
-                        self.show_toast(format!("导入失败: {e:#}"));
-                    }
-                }
-            } else if dismissed || close_import {
-                self.nodes_ui.import_panel_open = false;
-            }
+    fn render_import_modal(&mut self, ctx: &egui::Context, p: ThemePalette) {
+        if !self.nodes_ui.import_panel_open {
+            return;
         }
-
-        // 弹层 B：订阅地址管理
-        if self.nodes_ui.sub_panel_open {
-            let ctx = ui.ctx().clone();
-            let mut fetch_url: Option<String> = None;
-            let mut delete_url: Option<String> = None;
-            let mut close_sub = false;
-            let sub_loading = self.nodes_ui.sub_loading;
-            let confirm_delete = self.nodes_ui.sub_delete_confirm.clone();
-            let dismissed = modal_dialog(&ctx, "sub_url_modal", "订阅管理", 480.0, p, |ui| {
-                aligned_row(ui, 32.0, |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(!sub_loading, |ui| {
-                            let lbl = if sub_loading {
-                                "同步中…"
-                            } else {
-                                "同步订阅"
-                            };
-                            if primary_btn(ui, lbl, p).clicked() {
-                                fetch_url = Some(self.nodes_ui.sub_url_input.clone());
-                            }
-                        });
-                        let w = ui.available_width().max(200.0);
-                        styled_input(
-                            ui,
-                            &mut self.nodes_ui.sub_url_input,
-                            "https://panel.example.com:9090/sub/token",
-                            w,
-                            false,
-                            p,
-                        );
-                    });
-                });
-                if !self.cfg.subscriptions.is_empty() {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("已保存订阅")
-                            .size(FONT_XS)
-                            .color(p.text_muted),
-                    );
-                    ui.add_space(4.0);
-                    ScrollArea::vertical()
-                        .id_salt("sub_list_scroll")
-                        .max_height(196.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for sub in &self.cfg.subscriptions {
-                                aligned_row(ui, 28.0, |ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        // 删除要点两次：订阅 URL 里带着 token，误点一次就找不回来了。
-                                        let confirming =
-                                            confirm_delete.as_deref() == Some(sub.url.as_str());
-                                        let del_lbl = if confirming {
-                                            "确认删除?"
-                                        } else {
-                                            "删除"
-                                        };
-                                        if chip_btn(ui, del_lbl, p, true).clicked() {
-                                            if confirming {
-                                                delete_url = Some(sub.url.clone());
-                                            } else {
-                                                self.nodes_ui.sub_delete_confirm =
-                                                    Some(sub.url.clone());
-                                            }
-                                        }
-                                        ui.add_enabled_ui(!sub_loading, |ui| {
-                                            if chip_btn(ui, "刷新", p, false).clicked() {
-                                                fetch_url = Some(sub.url.clone());
-                                            }
-                                        });
-                                        let max_w = ui.available_width().max(80.0);
-                                        let raw = format!(
-                                            "{} · {} ({})",
-                                            sub.name,
-                                            sub.url,
-                                            sub.last_updated.as_deref().unwrap_or("-")
-                                        );
-                                        let shown = elide_text(
-                                            ui,
-                                            &raw,
-                                            FontId::proportional(FONT_SM),
-                                            max_w,
-                                        );
-                                        ui.with_layout(
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(shown)
-                                                        .size(FONT_SM)
-                                                        .color(p.text_secondary),
-                                                );
-                                            },
-                                        );
-                                    });
-                                });
-                            }
-                        });
-                }
-                ui.add_space(12.0);
+        let mut close_import = false;
+        let mut do_import = false;
+        let dismissed = modal_dialog(
+            ctx,
+            "import_nodes_modal",
+            "导入节点链接",
+            460.0,
+            p,
+            |ui| {
+                styled_multiline(
+                    ui,
+                    &mut self.nodes_ui.import_text,
+                    "粘贴 gacl://、hysteria2://、anytls:// 分享链接（支持多行）或订阅 JSON…",
+                    5,
+                    p,
+                );
+                ui.add_space(14.0);
                 aligned_row(ui, 30.0, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if soft_btn(ui, "关闭", p).clicked() {
-                            close_sub = true;
+                        if primary_btn(ui, "导入", p).clicked() {
+                            do_import = true;
+                        }
+                        if soft_btn(ui, "取消", p).clicked() {
+                            close_import = true;
                         }
                     });
                 });
-            });
-            if let Some(url) = delete_url {
-                self.delete_subscription(&url);
+            },
+        );
+        if do_import {
+            match parse_import_text(&self.nodes_ui.import_text) {
+                Ok(nodes) => {
+                    let total = nodes.len();
+                    let added = self.merge_imported_nodes(nodes, None);
+                    self.nodes_ui.import_text.clear();
+                    self.nodes_ui.import_panel_open = false;
+                    self.show_toast(format!("导入成功：解析 {total} 个节点（新增 {added}）"));
+                }
+                Err(e) => {
+                    self.show_toast(format!("导入失败: {e:#}"));
+                }
             }
-            if let Some(url) = fetch_url {
-                self.fetch_subscription(url);
-            }
-            if dismissed || close_sub {
-                self.nodes_ui.sub_panel_open = false;
-                self.nodes_ui.sub_delete_confirm = None;
-            }
+        } else if dismissed || close_import {
+            self.nodes_ui.import_panel_open = false;
         }
+    }
 
-        // 弹层 C：添加或编辑节点对话框
+    fn render_subscription_modal(&mut self, ctx: &egui::Context, p: ThemePalette) {
+        if !self.nodes_ui.sub_panel_open {
+            return;
+        }
+        let mut fetch_url: Option<String> = None;
+        let mut delete_url: Option<String> = None;
+        let mut close_sub = false;
+        let sub_loading = self.nodes_ui.sub_loading;
+        let confirm_delete = self.nodes_ui.sub_delete_confirm.clone();
+        let dismissed = modal_dialog(ctx, "sub_url_modal", "订阅管理", 480.0, p, |ui| {
+            aligned_row(ui, 32.0, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!sub_loading, |ui| {
+                        let lbl = if sub_loading {
+                            "同步中…"
+                        } else {
+                            "同步订阅"
+                        };
+                        if primary_btn(ui, lbl, p).clicked() {
+                            fetch_url = Some(self.nodes_ui.sub_url_input.clone());
+                        }
+                    });
+                    let w = ui.available_width().max(200.0);
+                    styled_input(
+                        ui,
+                        &mut self.nodes_ui.sub_url_input,
+                        "https://panel.example.com:9090/sub/token",
+                        w,
+                        false,
+                        p,
+                    );
+                });
+            });
+            if !self.cfg.subscriptions.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("已保存订阅")
+                        .size(FONT_XS)
+                        .color(p.text_muted),
+                );
+                ui.add_space(4.0);
+                ScrollArea::vertical()
+                    .id_salt("sub_list_scroll")
+                    .max_height(196.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for sub in &self.cfg.subscriptions {
+                            aligned_row(ui, 28.0, |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    // 删除要点两次：订阅 URL 里带着 token，误点一次就找不回来了。
+                                    let confirming =
+                                        confirm_delete.as_deref() == Some(sub.url.as_str());
+                                    let del_lbl = if confirming {
+                                        "确认删除?"
+                                    } else {
+                                        "删除"
+                                    };
+                                    if chip_btn(ui, del_lbl, p, true).clicked() {
+                                        if confirming {
+                                            delete_url = Some(sub.url.clone());
+                                        } else {
+                                            self.nodes_ui.sub_delete_confirm =
+                                                Some(sub.url.clone());
+                                        }
+                                    }
+                                    ui.add_enabled_ui(!sub_loading, |ui| {
+                                        if chip_btn(ui, "刷新", p, false).clicked() {
+                                            fetch_url = Some(sub.url.clone());
+                                        }
+                                    });
+                                    let max_w = ui.available_width().max(80.0);
+                                    let raw = format!(
+                                        "{} · {} ({})",
+                                        sub.name,
+                                        sub.url,
+                                        sub.last_updated.as_deref().unwrap_or("-")
+                                    );
+                                    let shown =
+                                        elide_text(ui, &raw, FontId::proportional(FONT_SM), max_w);
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(shown)
+                                                .size(FONT_SM)
+                                                .color(p.text_secondary),
+                                        );
+                                    });
+                                });
+                            });
+                        }
+                    });
+            }
+            ui.add_space(12.0);
+            aligned_row(ui, 30.0, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if soft_btn(ui, "关闭", p).clicked() {
+                        close_sub = true;
+                    }
+                });
+            });
+        });
+        if let Some(url) = delete_url {
+            self.delete_subscription(&url);
+        }
+        if let Some(url) = fetch_url {
+            self.fetch_subscription(url);
+        }
+        if dismissed || close_sub {
+            self.nodes_ui.sub_panel_open = false;
+            self.nodes_ui.sub_delete_confirm = None;
+        }
+    }
+
+    fn render_node_editor_modal(&mut self, ctx: &egui::Context, p: ThemePalette) {
         let mut editor_save: Option<NodeProfile> = None;
         let mut editor_cancel = false;
         if let Some(ed) = &mut self.nodes_ui.editor {
-            let ctx = ui.ctx().clone();
             let title = if ed.editing_id.is_some() {
                 "编辑节点"
             } else {
                 "新建节点"
             };
-            let dismissed = modal_dialog(&ctx, "node_editor_modal", title, 460.0, p, |ui| {
+            let dismissed = modal_dialog(ctx, "node_editor_modal", title, 460.0, p, |ui| {
                 egui::Grid::new("node_editor_grid")
                     .num_columns(2)
                     .spacing([14.0, 10.0])
@@ -460,224 +521,193 @@ impl GameAccelApp {
         } else if editor_cancel {
             self.nodes_ui.editor = None;
         }
+    }
 
+    fn render_nodes_empty_state(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
         // 简洁的空状态卡片，带直接的行动按钮
-        if self.cfg.nodes.is_empty() {
-            card_frame(p).show(ui, |ui| {
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("暂无加速节点")
+                        .size(FONT_SUB)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let total_btn_w = soft_btn_width(ui, "导入链接")
+                        + ui.spacing().item_spacing.x
+                        + primary_btn_width(ui, "+ 新建节点");
+                    let pad = ((ui.available_width() - total_btn_w) * 0.5).max(0.0);
+                    ui.add_space(pad);
+                    if soft_btn(ui, "导入链接", p).clicked() {
+                        self.nodes_ui.import_panel_open = true;
+                    }
+                    if primary_btn(ui, "+ 新建节点", p).clicked() {
+                        self.nodes_ui.editor = Some(NodeEditorState::new_blank());
+                    }
+                });
+            });
+            ui.add_space(20.0);
+        });
+    }
+
+    fn render_node_card(
+        &self,
+        ui: &mut egui::Ui,
+        node: &NodeProfile,
+        modal_open: bool,
+        p: ThemePalette,
+    ) -> NodeCardAction {
+        let is_active = self.cfg.active_node_id == node.id;
+        let border = if is_active { p.accent } else { p.border_subtle };
+        let mut action_interacted = false;
+        let mut action = NodeCardAction::None;
+
+        let frame_resp = Frame::new()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(
+                if is_active { 1.5_f32 } else { 1.0_f32 },
+                border,
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(16, 12))
+            .shadow(p.card_shadow)
+            .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add_space(20.0);
-                ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(7.0, 4.0);
+
+                // 第 1 行：锁定高度 26px，让圆点、名字、胶囊和右侧按钮对齐到 0 偏移
+                aligned_row(ui, 26.0, |ui| {
+                    let (dr, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dr.center(),
+                        3.6,
+                        if is_active { p.accent } else { p.border_strong },
+                    );
+
+                    let max_name_w = (ui.available_width() - 280.0).max(90.0);
+                    let shown_name =
+                        elide_text(ui, &node.name, FontId::proportional(FONT_SUB), max_name_w);
                     ui.label(
-                        RichText::new("暂无加速节点")
+                        RichText::new(shown_name)
                             .size(FONT_SUB)
                             .strong()
                             .color(p.text_primary),
                     );
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        let total_btn_w = soft_btn_width(ui, "导入链接")
-                            + ui.spacing().item_spacing.x
-                            + primary_btn_width(ui, "+ 新建节点");
-                        let pad = ((ui.available_width() - total_btn_w) * 0.5).max(0.0);
-                        ui.add_space(pad);
-                        if soft_btn(ui, "导入链接", p).clicked() {
-                            self.nodes_ui.import_panel_open = true;
+
+                    match node.protocol {
+                        NodeProtocol::Hysteria2 => {
+                            pill(ui, "HY2", p.accent_soft, p.accent_text);
                         }
-                        if primary_btn(ui, "+ 新建节点", p).clicked() {
-                            self.nodes_ui.editor = Some(NodeEditorState::new_blank());
+                        NodeProtocol::AnyTls => {
+                            pill(ui, "AnyTLS · TCP", p.success_soft, p.success_text);
+                        }
+                        NodeProtocol::Gacl => {
+                            pill(ui, "GACL", p.tag_bg, p.text_muted);
+                        }
+                    }
+                    if node.insecure {
+                        pill(ui, "跳过校验", p.warn_soft, p.warn_text);
+                    }
+
+                    if let Some(ps) = self.probes.get(&node.id) {
+                        match ps {
+                            ProbeState::Probing => {
+                                pill(ui, "测速中…", p.tag_bg, p.text_muted);
+                            }
+                            ProbeState::Ok(ms) => {
+                                let (bg, fg) = if *ms < 100 {
+                                    (p.success_soft, p.success_text)
+                                } else if *ms < 200 {
+                                    (p.warn_soft, p.warn_text)
+                                } else {
+                                    (p.danger_soft, p.danger_text)
+                                };
+                                pill(ui, &format!("{ms} ms"), bg, fg);
+                            }
+                            ProbeState::Err(err_msg) => {
+                                pill(ui, "超时", p.danger_soft, p.danger_text)
+                                    .on_hover_text(err_msg);
+                            }
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let can_del = !(is_active && self.state != ConnState::Disconnected);
+                        ui.add_enabled_ui(can_del, |ui| {
+                            let r = chip_btn(ui, "删除", p, true);
+                            action_interacted |= r.hovered() || r.clicked();
+                            if r.clicked() {
+                                action = NodeCardAction::Delete;
+                            }
+                        });
+                        let r_edit = chip_btn(ui, "编辑", p, false);
+                        action_interacted |= r_edit.hovered() || r_edit.clicked();
+                        if r_edit.clicked() {
+                            action = NodeCardAction::Edit;
+                        }
+                        let r_share = chip_btn(ui, "分享", p, false);
+                        action_interacted |= r_share.hovered() || r_share.clicked();
+                        if r_share.clicked() {
+                            action = NodeCardAction::Share;
+                        }
+                        let r_probe = chip_btn(ui, "测速", p, false);
+                        action_interacted |= r_probe.hovered() || r_probe.clicked();
+                        if r_probe.clicked() {
+                            action = NodeCardAction::Probe;
                         }
                     });
                 });
-                ui.add_space(20.0);
-            });
-            return;
-        }
 
-        // 节点列表卡片（整张卡片一点就选中；当前已连接时会热重连）
-        let nodes = self.cfg.nodes.clone();
-        let modal_open = self.nodes_ui.editor.is_some()
-            || self.nodes_ui.import_panel_open
-            || self.nodes_ui.sub_panel_open;
-        let mut select_id: Option<String> = None;
-        let mut delete_id: Option<String> = None;
-        let mut probe_node: Option<NodeProfile> = None;
-        let mut edit_node: Option<NodeProfile> = None;
-        let mut share_node: Option<NodeProfile> = None;
-
-        ScrollArea::vertical().show(ui, |ui| {
-            for node in &nodes {
-                let is_active = self.cfg.active_node_id == node.id;
-                let border = if is_active { p.accent } else { p.border_subtle };
-                let mut action_interacted = false;
-
-                let frame_resp = Frame::new()
-                    .fill(p.bg_card)
-                    .stroke(Stroke::new(
-                        if is_active { 1.5_f32 } else { 1.0_f32 },
-                        border,
-                    ))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(16, 12))
-                    .shadow(p.card_shadow)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing = Vec2::new(7.0, 4.0);
-
-                        // 第 1 行：锁定高度 26px，让圆点、名字、胶囊和右侧按钮对齐到 0 偏移
-                        aligned_row(ui, 26.0, |ui| {
-                            let (dr, _) =
-                                ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dr.center(),
-                                3.6,
-                                if is_active { p.accent } else { p.border_strong },
-                            );
-
-                            let max_name_w = (ui.available_width() - 280.0).max(90.0);
-                            let shown_name = elide_text(
-                                ui,
-                                &node.name,
-                                FontId::proportional(FONT_SUB),
-                                max_name_w,
-                            );
-                            ui.label(
-                                RichText::new(shown_name)
-                                    .size(FONT_SUB)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-
-                            match node.protocol {
-                                NodeProtocol::Hysteria2 => {
-                                    pill(ui, "HY2", p.accent_soft, p.accent_text);
-                                }
-                                NodeProtocol::AnyTls => {
-                                    pill(ui, "AnyTLS · TCP", p.success_soft, p.success_text);
-                                }
-                                NodeProtocol::Gacl => {
-                                    pill(ui, "GACL", p.tag_bg, p.text_muted);
-                                }
-                            }
-                            if node.insecure {
-                                pill(ui, "跳过校验", p.warn_soft, p.warn_text);
-                            }
-
-                            if let Some(ps) = self.probes.get(&node.id) {
-                                match ps {
-                                    ProbeState::Probing => {
-                                        pill(ui, "测速中…", p.tag_bg, p.text_muted);
-                                    }
-                                    ProbeState::Ok(ms) => {
-                                        let (bg, fg) = if *ms < 100 {
-                                            (p.success_soft, p.success_text)
-                                        } else if *ms < 200 {
-                                            (p.warn_soft, p.warn_text)
-                                        } else {
-                                            (p.danger_soft, p.danger_text)
-                                        };
-                                        pill(ui, &format!("{ms} ms"), bg, fg);
-                                    }
-                                    ProbeState::Err(err_msg) => {
-                                        pill(ui, "超时", p.danger_soft, p.danger_text)
-                                            .on_hover_text(err_msg);
-                                    }
-                                }
-                            }
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let can_del = !(is_active && self.state != ConnState::Disconnected);
-                                ui.add_enabled_ui(can_del, |ui| {
-                                    let r = chip_btn(ui, "删除", p, true);
-                                    action_interacted |= r.hovered() || r.clicked();
-                                    if r.clicked() {
-                                        delete_id = Some(node.id.clone());
-                                    }
-                                });
-                                let r_edit = chip_btn(ui, "编辑", p, false);
-                                action_interacted |= r_edit.hovered() || r_edit.clicked();
-                                if r_edit.clicked() {
-                                    edit_node = Some(node.clone());
-                                }
-                                let r_share = chip_btn(ui, "分享", p, false);
-                                action_interacted |= r_share.hovered() || r_share.clicked();
-                                if r_share.clicked() {
-                                    share_node = Some(node.clone());
-                                }
-                                let r_probe = chip_btn(ui, "测速", p, false);
-                                action_interacted |= r_probe.hovered() || r_probe.clicked();
-                                if r_probe.clicked() {
-                                    probe_node = Some(node.clone());
-                                }
-                            });
-                        });
-
-                        // 第 2 行：干净的等宽端点，只留有意义的特征（不堆 TLS 1.3）
-                        ui.horizontal(|ui| {
-                            ui.add_space(15.0);
-                            let host_only = node
-                                .server
-                                .rsplit_once(':')
-                                .map(|(h, _)| h.trim_matches(['[', ']']))
-                                .unwrap_or(node.server.as_str());
-                            let mut parts = vec![node.server.clone()];
-                            if !node.sni.is_empty() && !node.sni.eq_ignore_ascii_case(host_only) {
-                                parts.push(format!("SNI {}", node.sni));
-                            }
-                            if node.protocol == NodeProtocol::Gacl && node.game_dup {
-                                parts.push("自适应双发".to_string());
-                            }
-                            if !node.protocol.is_tcp() && node.brutal_mbps > 0 {
-                                parts.push(format!("Brutal {}M", node.brutal_mbps));
-                            }
-                            ui.label(
-                                RichText::new(parts.join(" · "))
-                                    .size(FONT_SM)
-                                    .monospace()
-                                    .color(p.text_muted),
-                            );
-                        });
-                    });
-
-                // 整张卡片点击选中，不和右侧操作按钮重叠
-                if !modal_open && !is_active && !action_interacted {
-                    let card_rect = frame_resp.response.rect;
-                    if ui.rect_contains_pointer(card_rect) {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_stroke(
-                            card_rect,
-                            CornerRadius::same(12),
-                            Stroke::new(1.0_f32, p.border_strong),
-                            egui::StrokeKind::Inside,
-                        );
-                        if ui.input(|i| i.pointer.primary_clicked()) {
-                            select_id = Some(node.id.clone());
-                        }
+                // 第 2 行：干净的等宽端点，只留有意义的特征（不堆 TLS 1.3）
+                ui.horizontal(|ui| {
+                    ui.add_space(15.0);
+                    let host_only = node
+                        .server
+                        .rsplit_once(':')
+                        .map(|(h, _)| h.trim_matches(['[', ']']))
+                        .unwrap_or(node.server.as_str());
+                    let mut parts = vec![node.server.clone()];
+                    if !node.sni.is_empty() && !node.sni.eq_ignore_ascii_case(host_only) {
+                        parts.push(format!("SNI {}", node.sni));
                     }
+                    if node.protocol == NodeProtocol::Gacl && node.game_dup {
+                        parts.push("自适应双发".to_string());
+                    }
+                    if !node.protocol.is_tcp() && node.brutal_mbps > 0 {
+                        parts.push(format!("Brutal {}M", node.brutal_mbps));
+                    }
+                    ui.label(
+                        RichText::new(parts.join(" · "))
+                            .size(FONT_SM)
+                            .monospace()
+                            .color(p.text_muted),
+                    );
+                });
+            });
+
+        // 整张卡片点击选中，不和右侧操作按钮重叠
+        if !modal_open && !is_active && !action_interacted {
+            let card_rect = frame_resp.response.rect;
+            if ui.rect_contains_pointer(card_rect) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_stroke(
+                    card_rect,
+                    CornerRadius::same(12),
+                    Stroke::new(1.0_f32, p.border_strong),
+                    egui::StrokeKind::Inside,
+                );
+                if ui.input(|i| i.pointer.primary_clicked()) {
+                    action = NodeCardAction::Select;
                 }
-
-                ui.add_space(8.0);
             }
-        });
+        }
 
-        if let Some(id) = select_id {
-            self.switch_active_node(id);
-        }
-        if let Some(id) = delete_id {
-            self.delete_node(&id);
-        }
-        if let Some(n) = probe_node {
-            self.probe_single_node(n);
-        }
-        if let Some(n) = edit_node {
-            self.nodes_ui.editor = Some(NodeEditorState::from_node(&n));
-            self.nodes_ui.import_panel_open = false;
-            self.nodes_ui.sub_panel_open = false;
-        }
-        if let Some(n) = share_node {
-            ui.ctx().copy_text(n.to_share_uri());
-            self.show_toast(format!("已复制「{}」的分享链接", n.name));
-        }
+        action
     }
 }
 
