@@ -319,7 +319,7 @@ const CALIB_MAX_ABS: f32 = 0.25;
 /// 1. 不会在 `ab_glyph` 解析或 `units_per_em` 校验时触发 panic；
 /// 2. 独立包含 `sample` 的全部字形（不依赖内置回退字体）；
 /// 3. 确实能光栅化出可见墨水轮廓（排除空字形/纯位图字体）。
-fn validate_font_candidate(bytes: Vec<u8>, sample: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn validate_font_candidate(bytes: Vec<u8>, sample: &str) -> Result<Vec<u8>, String> {
     let font_data = Arc::new(FontData::from_owned(bytes));
     let probe_data = Arc::clone(&font_data);
     let sample_owned = sample.to_owned();

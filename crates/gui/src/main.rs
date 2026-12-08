@@ -478,14 +478,9 @@ impl GameAccelApp {
         );
         #[cfg(target_os = "macos")]
         {
-            let title =
-                (self.cfg.macos_menubar_speed && self.state == ConnState::Connected).then(|| {
-                    tray::format_menubar_speed(
-                        self.telemetry.tx_speed_bps,
-                        self.telemetry.rx_speed_bps,
-                    )
-                });
-            tray.sync_menubar_title(title.as_deref());
+            let speed = (self.cfg.macos_menubar_speed && self.state == ConnState::Connected)
+                .then_some((self.telemetry.tx_speed_bps, self.telemetry.rx_speed_bps));
+            tray.sync_menubar_speed(self.state, speed);
         }
     }
 
@@ -499,7 +494,7 @@ impl GameAccelApp {
         self.brand_logo_last_time = now;
 
         if self.state != self.brand_logo_last_state {
-            if let Some(tray) = &self.tray {
+            if let Some(tray) = self.tray.as_mut() {
                 tray.set_conn_state(self.state);
             }
             if self.state == ConnState::Connected && visible {

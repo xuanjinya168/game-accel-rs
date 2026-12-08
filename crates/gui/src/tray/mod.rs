@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", test))]
+mod menubar_speed;
 #[cfg(target_os = "windows")]
 mod win32;
 
@@ -110,10 +112,19 @@ pub struct TrayHandle {
     icon_connected: Icon,
     last_menu: Option<TrayMenuSnapshot>,
     #[cfg(target_os = "macos")]
-    last_title: Option<String>,
+    speed_renderer: Option<menubar_speed::MenubarSpeedRenderer>,
+    #[cfg(target_os = "macos")]
+    last_speed_lines: Option<(String, String)>,
 }
 
 impl TrayHandle {
+    fn icon_and_tip(&self, state: ConnState) -> (&Icon, &'static str) {
+        match state {
+            ConnState::Disconnected => (&self.icon_idle, "GameAccel - 待机就绪"),
+            ConnState::Connecting => (&self.icon_connecting, "GameAccel - 连接协商中"),
+            ConnState::Connected => (&self.icon_connected, "GameAccel - 隧道保护中"),
+        }
+    }
     /// 在浮动弹层和原生系统托盘菜单之间切换，不用重启。
     #[cfg(not(target_os = "macos"))]
     pub fn set_style(&self, style: TrayStyle) {
@@ -129,13 +140,19 @@ impl TrayHandle {
     }
 
     /// 按当前隧道状态同步系统托盘图标（空闲镂空、连接中一半、已连接实心）和提示文字。
-    pub fn set_conn_state(&self, state: ConnState) {
-        let (icon, tip) = match state {
-            ConnState::Disconnected => (&self.icon_idle, "GameAccel - 待机就绪"),
-            ConnState::Connecting => (&self.icon_connecting, "GameAccel - 连接协商中"),
-            ConnState::Connected => (&self.icon_connected, "GameAccel - 隧道保护中"),
-        };
-        let _ = self.tray.set_icon(Some(icon.clone()));
+    pub fn set_conn_state(&mut self, state: ConnState) {
+        let (icon, tip) = self.icon_and_tip(state);
+        #[cfg(target_os = "macos")]
+        let keep_speed_icon = state == ConnState::Connected && self.last_speed_lines.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let keep_speed_icon = false;
+        if !keep_speed_icon {
+            let _ = self.tray.set_icon(Some(icon.clone()));
+            #[cfg(target_os = "macos")]
+            {
+                self.last_speed_lines = None;
+            }
+        }
         let _ = self.tray.set_tooltip(Some(tip));
     }
 
@@ -180,38 +197,39 @@ impl TrayHandle {
         self.last_menu = Some(snap);
     }
 
-    /// 更新 macOS 顶部菜单栏标题（例如状态图标旁边的紧凑实时速度）。
-    /// Windows 和 Linux 上是空操作。
+    /// 更新 macOS 顶部菜单栏上下双行实时网速（2x Retina 模板图，自动适配浅/深色菜单栏）。
+    /// 传入 `None` 时恢复为彩色品牌图标。
     #[cfg(target_os = "macos")]
-    pub fn sync_menubar_title(&mut self, title: Option<&str>) {
-        if self.last_title.as_deref() == title {
+    pub fn sync_menubar_speed(&mut self, state: ConnState, speed: Option<(f64, f64)>) {
+        let Some((tx_bps, rx_bps)) = speed else {
+            if self.last_speed_lines.take().is_some() {
+                self.tray.set_title(None::<&str>);
+                let (icon, _) = self.icon_and_tip(state);
+                let _ = self.tray.set_icon(Some(icon.clone()));
+            }
+            return;
+        };
+
+        let lines = menubar_speed::format_menubar_speed_lines(tx_bps, rx_bps);
+        if self.last_speed_lines.as_ref() == Some(&lines) {
             return;
         }
-        self.tray.set_title(title);
-        self.last_title = title.map(ToOwned::to_owned);
-    }
-}
 
-#[cfg(any(target_os = "macos", test))]
-fn compact_rate(bps: f64) -> String {
-    let bps = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    if bps < KB {
-        "0K".to_string()
-    } else if bps < MB {
-        format!("{:.0}K", bps / KB)
-    } else if bps < 10.0 * MB {
-        format!("{:.1}M", bps / MB)
-    } else {
-        format!("{:.0}M", bps / MB)
+        let renderer = self
+            .speed_renderer
+            .get_or_insert_with(menubar_speed::MenubarSpeedRenderer::new);
+        let rgba = renderer.render_rgba(&lines.0, &lines.1);
+        match Icon::from_rgba(rgba, menubar_speed::MENUBAR_W, menubar_speed::MENUBAR_H) {
+            Ok(icon) => {
+                self.tray.set_title(None::<&str>);
+                let _ = self.tray.set_icon_templated(Some(icon));
+                self.last_speed_lines = Some(lines);
+            }
+            Err(e) => {
+                log_line("WARN", &format!("菜单栏网速图标构建失败: {e}"));
+            }
+        }
     }
-}
-
-/// 给 macOS 顶部菜单栏格式化紧凑的实时吞吐（例如 `↑12K ↓1.4M`）。
-#[cfg(any(target_os = "macos", test))]
-pub fn format_menubar_speed(tx_bps: f64, rx_bps: f64) -> String {
-    format!("↑{} ↓{}", compact_rate(tx_bps), compact_rate(rx_bps))
 }
 
 fn parse_tray_menu_action(id: &str) -> Option<TrayCmd> {
@@ -359,10 +377,7 @@ pub(crate) enum PopupStage {
 
 #[cfg_attr(
     not(windows),
-    expect(
-        dead_code,
-        reason = "Only Win32 consumes the popup's physical pixel bounds"
-    )
+    expect(dead_code, reason = "只有 Win32 会用到弹层的物理像素边界")
 )]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PopupRect {
@@ -553,7 +568,7 @@ where
     let icon_connected = make_icon(1.0)?;
 
     // macOS 状态项点击时打开菜单。左键不能同时还把主窗口拉起来。
-    // window; "显示主窗口" is a menu item. Windows keeps the panel-or-menu choice.
+    // 「显示主窗口」是菜单项。Windows 仍保留弹层或菜单的选择。
     #[cfg(target_os = "macos")]
     let _ = initial_style;
     #[cfg(target_os = "macos")]
@@ -673,7 +688,9 @@ where
         icon_connected,
         last_menu: None,
         #[cfg(target_os = "macos")]
-        last_title: None,
+        speed_renderer: None,
+        #[cfg(target_os = "macos")]
+        last_speed_lines: None,
     })
 }
 
@@ -681,24 +698,9 @@ where
 mod tests {
     use super::{
         ConnState, ProxyMode, RouteMode, TrayCmd, TrayMenuSnapshot, clamp_top_bar_popover,
-        format_menubar_speed, parse_tray_menu_action,
+        parse_tray_menu_action,
     };
     use eframe::egui::Vec2;
-
-    #[test]
-    fn formats_compact_menubar_speed() {
-        assert_eq!(format_menubar_speed(0.0, 512.0), "↑0K ↓0K");
-        assert_eq!(format_menubar_speed(-50.0, f64::NAN), "↑0K ↓0K");
-        assert_eq!(format_menubar_speed(f64::INFINITY, 1024.0), "↑0K ↓1K");
-        assert_eq!(
-            format_menubar_speed(12.0 * 1024.0, 1.45 * 1024.0 * 1024.0),
-            "↑12K ↓1.4M"
-        );
-        assert_eq!(
-            format_menubar_speed(15.2 * 1024.0 * 1024.0, 128.0 * 1024.0 * 1024.0),
-            "↑15M ↓128M"
-        );
-    }
 
     #[test]
     fn tray_menu_snapshot_falls_back_to_first_node_when_active_id_missing() {
