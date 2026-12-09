@@ -329,26 +329,51 @@ impl GameAccelApp {
     fn handle_sub_fetched(
         &mut self,
         url: String,
-        result: Result<Vec<protocol::share::NodeProfile>, String>,
+        result: Result<protocol::share::ParsedSubscription, String>,
     ) {
         self.nodes_ui.sub_loading = false;
         match result {
-            Ok(nodes) => {
-                let total = nodes.len();
-                let added = self.merge_imported_nodes(nodes, Some(url.clone()));
+            Ok(parsed) => {
+                let total = parsed.nodes.len();
+                let report = self.merge_imported_nodes(parsed.nodes, Some(url.clone()));
                 let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
                 if let Some(sub) = self.cfg.subscriptions.iter_mut().find(|s| s.url == url) {
+                    if let Some(name) = parsed.name {
+                        sub.name = name;
+                    }
                     sub.last_updated = Some(now);
+                    if parsed.expire_at.is_some() {
+                        sub.expire_at = parsed.expire_at;
+                    }
+                    if parsed.traffic_used_gb.is_some() {
+                        sub.traffic_used_gb = parsed.traffic_used_gb;
+                    }
+                    if parsed.traffic_limit_gb.is_some() {
+                        sub.traffic_limit_gb = parsed.traffic_limit_gb;
+                    }
                 } else {
                     self.cfg.subscriptions.push(SubscriptionEntry {
-                        name: format!("订阅 {}", self.cfg.subscriptions.len() + 1),
+                        name: parsed.name.unwrap_or_else(|| {
+                            format!("订阅 {}", self.cfg.subscriptions.len() + 1)
+                        }),
                         url,
                         last_updated: Some(now),
+                        expire_at: parsed.expire_at,
+                        traffic_used_gb: parsed.traffic_used_gb,
+                        traffic_limit_gb: parsed.traffic_limit_gb,
                     });
                 }
                 save_config(&self.cfg);
-                self.show_toast(format!("订阅同步成功：共 {total} 个节点（新增 {added}）"));
-                self.push_log(format!("订阅同步成功：共 {total} 个节点"));
+                let summary = if report.removed > 0 {
+                    format!(
+                        "订阅同步成功：共 {total} 个节点（新增 {}，清理 {}）",
+                        report.added, report.removed
+                    )
+                } else {
+                    format!("订阅同步成功：共 {total} 个节点（新增 {}）", report.added)
+                };
+                self.show_toast(summary.clone());
+                self.push_log(summary);
             }
             Err(e) => {
                 self.show_toast(format!("订阅拉取失败: {e}"));

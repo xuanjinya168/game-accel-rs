@@ -37,6 +37,12 @@ pub struct SubscriptionEntry {
     pub name: String,
     pub url: String,
     pub last_updated: Option<String>,
+    #[serde(default)]
+    pub expire_at: Option<String>,
+    #[serde(default)]
+    pub traffic_used_gb: Option<f64>,
+    #[serde(default)]
+    pub traffic_limit_gb: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

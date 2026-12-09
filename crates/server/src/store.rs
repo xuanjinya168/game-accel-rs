@@ -370,9 +370,19 @@ impl AppState {
             // `mode` 只在创建时生效；修一下旧版本留下的临时文件。
             let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
             f.write_all(text.as_bytes())?;
+            f.sync_all()?;
         }
         #[cfg(not(unix))]
-        std::fs::write(&tmp, text)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.data_path)?;
         Ok(())
     }
@@ -401,6 +411,16 @@ impl AppState {
 
     pub fn sync_and_save(&self) -> Result<()> {
         self.mutate_and_save(|_| Ok(()))
+    }
+
+    /// 优雅退出时断开全部活跃的 QUIC 与 AnyTLS 客户端连接。
+    pub fn kick_all_connections(&self) {
+        let keys: Vec<String> = self.live.iter().map(|e| e.key().clone()).collect();
+        for k in keys {
+            if let Some(c) = self.live.get(&k) {
+                c.kick_all();
+            }
+        }
     }
 
     pub fn enforce_limits_and_kick(&self) {

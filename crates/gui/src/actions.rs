@@ -8,7 +8,9 @@ use client::rules::{DomesticEgress, RouteMode};
 use client::socks5::ClientStats;
 use client::{ClientOptions, UpstreamOptions, probe_node_rtt, run_client_with_shutdown};
 use eframe::egui;
-use protocol::share::{NodeProfile, parse_import_text};
+use protocol::share::{
+    NodeProfile, ParsedSubscription, parse_subscription_text, parse_subscription_userinfo,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -294,6 +296,7 @@ impl GameAccelApp {
         if !reconnect {
             save_config(&self.cfg);
         }
+        self.session_primary_node_id = Some(node.id.clone());
         self.session_secondary_node_id = None;
         self.session_id = self.session_id.wrapping_add(1);
         let session_id = self.session_id;
@@ -404,6 +407,7 @@ impl GameAccelApp {
     pub(crate) fn stop_connect(&mut self) {
         self.reconnect.reset();
         self.pending_mode_reconnect = None;
+        self.session_primary_node_id = None;
         self.session_secondary_node_id = None;
         self.session_id = self.session_id.wrapping_add(1);
         if let Ok(mut guard) = self.shutdown_slot.lock()
@@ -517,7 +521,7 @@ impl GameAccelApp {
         self.nodes_ui.sub_loading = true;
         let ev_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            let res: Result<Vec<NodeProfile>, String> = async {
+            let res: Result<ParsedSubscription, String> = async {
                 let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(12));
                 if let Some(ref p_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(p_url)
@@ -531,6 +535,11 @@ impl GameAccelApp {
                     .await
                     .map_err(|e| e.to_string())?;
                 let status = resp.status();
+                let userinfo_hdr = resp
+                    .headers()
+                    .get("subscription-userinfo")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
                 let body = resp.text().await.map_err(|e| e.to_string())?;
                 if !status.is_success() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
@@ -540,7 +549,20 @@ impl GameAccelApp {
                     }
                     return Err(format!("HTTP {}", status.as_u16()));
                 }
-                parse_import_text(&body).map_err(|e| format!("{e:#}"))
+                let mut parsed = parse_subscription_text(&body).map_err(|e| format!("{e:#}"))?;
+                if let Some(hdr) = userinfo_hdr {
+                    let (used, limit, exp) = parse_subscription_userinfo(&hdr);
+                    if parsed.traffic_used_gb.is_none() {
+                        parsed.traffic_used_gb = used;
+                    }
+                    if parsed.traffic_limit_gb.is_none() {
+                        parsed.traffic_limit_gb = limit;
+                    }
+                    if parsed.expire_at.is_none() {
+                        parsed.expire_at = exp;
+                    }
+                }
+                Ok(parsed)
             }
             .await;
 
@@ -555,24 +577,33 @@ impl GameAccelApp {
         &mut self,
         incoming: Vec<NodeProfile>,
         source: Option<String>,
-    ) -> usize {
-        let mut added = 0usize;
-        for mut n in incoming {
-            n.source = source.clone();
-            if let Some(existing) = self.cfg.nodes.iter_mut().find(|x| x.id == n.id) {
-                *existing = n;
-            } else {
-                self.cfg.nodes.push(n);
-                added += 1;
-            }
-        }
-        if self.cfg.active_node().is_none()
-            && let Some(first) = self.cfg.nodes.first()
-        {
-            self.cfg.active_node_id = first.id.clone();
-        }
+    ) -> MergeNodesReport {
+        let report = merge_nodes_into_config(&mut self.cfg, incoming, source.as_deref());
         save_config(&self.cfg);
-        added
+        let need_primary_reconnect = report.removed_active_id.as_deref().is_some_and(|id| {
+            session_dials_deleted_node(self.state, self.session_primary_node_id.as_deref(), id)
+        });
+        let need_domestic_reconnect = report.removed_domestic_id.as_deref().is_some_and(|id| {
+            session_dials_deleted_domestic(
+                self.state,
+                self.session_secondary_node_id.as_deref(),
+                id,
+            )
+        });
+        if need_primary_reconnect {
+            self.stop_connect();
+            if self.cfg.active_node().is_some() {
+                self.push_log("订阅同步移除了已下线的主节点，正在切换至新节点重新连接...");
+                self.start_connect();
+            } else {
+                self.push_log("订阅同步移除了当前主节点且已无可用节点，已断开加速");
+            }
+        } else if need_domestic_reconnect {
+            self.push_log("订阅同步移除了已下线的国内出口节点，正在重新建立连接...");
+            self.stop_connect();
+            self.start_connect();
+        }
+        report
     }
 
     pub(crate) fn save_node(&mut self, saved: NodeProfile) {
@@ -886,6 +917,80 @@ impl GameAccelApp {
             }
         }
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct MergeNodesReport {
+    pub(crate) added: usize,
+    pub(crate) removed: usize,
+    pub(crate) removed_active_id: Option<String>,
+    pub(crate) removed_domestic_id: Option<String>,
+}
+
+fn session_dials_deleted_node(
+    state: ConnState,
+    session_node_id: Option<&str>,
+    deleted_node_id: &str,
+) -> bool {
+    state != ConnState::Disconnected && session_node_id == Some(deleted_node_id)
+}
+
+/// 将导入/订阅节点合并进 `AppConfig`；若带有 `source`（订阅 URL），会同步移除该订阅下
+/// 已下线的旧节点，同时保留手动节点与其他订阅的节点。
+/// `incoming` 为空时跳过清理，防止上游临时返回空列表误删本地节点。
+fn merge_nodes_into_config(
+    cfg: &mut storage::AppConfig,
+    incoming: Vec<NodeProfile>,
+    source: Option<&str>,
+) -> MergeNodesReport {
+    let mut report = MergeNodesReport::default();
+    if incoming.is_empty() {
+        return report;
+    }
+    let prev_active_id = cfg.active_node_id.clone();
+    let incoming_ids: std::collections::HashSet<String> =
+        incoming.iter().map(|n| n.id.clone()).collect();
+
+    if let Some(src_url) = source {
+        let before = cfg.nodes.len();
+        cfg.nodes
+            .retain(|n| n.source.as_deref() != Some(src_url) || incoming_ids.contains(&n.id));
+        report.removed = before.saturating_sub(cfg.nodes.len());
+    }
+
+    for mut n in incoming {
+        n.source = source.map(str::to_string);
+        if let Some(existing) = cfg.nodes.iter_mut().find(|x| x.id == n.id) {
+            *existing = n;
+        } else {
+            cfg.nodes.push(n);
+            report.added += 1;
+        }
+    }
+
+    if let Some(dom_id) = cfg.domestic_node_id.clone()
+        && !cfg.nodes.iter().any(|n| n.id == dom_id)
+    {
+        cfg.domestic_node_id = None;
+        report.removed_domestic_id = Some(dom_id);
+    }
+
+    if !cfg.nodes.iter().any(|n| n.id == cfg.active_node_id) {
+        if !prev_active_id.is_empty() {
+            report.removed_active_id = Some(prev_active_id);
+        }
+        cfg.active_node_id = source
+            .and_then(|src| {
+                cfg.nodes
+                    .iter()
+                    .find(|n| n.source.as_deref() == Some(src))
+                    .map(|n| n.id.clone())
+            })
+            .or_else(|| cfg.nodes.first().map(|n| n.id.clone()))
+            .unwrap_or_default();
+    }
+
+    report
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1418,5 +1523,59 @@ mod tests {
             ),
             ProxyModeSwitchPlan::SaveOnly
         );
+    }
+
+    #[test]
+    fn subscription_sync_prunes_removed_nodes_and_preserves_other_sources() {
+        use super::{NodeProfile, merge_nodes_into_config, storage};
+        let mk = |id: &str, src: Option<&str>| NodeProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            server: "1.2.3.4:443".to_string(),
+            sni: "example.com".to_string(),
+            token: "tok".to_string(),
+            protocol: protocol::share::NodeProtocol::Gacl,
+            game_dup: true,
+            insecure: false,
+            brutal_mbps: 0,
+            source: src.map(str::to_string),
+        };
+        let sub_a = "https://a.example.com/sub/1";
+        let sub_b = "https://b.example.com/sub/2";
+        let mut cfg = storage::AppConfig {
+            nodes: vec![
+                mk("manual-1", None),
+                mk("a-old", Some(sub_a)),
+                mk("a-keep", Some(sub_a)),
+                mk("b-1", Some(sub_b)),
+            ],
+            active_node_id: "a-old".to_string(),
+            domestic_node_id: Some("a-old".to_string()),
+            ..storage::AppConfig::default()
+        };
+
+        let report = merge_nodes_into_config(
+            &mut cfg,
+            vec![mk("a-keep", None), mk("a-new", None)],
+            Some(sub_a),
+        );
+        assert_eq!(report.added, 1);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.removed_active_id.as_deref(), Some("a-old"));
+        assert_eq!(report.removed_domestic_id.as_deref(), Some("a-old"));
+        assert!(cfg.nodes.iter().any(|n| n.id == "manual-1"));
+        assert!(cfg.nodes.iter().any(|n| n.id == "b-1"));
+        assert!(cfg.nodes.iter().any(|n| n.id == "a-keep"));
+        assert!(cfg.nodes.iter().any(|n| n.id == "a-new"));
+        assert!(!cfg.nodes.iter().any(|n| n.id == "a-old"));
+        // 活动节点被移除后优先回退到同订阅剩余首节点
+        assert_eq!(cfg.active_node_id, "a-keep");
+        assert_eq!(cfg.domestic_node_id, None);
+
+        // 上游返回空列表时不得清空现有节点
+        let empty_report = merge_nodes_into_config(&mut cfg, Vec::new(), Some(sub_a));
+        assert_eq!(empty_report.added, 0);
+        assert_eq!(empty_report.removed, 0);
+        assert_eq!(cfg.nodes.len(), 4);
     }
 }

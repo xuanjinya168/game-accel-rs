@@ -156,7 +156,7 @@ impl GameAccelApp {
                 styled_multiline(
                     ui,
                     &mut self.nodes_ui.import_text,
-                    "粘贴 gacl://、hysteria2://、anytls:// 分享链接（支持多行）或订阅 JSON…",
+                    "粘贴 gacl://、hysteria2://、anytls:// 分享链接（支持多行）、Base64 订阅或 JSON…",
                     5,
                     p,
                 );
@@ -177,10 +177,13 @@ impl GameAccelApp {
             match parse_import_text(&self.nodes_ui.import_text) {
                 Ok(nodes) => {
                     let total = nodes.len();
-                    let added = self.merge_imported_nodes(nodes, None);
+                    let report = self.merge_imported_nodes(nodes, None);
                     self.nodes_ui.import_text.clear();
                     self.nodes_ui.import_panel_open = false;
-                    self.show_toast(format!("导入成功：解析 {total} 个节点（新增 {added}）"));
+                    self.show_toast(format!(
+                        "导入成功：解析 {total} 个节点（新增 {}）",
+                        report.added
+                    ));
                 }
                 Err(e) => {
                     self.show_toast(format!("导入失败: {e:#}"));
@@ -280,6 +283,9 @@ impl GameAccelApp {
                                     });
                                 });
                             });
+                            if let Some(meta) = format_subscription_meta(sub) {
+                                ui.label(RichText::new(meta).size(FONT_XS).color(p.text_muted));
+                            }
                         }
                     });
             }
@@ -713,6 +719,20 @@ impl GameAccelApp {
 
 /// Brutal 速率的上限（Mbps）。
 const BRUTAL_MAX_MBPS: u32 = 1000;
+
+fn format_subscription_meta(sub: &crate::storage::SubscriptionEntry) -> Option<String> {
+    let mut parts = Vec::new();
+    match (sub.traffic_used_gb, sub.traffic_limit_gb) {
+        (Some(used), Some(limit)) => parts.push(format!("流量 {used:.2} / {limit:.2} GB")),
+        (Some(used), None) => parts.push(format!("已用 {used:.2} GB")),
+        (None, Some(limit)) => parts.push(format!("限额 {limit:.2} GB")),
+        (None, None) => {}
+    }
+    if let Some(exp) = sub.expire_at.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("到期 {exp}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
 
 /// 节点编辑器里通过校验、可以写进 `NodeProfile` 的字段。
 struct NodeEditorFields {

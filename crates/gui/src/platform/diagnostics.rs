@@ -396,6 +396,9 @@ mod tests {
                 name: "主订阅".to_string(),
                 url: "https://user:pw@sub.example.com:8443/sub/abc123?token=xyz".to_string(),
                 last_updated: None,
+                expire_at: None,
+                traffic_used_gb: None,
+                traffic_limit_gb: None,
             }],
             admin_servers: vec![AdminServerProfile {
                 id: "s1".to_string(),

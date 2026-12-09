@@ -249,23 +249,71 @@ fn is_supported_share_line(line: &str) -> bool {
         || strip_scheme_ci(line, ANYTLS_SCHEME).is_some()
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSubscription {
+    pub name: Option<String>,
+    pub expire_at: Option<String>,
+    pub traffic_used_gb: Option<f64>,
+    pub traffic_limit_gb: Option<f64>,
+    pub nodes: Vec<NodeProfile>,
+}
+
 /// 解析一条或多条 `gacl://` / `hysteria2://` / `hy2://` / `anytls://` 链接（换行分隔），
-/// 或者一份 JSON 的 `SubscriptionPayload` / `Vec<NodeProfile>`。
+/// 或者一份 JSON 的 `SubscriptionPayload` / `Vec<NodeProfile>`，以及 Base64 编码的节点列表。
 pub fn parse_import_text(text: &str) -> Result<Vec<NodeProfile>> {
+    parse_subscription_text(text).map(|sub| sub.nodes)
+}
+
+/// 解析订阅正文，保留名称、流量与到期元数据；支持 JSON、明文多行链接及 Base64 编码订阅。
+pub fn parse_subscription_text(text: &str) -> Result<ParsedSubscription> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         bail!("导入内容为空");
     }
 
+    if let Some(parsed) = try_parse_plain_subscription(trimmed)? {
+        return Ok(parsed);
+    }
+
+    if let Some(decoded_bytes) = decode_base64_lenient(trimmed)
+        && let Ok(decoded_str) = String::from_utf8(decoded_bytes)
+        && let Some(parsed) = try_parse_plain_subscription(decoded_str.trim())?
+    {
+        return Ok(parsed);
+    }
+
+    bail!("未找到有效的 gacl:// / hysteria2:// / anytls:// 链接、Base64 订阅或 JSON 配置")
+}
+
+fn try_parse_plain_subscription(trimmed: &str) -> Result<Option<ParsedSubscription>> {
     if trimmed.starts_with('{') {
         let sub: SubscriptionPayload =
             serde_json::from_str(trimmed).context("解析订阅 JSON 失败")?;
-        return Ok(sub.nodes);
+        if sub.nodes.is_empty() {
+            bail!("订阅内容中不包含任何节点");
+        }
+        let name = (!sub.name.trim().is_empty()).then(|| sub.name.trim().to_string());
+        return Ok(Some(ParsedSubscription {
+            name,
+            expire_at: sub.expire_at.filter(|s| !s.trim().is_empty()),
+            traffic_used_gb: sub.traffic_used_gb,
+            traffic_limit_gb: sub.traffic_limit_gb,
+            nodes: sub.nodes,
+        }));
     }
     if trimmed.starts_with('[') {
         let nodes: Vec<NodeProfile> =
             serde_json::from_str(trimmed).context("解析节点数组 JSON 失败")?;
-        return Ok(nodes);
+        if nodes.is_empty() {
+            bail!("导入的节点数组为空");
+        }
+        return Ok(Some(ParsedSubscription {
+            name: None,
+            expire_at: None,
+            traffic_used_gb: None,
+            traffic_limit_gb: None,
+            nodes,
+        }));
     }
 
     let mut nodes = Vec::new();
@@ -276,9 +324,118 @@ pub fn parse_import_text(text: &str) -> Result<Vec<NodeProfile>> {
         }
     }
     if nodes.is_empty() {
-        bail!("未找到有效的 gacl:// / hysteria2:// / anytls:// 链接或 JSON 配置");
+        return Ok(None);
     }
-    Ok(nodes)
+    Ok(Some(ParsedSubscription {
+        name: None,
+        expire_at: None,
+        traffic_used_gb: None,
+        traffic_limit_gb: None,
+        nodes,
+    }))
+}
+
+/// 解析标准 HTTP `Subscription-Userinfo` 响应头，例如：
+/// `upload=1073741824; download=2147483648; total=107374182400; expire=1798761600`。
+/// 返回 `(traffic_used_gb, traffic_limit_gb, expire_at)`。
+pub fn parse_subscription_userinfo(header: &str) -> (Option<f64>, Option<f64>, Option<String>) {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let mut upload: Option<u64> = None;
+    let mut download: Option<u64> = None;
+    let mut total: Option<u64> = None;
+    let mut expire: Option<i64> = None;
+
+    for part in header.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "upload" => upload = val.parse::<u64>().ok(),
+            "download" => download = val.parse::<u64>().ok(),
+            "total" => total = val.parse::<u64>().ok(),
+            "expire" => expire = val.parse::<i64>().ok(),
+            _ => {}
+        }
+    }
+
+    let used_gb = if upload.is_some() || download.is_some() {
+        let bytes = upload.unwrap_or(0).saturating_add(download.unwrap_or(0));
+        Some(((bytes as f64 / GIB) * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+    let limit_gb = total
+        .filter(|&t| t > 0)
+        .map(|t| ((t as f64 / GIB) * 100.0).round() / 100.0);
+    let expire_at = expire.filter(|&ts| ts > 0).map(format_unix_date_utc);
+    (used_gb, limit_gb, expire_at)
+}
+
+/// 将 Unix 时间戳（秒）转为 UTC `YYYY-MM-DD`（Howard Hinnant 算法，零外部依赖）。
+fn format_unix_date_utc(ts_secs: i64) -> String {
+    let days = ts_secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// 宽松解码标准或 URL-safe Base64（忽略空白，允许省略尾部 `=` 填充）。
+fn decode_base64_lenient(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if vals.len() < 4 || vals.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | (vals[i + 3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+        i += 4;
+    }
+    match vals.len() - i {
+        2 => {
+            let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+            out.push(((n >> 16) & 0xFF) as u8);
+        }
+        3 => {
+            let n = ((vals[i] as u32) << 18)
+                | ((vals[i + 1] as u32) << 12)
+                | ((vals[i + 2] as u32) << 6);
+            out.push(((n >> 16) & 0xFF) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        _ => {}
+    }
+    Some(out)
 }
 
 fn fnv1a_32(bytes: &[u8]) -> u32 {
@@ -444,5 +601,64 @@ mod tests {
         assert_eq!(list[2].protocol, NodeProtocol::Gacl);
         assert_ne!(list[0].id, list[1].id);
         assert_ne!(list[0].id, list[2].id);
+    }
+
+    #[test]
+    fn base64_subscription_and_userinfo_parsing() {
+        let plain = "hysteria2://pw1@hk.example.com:443/?sni=hk.example.com#HK\nanytls://pw2@jp.example.com:443/?sni=jp.example.com#JP\n";
+        let b64 = encode_base64_for_test(plain.as_bytes());
+        // 同时测试无 padding + 换行切片
+        let unpadded = b64.trim_end_matches('=');
+        let wrapped = format!("{}\n{}", &unpadded[..20], &unpadded[20..]);
+
+        let parsed = parse_subscription_text(&wrapped).expect("base64 subscription should parse");
+        assert_eq!(parsed.nodes.len(), 2);
+        assert_eq!(parsed.nodes[0].protocol, NodeProtocol::Hysteria2);
+        assert_eq!(parsed.nodes[0].name, "HK");
+        assert_eq!(parsed.nodes[1].protocol, NodeProtocol::AnyTls);
+        assert_eq!(parsed.nodes[1].name, "JP");
+
+        // Subscription-Userinfo 响应头解析
+        let (used, limit, exp) = parse_subscription_userinfo(
+            "upload=1073741824; download=2147483648; total=107374182400; expire=1798761600",
+        );
+        assert_eq!(used, Some(3.0));
+        assert_eq!(limit, Some(100.0));
+        assert_eq!(exp.as_deref(), Some("2027-01-01"));
+
+        // total=0 表示不限流量
+        let (used2, limit2, exp2) = parse_subscription_userinfo("upload=0; download=0; total=0");
+        assert_eq!(used2, Some(0.0));
+        assert_eq!(limit2, None);
+        assert_eq!(exp2, None);
+
+        // 空节点列表 JSON 必须报错，不能被当作有效空订阅清空本地节点
+        assert!(parse_subscription_text(r#"{"name":"empty","nodes":[]}"#).is_err());
+        assert!(parse_subscription_text("[]").is_err());
+    }
+
+    fn encode_base64_for_test(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 }

@@ -148,9 +148,10 @@ pub(crate) struct AnyTlsServerOptions {
     pub(crate) panel_route: Option<Arc<PanelRoute>>,
     pub(crate) fallback_addr: Option<SocketAddr>,
     pub(crate) masquerade_dir: Option<Arc<PathBuf>>,
+    pub(crate) shutdown_rx: watch::Receiver<bool>,
 }
 
-pub(crate) async fn run_anytls_server(opts: AnyTlsServerOptions) -> Result<()> {
+pub(crate) async fn run_anytls_server(mut opts: AnyTlsServerOptions) -> Result<()> {
     let listener = TcpListener::bind(opts.listen)
         .await
         .with_context(|| format!("bind AnyTLS TCP listener {}", opts.listen))?;
@@ -166,7 +167,23 @@ pub(crate) async fn run_anytls_server(opts: AnyTlsServerOptions) -> Result<()> {
     }
 
     loop {
-        let (tcp, remote) = listener.accept().await?;
+        let (tcp, remote) = tokio::select! {
+            biased;
+            _ = async {
+                loop {
+                    if *opts.shutdown_rx.borrow() {
+                        break;
+                    }
+                    if opts.shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                info!("AnyTLS TCP server shutting down");
+                break Ok(());
+            }
+            res = listener.accept() => res?,
+        };
         let Ok(permit) = conn_slots.clone().try_acquire_owned() else {
             warn!(
                 "AnyTLS concurrent connection cap ({MAX_ANYTLS_CONCURRENT_CONNS}) reached; dropping {}",

@@ -97,6 +97,17 @@ pub fn build_panel_router(state: Arc<AppState>) -> Router {
 }
 
 pub async fn run_panel_server(listen: SocketAddr, state: Arc<AppState>) -> Result<()> {
+    // `_keep_alive_tx` 必须活到 `run_panel_server_with_shutdown` 返回，
+    // 否则 `rx.changed()` 会立即返回 `Err` 并立刻触发优雅关闭。
+    let (_keep_alive_tx, rx) = tokio::sync::watch::channel(false);
+    run_panel_server_with_shutdown(listen, state, rx).await
+}
+
+pub async fn run_panel_server_with_shutdown(
+    listen: SocketAddr,
+    state: Arc<AppState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     let app = build_panel_router(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!("Web admin panel listening on http://{}", listen);
@@ -104,6 +115,16 @@ pub async fn run_panel_server(listen: SocketAddr, state: Arc<AppState>) -> Resul
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
     .await?;
     Ok(())
 }

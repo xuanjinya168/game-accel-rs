@@ -237,7 +237,86 @@ where
 
 /// 拉起持久状态、后台配额和持久化工作、可选的 Web 管理面板、
 /// 可选的 AnyTLS TCP 监听，以及主双协议（`GACL` 加 `Hysteria2`）QUIC 接受循环。
+/// 收到 `SIGINT` 或 Unix `SIGTERM` 时优雅退出并立即刷盘流量统计。
 pub async fn run_server(opts: ServerOptions) -> Result<()> {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+    run_server_with_shutdown(opts, shutdown_rx).await
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => info!("received SIGINT, shutting down gracefully"),
+                    _ = sigterm.recv() => info!("received SIGTERM, shutting down gracefully"),
+                }
+            }
+            Err(e) => {
+                warn!("failed to install SIGTERM handler: {e}");
+                let _ = tokio::signal::ctrl_c().await;
+                info!("received SIGINT, shutting down gracefully");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("received Ctrl-C, shutting down gracefully");
+    }
+}
+
+async fn wait_shutdown_flag(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            break;
+        }
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+/// 作用域退出时自动广播关闭并中止后台任务，避免 `run_server_with_shutdown` 提前 `Err` 返回或
+/// `endpoint.accept()` 提前结束时遗留孤儿任务或挂起 `await`。
+struct ShutdownGuard {
+    inner_tx: tokio::sync::watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        let _ = self.inner_tx.send(true);
+        for h in &self.tasks {
+            h.abort();
+        }
+    }
+}
+
+/// 可控关闭版本的服务端编排入口（便于集成测试与优雅退出）。
+pub async fn run_server_with_shutdown(
+    opts: ServerOptions,
+    mut ext_shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let (inner_shutdown_tx, mut shutdown_rx) =
+        tokio::sync::watch::channel(*ext_shutdown_rx.borrow());
+    let mut guard = ShutdownGuard {
+        inner_tx: inner_shutdown_tx.clone(),
+        tasks: Vec::new(),
+    };
+    {
+        let tx = inner_shutdown_tx.clone();
+        guard.tasks.push(tokio::spawn(async move {
+            wait_shutdown_flag(&mut ext_shutdown_rx).await;
+            let _ = tx.send(true);
+        }));
+    }
     let has_real_cert = opts.cert.is_some() && opts.key.is_some();
     let effective_sni = if opts.sni != "localhost" {
         opts.sni.clone()
@@ -271,16 +350,23 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
 
     // 每 15 秒持久化一次流量计数，并执行在线配额和到期检查
     let flush_state = state.clone();
-    tokio::spawn(async move {
+    let mut flush_shutdown = shutdown_rx.clone();
+    let flush_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
-            tick.tick().await;
-            flush_state.enforce_limits_and_kick();
-            if let Err(e) = flush_state.sync_and_save() {
-                warn!("failed to flush traffic counters: {:#}", e);
+            tokio::select! {
+                biased;
+                _ = wait_shutdown_flag(&mut flush_shutdown) => break,
+                _ = tick.tick() => {
+                    flush_state.enforce_limits_and_kick();
+                    if let Err(e) = flush_state.sync_and_save() {
+                        warn!("failed to flush traffic counters: {:#}", e);
+                    }
+                }
             }
         }
     });
+    let flush_abort = flush_task.abort_handle();
 
     // 可选的内置 Web 管理面板（默认 127.0.0.1:9090，已认证的隧道内可达）
     let panel_route = if !opts.panel_listen.eq_ignore_ascii_case("none") {
@@ -289,8 +375,11 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
             .parse()
             .with_context(|| format!("invalid --panel-listen address: {}", opts.panel_listen))?;
         let panel_state = state.clone();
+        let panel_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Err(e) = panel::run_panel_server(panel_addr, panel_state).await {
+            if let Err(e) =
+                panel::run_panel_server_with_shutdown(panel_addr, panel_state, panel_shutdown).await
+            {
                 error!("web panel server error: {:#}", e);
             }
         });
@@ -319,6 +408,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
             panel_route: panel_route.clone(),
             fallback_addr: opts.tcp_fallback,
             masquerade_dir: masquerade_dir.clone(),
+            shutdown_rx: shutdown_rx.clone(),
         };
         tokio::spawn(async move {
             if let Err(e) = anytls::run_anytls_server(anytls_opts).await {
@@ -340,7 +430,18 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
     }
     info!("QUIC server listening on udp://{}", opts.listen);
 
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            _ = wait_shutdown_flag(&mut shutdown_rx) => {
+                info!("QUIC server shutting down, closing active connections and flushing state...");
+                break;
+            }
+            inc = endpoint.accept() => match inc {
+                Some(i) => i,
+                None => break,
+            },
+        };
         let state = state.clone();
         let panel_route = panel_route.clone();
         let masquerade_dir = masquerade_dir.clone();
@@ -358,6 +459,24 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
                 Err(e) => warn!("incoming handshake failed: {}", e),
             }
         });
+    }
+
+    let _ = inner_shutdown_tx.send(true);
+    endpoint.close(0u32.into(), b"server_shutdown");
+    state.kick_all_connections();
+    // 给在途连接任务极短收尾窗口更新原子字节计数，再做最后一次刷盘。
+    let _ = tokio::time::timeout(Duration::from_millis(200), endpoint.wait_idle()).await;
+    if tokio::time::timeout(Duration::from_secs(2), flush_task)
+        .await
+        .is_err()
+    {
+        flush_abort.abort();
+    }
+    drop(guard);
+    if let Err(e) = state.sync_and_save() {
+        warn!("failed to flush traffic counters on shutdown: {:#}", e);
+    } else {
+        info!("server state flushed cleanly");
     }
 
     Ok(())

@@ -21,23 +21,17 @@ fn configure_direct_tcp(tcp: &TcpStream) {
 }
 
 static ACTIVE_TUN_PHYS_IF4: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_os = "macos")]
 static ACTIVE_TUN_PHYS_IF6: AtomicU32 = AtomicU32::new(0);
 
 /// 记录当前活动 TUN 会话底层的物理出口网卡索引，供测速与切节点重拨绕开 TUN。
-pub(crate) fn set_active_tun_physical_interfaces(
-    v4: Option<u32>,
-    #[cfg(target_os = "macos")] v6: Option<u32>,
-) {
+pub(crate) fn set_active_tun_physical_interfaces(v4: Option<u32>, v6: Option<u32>) {
     ACTIVE_TUN_PHYS_IF4.store(v4.unwrap_or(0), Ordering::Release);
-    #[cfg(target_os = "macos")]
     ACTIVE_TUN_PHYS_IF6.store(v6.unwrap_or(0), Ordering::Release);
 }
 
 /// 清除当前活动 TUN 会话的物理出口网卡记录（TUN 路由撤销后调用）。
 pub(crate) fn clear_active_tun_physical_interfaces() {
     ACTIVE_TUN_PHYS_IF4.store(0, Ordering::Release);
-    #[cfg(target_os = "macos")]
     ACTIVE_TUN_PHYS_IF6.store(0, Ordering::Release);
 }
 
@@ -46,7 +40,6 @@ pub(crate) fn active_tun_physical_interface(addr: SocketAddr) -> Option<u32> {
     if addr.ip().is_loopback() {
         return None;
     }
-    #[cfg(target_os = "macos")]
     if addr.is_ipv6() {
         let idx = ACTIVE_TUN_PHYS_IF6.load(Ordering::Acquire);
         if idx != 0 {
@@ -70,14 +63,7 @@ pub(crate) fn pin_udp_socket_to_active_physical_if(
     let result = if destination.is_ipv4() {
         pin_v4(sock, idx)
     } else {
-        #[cfg(target_os = "macos")]
-        {
-            macos_pin(sock, true, idx)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Ok(())
-        }
+        pin_v6(sock, idx)
     };
     if let Err(error) = result {
         tracing::debug!(%destination, idx, %error, "绑定出站 UDP 到物理出口网卡失败");
@@ -99,12 +85,11 @@ async fn connect_tcp_raw_with_interface(
     {
         pin_v4(&sock, idx)?;
     }
-    #[cfg(target_os = "macos")]
     if addr.is_ipv6()
         && !addr.ip().is_loopback()
         && let Some(idx) = interface
     {
-        macos_pin(&sock, true, idx)?;
+        pin_v6(&sock, idx)?;
     }
     sock.connect(addr).await
 }
@@ -127,7 +112,7 @@ async fn connect_tcp_with_interface(
 pub struct DirectDialer {
     /// 直连套接字要绑到的物理 IPv4 接口索引；0 表示不绑（TUN 关着）。
     if4: AtomicU32,
-    #[cfg(target_os = "macos")]
+    /// 直连套接字要绑到的物理 IPv6 接口索引；0 表示不绑。
     if6: AtomicU32,
 }
 
@@ -136,15 +121,13 @@ impl DirectDialer {
         self.if4.store(if_index.unwrap_or(0), Ordering::Relaxed);
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn set_ipv6_interface(&self, if_index: Option<u32>) {
-        tracing::debug!(?if_index, "macOS 直连：设置 IPv6 出口网卡");
+        tracing::debug!(?if_index, "直连：设置 IPv6 出口网卡");
         self.if6.store(if_index.unwrap_or(0), Ordering::Relaxed);
     }
 
-    fn interface_for(&self, _address: SocketAddr) -> Option<u32> {
-        #[cfg(target_os = "macos")]
-        if _address.is_ipv6() {
+    fn interface_for(&self, address: SocketAddr) -> Option<u32> {
+        if address.is_ipv6() {
             let index = self.if6.load(Ordering::Relaxed);
             if index != 0 {
                 return Some(index);
@@ -193,12 +176,9 @@ impl DirectDialer {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
         }
         let ipv4 = self.interface();
-        #[cfg(target_os = "macos")]
         let ipv6 = std::num::NonZeroU32::new(self.if6.load(Ordering::Relaxed))
             .map(std::num::NonZeroU32::get)
             .or(ipv4);
-        #[cfg(not(target_os = "macos"))]
-        let ipv6 = None;
         connect_happy_eyeballs_with(addrs, remaining, HAPPY_EYEBALLS_DELAY, move |addr| {
             connect_tcp_with_interface(addr, if addr.is_ipv4() { ipv4 } else { ipv6 })
         })
@@ -217,18 +197,18 @@ impl DirectDialer {
         UdpSocket::from_std(std_sock)
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn bind_udp_for(&self, destination: SocketAddr) -> io::Result<UdpSocket> {
         use std::net::Ipv6Addr;
         if destination.is_ipv4() {
             return self.bind_udp_v4();
         }
         let socket = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?;
+        protocol::udp::disable_udp_connreset(&socket)?;
         socket.set_nonblocking(true)?;
         if !destination.ip().is_loopback()
             && let Some(index) = self.interface_for(destination)
         {
-            macos_pin(&socket, true, index)?;
+            pin_v6(&socket, index)?;
         }
         UdpSocket::from_std(socket)
     }
@@ -239,9 +219,19 @@ fn pin_v4<S: std::os::windows::io::AsRawSocket>(sock: &S, if_index: u32) -> io::
     win::set_unicast_if_v4(sock.as_raw_socket(), if_index)
 }
 
+#[cfg(windows)]
+fn pin_v6<S: std::os::windows::io::AsRawSocket>(sock: &S, if_index: u32) -> io::Result<()> {
+    win::set_unicast_if_v6(sock.as_raw_socket(), if_index)
+}
+
 #[cfg(target_os = "macos")]
 fn pin_v4<S: std::os::fd::AsRawFd>(sock: &S, if_index: u32) -> io::Result<()> {
     macos_pin(sock, false, if_index)
+}
+
+#[cfg(target_os = "macos")]
+fn pin_v6<S: std::os::fd::AsRawFd>(sock: &S, if_index: u32) -> io::Result<()> {
+    macos_pin(sock, true, if_index)
 }
 
 #[cfg(target_os = "macos")]
@@ -274,6 +264,11 @@ fn pin_v4<S>(_sock: &S, _if_index: u32) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+fn pin_v6<S>(_sock: &S, _if_index: u32) -> io::Result<()> {
+    Ok(())
+}
+
 /// 操作系统访问公网会用的接口。必须在装上 TUN 半默认路由之前查询
 /// （之后它会回答 TUN 自己）。
 pub fn detect_physical_interface_v4() -> Option<u32> {
@@ -287,13 +282,37 @@ pub fn detect_physical_interface_v4() -> Option<u32> {
     }
 }
 
+/// 操作系统访问公网 IPv6 会用的物理接口索引；纯 IPv4 环境返回 `None`。
+pub fn detect_physical_interface_v6() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        win::best_interface_v6(std::net::Ipv6Addr::new(0x2400, 0x3200, 0, 0, 0, 0, 0, 1))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::io;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
     const IP_UNICAST_IF: i32 = 31;
+    const IPV6_UNICAST_IF: i32 = 31;
+    const AF_INET6: u16 = 23;
+
+    #[repr(C)]
+    struct SockAddrIn6 {
+        sin6_family: u16,
+        sin6_port: u16,
+        sin6_flowinfo: u32,
+        sin6_addr: [u8; 16],
+        sin6_scope_id: u32,
+    }
 
     #[link(name = "ws2_32")]
     unsafe extern "system" {
@@ -304,6 +323,7 @@ mod win {
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
         fn GetBestInterface(dw_dest_addr: u32, pdw_best_if_index: *mut u32) -> u32;
+        fn GetBestInterfaceEx(p_dest_addr: *const SockAddrIn6, pdw_best_if_index: *mut u32) -> u32;
     }
 
     pub fn set_unicast_if_v4(sock: u64, if_index: u32) -> io::Result<()> {
@@ -327,11 +347,46 @@ mod win {
         }
     }
 
+    pub fn set_unicast_if_v6(sock: u64, if_index: u32) -> io::Result<()> {
+        // 对 IPv6，Windows 的 IPV6_UNICAST_IF 要求接口索引为主机字节序。
+        let value = if_index;
+        // SAFETY：调用方拥有的有效套接字句柄；optval 指向 4 个活着的字节。
+        let rc = unsafe {
+            setsockopt(
+                sock as usize,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF,
+                &value as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as i32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            // SAFETY：普通的线程局部错误查询。
+            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+        }
+    }
+
     pub fn best_interface_v4(dest: Ipv4Addr) -> Option<u32> {
         let mut index = 0u32;
         // dwDestAddr 是 IPAddr（内存里是网络字节序）。
         // SAFETY：这次调用期间 `index` 是有效的输出指针。
         let rc = unsafe { GetBestInterface(u32::from_ne_bytes(dest.octets()), &mut index) };
+        (rc == 0 && index != 0).then_some(index)
+    }
+
+    pub fn best_interface_v6(dest: Ipv6Addr) -> Option<u32> {
+        let addr = SockAddrIn6 {
+            sin6_family: AF_INET6,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: dest.octets(),
+            sin6_scope_id: 0,
+        };
+        let mut index = 0u32;
+        // SAFETY：`addr` 按 Win32 `SOCKADDR_IN6` 布局有效，`index` 为有效输出指针。
+        let rc = unsafe { GetBestInterfaceEx(&addr, &mut index) };
         (rc == 0 && index != 0).then_some(index)
     }
 }
@@ -363,14 +418,14 @@ mod tests {
 
     #[test]
     fn active_tun_physical_interface_skips_loopback_and_clears_cleanly() {
-        set_active_tun_physical_interfaces(
-            Some(28),
-            #[cfg(target_os = "macos")]
-            Some(29),
-        );
+        set_active_tun_physical_interfaces(Some(28), Some(29));
         assert_eq!(
             active_tun_physical_interface("1.1.1.1:443".parse().unwrap()),
             Some(28)
+        );
+        assert_eq!(
+            active_tun_physical_interface("[2606:4700:4700::1111]:443".parse().unwrap()),
+            Some(29)
         );
         assert_eq!(
             active_tun_physical_interface("127.0.0.1:443".parse().unwrap()),
@@ -383,6 +438,10 @@ mod tests {
         clear_active_tun_physical_interfaces();
         assert_eq!(
             active_tun_physical_interface("1.1.1.1:443".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            active_tun_physical_interface("[2606:4700:4700::1111]:443".parse().unwrap()),
             None
         );
     }

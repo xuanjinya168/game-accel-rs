@@ -92,7 +92,7 @@ enum AsyncEvent {
     },
     SubFetched {
         url: String,
-        result: Result<Vec<NodeProfile>, String>,
+        result: Result<protocol::share::ParsedSubscription, String>,
     },
     /// 探测 macOS 游戏加速的结果。
     #[cfg(target_os = "macos")]
@@ -227,6 +227,8 @@ pub(crate) struct GameAccelApp {
     pub(crate) custom_rules_cell: Arc<client::rules::CustomRulesCell>,
     /// 自定义分流规则编辑弹层的状态。
     pub(crate) custom_rules_modal: Option<views::custom_rules::CustomRulesModalState>,
+    /// 当前会话实际拨了哪个主节点（断开态为 None）。
+    pub(crate) session_primary_node_id: Option<String>,
     /// 当前会话实际拨了哪个国内节点（不在双节点模式，或和主节点相同，则为 None）。
     pub(crate) session_secondary_node_id: Option<String>,
 
@@ -316,6 +318,9 @@ impl GameAccelApp {
         let sync_tx = event_tx.clone();
         let sync_ctx = cc.egui_ctx.clone();
         rt.spawn_blocking(move || {
+            if is_admin {
+                client::tun_mode::recover_stale_windows_tun_routes();
+            }
             let registered = autostart::is_auto_launch_registered();
             let _ = sync_tx.send(AsyncEvent::AutoLaunchSynced(registered));
             sync_ctx.request_repaint();
@@ -327,6 +332,7 @@ impl GameAccelApp {
             route_mode_cell: client::rules::RouteModeCell::new(cfg.route_mode),
             custom_rules_cell,
             custom_rules_modal: None,
+            session_primary_node_id: None,
             session_secondary_node_id: None,
             cfg,
             active_tab: NavTab::Dashboard,

@@ -232,6 +232,55 @@ jobs:
           path: dist/game-accel-server-*-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  build-linux-server-arm64:
+    name: Build Linux aarch64 (Server)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-arm64-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run tests
+        run: cargo test --locked --release -p protocol -p server
+
+      - name: Build and package Linux ARM64 server
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ inputs.version }}"
+          if [[ -z "$VER" && "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ -z "$VER" ]]; then
+            VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          VER="${VER#v}"
+
+          cargo build --locked --release -p server
+          mkdir -p dist/server-arm64-stage
+          cp target/release/server dist/server-arm64-stage/
+          cp scripts/install.sh dist/server-arm64-stage/
+          cp scripts/gacl dist/server-arm64-stage/
+          if [[ -f README.md ]]; then cp README.md dist/server-arm64-stage/; fi
+          chmod +x dist/server-arm64-stage/server dist/server-arm64-stage/install.sh dist/server-arm64-stage/gacl
+          tar -C dist/server-arm64-stage -czf "dist/game-accel-server-v${VER}-linux-aarch64.tar.gz" .
+
+      - name: Upload Linux ARM64 server artifact
+        if: env.IS_RELEASE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-server-arm64
+          path: dist/game-accel-server-*-linux-aarch64.tar.gz
+          if-no-files-found: error
+
   build-macos:
     name: Build macOS arm64 DMG
     runs-on: macos-15
@@ -263,7 +312,7 @@ jobs:
   release:
     name: Publish GitHub Release
     # lint job 是门禁的一部分：fmt / clippy 失败时，tag 不得发布。
-    needs: [lint, lint-windows, build-windows, build-linux-server, build-macos]
+    needs: [lint, lint-windows, build-windows, build-linux-server, build-linux-server-arm64, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

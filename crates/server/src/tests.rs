@@ -528,6 +528,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
     drop(probe_sock);
 
     let srv_state = state.clone();
+    let (_anytls_shutdown_tx, anytls_shutdown_rx) = tokio::sync::watch::channel(false);
     let srv_task = tokio::spawn(async move {
         let _ = anytls::run_anytls_server(AnyTlsServerOptions {
             listen: anytls_addr,
@@ -536,6 +537,7 @@ async fn anytls_server_v2_auth_tcp_uot_fallback_and_kick() {
             panel_route: None,
             fallback_addr: Some(fb_addr),
             masquerade_dir: None,
+            shutdown_rx: anytls_shutdown_rx,
         })
         .await;
     });
@@ -1545,5 +1547,45 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
     srv_conn.close(0u32.into(), b"done");
     client_ep.close(0u32.into(), b"done");
     server_ep.close(0u32.into(), b"done");
+    let _ = std::fs::remove_file(&data_path);
+}
+
+#[tokio::test]
+async fn run_server_graceful_shutdown_flushes_state_cleanly() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let data_path =
+        std::env::temp_dir().join(format!("ga-graceful-shutdown-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&data_path);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let opts = ServerOptions {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        tcp_listen: None,
+        tcp_fallback: None,
+        panel_listen: "none".to_string(),
+        data_file: data_path.clone(),
+        token: Some("graceful-test-token".to_string()),
+        panel_pass: Some("graceful-test-pass".to_string()),
+        public_host: "127.0.0.1".to_string(),
+        sni: "localhost".to_string(),
+        cert: None,
+        key: None,
+        dev_domain: "localhost".to_string(),
+        masquerade_dir: None,
+        brutal_mbps: 0,
+    };
+
+    let srv = tokio::spawn(run_server_with_shutdown(opts, shutdown_rx));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = shutdown_tx.send(true);
+    let res = tokio::time::timeout(Duration::from_secs(5), srv)
+        .await
+        .expect("server must exit promptly on shutdown")
+        .expect("server task should not panic");
+    assert!(res.is_ok(), "graceful shutdown should return Ok: {res:?}");
+    assert!(
+        data_path.exists(),
+        "state file must be persisted on shutdown"
+    );
     let _ = std::fs::remove_file(&data_path);
 }

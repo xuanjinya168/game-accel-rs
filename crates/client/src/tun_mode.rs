@@ -12,7 +12,13 @@ use netstack_smoltcp::StackBuilder;
 use protocol::dedup::DedupWindow;
 use protocol::frame::{TargetAddr, UdpFrame};
 use protocol::unix_now_secs as now_secs;
+#[cfg(any(target_os = "windows", test))]
+use std::net::Ipv6Addr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(any(target_os = "windows", test))]
+use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
 #[cfg(target_os = "windows")]
 use std::process::Command;
 use std::sync::Arc;
@@ -44,6 +50,187 @@ const TUN_GW: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 1);
 const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(10, 0, 88, 255);
 #[cfg(not(target_os = "macos"))]
 const TUN_PREFIX: u8 = 24;
+#[cfg(target_os = "windows")]
+const TUN_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0x0088, 0, 0, 0, 0, 2);
+#[cfg(target_os = "windows")]
+const TUN_IPV6_PREFIX: u8 = 64;
+
+/// Windows TUN 路由崩溃恢复日志：异常强退（如 `taskkill /F`、断电）后，
+/// 下次启动时按记录幂等清理残留的主机防回环路由与半默认路由。
+/// 通过 `(pid, nonce)` 标识会话归属，防止异步收尾的旧 `RouteGuard` 误删新会话的路由与日志。
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct WinTunJournal {
+    #[serde(default)]
+    pid: u32,
+    #[serde(default)]
+    nonce: u64,
+    #[serde(default)]
+    server_v4: Vec<Ipv4Addr>,
+    #[serde(default)]
+    server_v6: Vec<Ipv6Addr>,
+    #[serde(default)]
+    ipv6_routes_installed: bool,
+    #[serde(default)]
+    tun_if_index: u32,
+    #[serde(default)]
+    phys_v6_if_index: Option<u32>,
+}
+
+#[cfg(target_os = "windows")]
+fn next_journal_nonce() -> u64 {
+    static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
+    NEXT_NONCE.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn journal_matches_owner(disk: &WinTunJournal, owner: &WinTunJournal) -> bool {
+    disk.pid == owner.pid && disk.nonce == owner.nonce
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn write_win_tun_journal(path: &Path, journal: &WinTunJournal) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(journal) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn load_win_tun_journal(path: &Path) -> Option<WinTunJournal> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+#[cfg(target_os = "windows")]
+fn win_tun_journal_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    Some(
+        PathBuf::from(base)
+            .join("game-accel")
+            .join("win-tun-journal.json"),
+    )
+}
+
+/// 解析 `netsh interface ipv6 show route` 输出，返回最低跃点数的物理默认 IPv6 网关
+/// `(gateway_str, phys_if_index)`（自动跳过回环与指定 `tun_if_index`）。
+/// 若调用方已通过 `GetBestInterfaceEx` 确定了 `preferred_if_index`，则严格按该网卡匹配，
+/// 确保防回环路由与出站 `IPV6_UNICAST_IF` 绑定落在同一张物理网卡，不被 Hyper-V/WSL/其他 VPN 干扰。
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_ipv6_default_gateway(
+    output: &str,
+    tun_if_index: u32,
+    preferred_if_index: Option<u32>,
+) -> Option<(String, u32)> {
+    let mut best: Option<(u32, String, u32)> = None;
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 || cols[3] != "::/0" {
+            continue;
+        }
+        let Ok(metric) = cols[2].parse::<u32>() else {
+            continue;
+        };
+        let Ok(if_idx) = cols[4].parse::<u32>() else {
+            continue;
+        };
+        if if_idx == 0 || if_idx == 1 || if_idx == tun_if_index {
+            continue;
+        }
+        if let Some(pref) = preferred_if_index
+            && if_idx != pref
+        {
+            continue;
+        }
+        let gw = cols[5];
+        if gw.parse::<Ipv6Addr>().is_err() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(m, _, _)| metric < *m) {
+            best = Some((metric, gw.to_string(), if_idx));
+        }
+    }
+    best.map(|(_, gw, idx)| (gw, idx))
+}
+
+#[cfg(target_os = "windows")]
+fn detect_physical_gateway_v6(
+    tun_if_index: u32,
+    preferred_if_index: Option<u32>,
+) -> Option<(String, u32)> {
+    let out = run_hidden("netsh", &["interface", "ipv6", "show", "route"]).ok()?;
+    parse_windows_ipv6_default_gateway(&out, tun_if_index, preferred_if_index)
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_windows_routes_from_journal(journal: &WinTunJournal) {
+    let tun_gw_str = TUN_GW.to_string();
+    let _ = run_hidden(
+        "route",
+        &["delete", "0.0.0.0", "mask", "128.0.0.0", &tun_gw_str],
+    );
+    let _ = run_hidden(
+        "route",
+        &["delete", "128.0.0.0", "mask", "128.0.0.0", &tun_gw_str],
+    );
+    for v4 in &journal.server_v4 {
+        let ip_str = v4.to_string();
+        let _ = run_hidden("route", &["delete", &ip_str, "mask", "255.255.255.255"]);
+    }
+    if journal.ipv6_routes_installed && journal.tun_if_index != 0 {
+        let tun_if = format!("interface={}", journal.tun_if_index);
+        let _ = run_hidden(
+            "netsh",
+            &["interface", "ipv6", "delete", "route", "::/1", &tun_if],
+        );
+        let _ = run_hidden(
+            "netsh",
+            &["interface", "ipv6", "delete", "route", "8000::/1", &tun_if],
+        );
+    }
+    if let Some(phys_v6) = journal.phys_v6_if_index {
+        let phys_if = format!("interface={phys_v6}");
+        for v6 in &journal.server_v6 {
+            let prefix = format!("{v6}/128");
+            let _ = run_hidden(
+                "netsh",
+                &["interface", "ipv6", "delete", "route", &prefix, &phys_if],
+            );
+        }
+    }
+}
+
+/// 若上次 Windows TUN 会话异常崩溃留下 `win-tun-journal.json`，幂等清理其残留路由并删除日志。
+#[cfg(target_os = "windows")]
+pub fn recover_stale_windows_tun_routes() {
+    let Some(path) = win_tun_journal_path() else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    let Some(journal) = load_win_tun_journal(&path) else {
+        warn!(
+            "Windows TUN 崩溃恢复日志已损坏，移除无效文件: {}",
+            path.display()
+        );
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    info!("检测到上次异常退出的 Windows TUN 路由记录，正在执行恢复清理");
+    cleanup_windows_routes_from_journal(&journal);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn recover_stale_windows_tun_routes() {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TunnelSlot {
@@ -124,23 +311,34 @@ fn detect_physical_gateway() -> Result<Ipv4Addr> {
 }
 
 /// RAII 守卫：把每个节点的服务端 IP 绑到物理网关，并在 TUN 接口上安装
-/// 两条半默认路由（`0.0.0.0/1` 和 `128.0.0.0/1`）。
+/// 半默认路由（IPv4 `0.0.0.0/1`、`128.0.0.0/1`，存在物理 IPv6 时同时安装 `::/1`、`8000::/1`），
+/// 同时把路由写入崩溃恢复日志。
 #[cfg(not(target_os = "macos"))]
 struct RouteGuard {
-    server_v4: Vec<Ipv4Addr>,
+    #[cfg(target_os = "windows")]
+    journal: WinTunJournal,
+    #[cfg(target_os = "windows")]
+    journal_path: Option<PathBuf>,
 }
 
 #[cfg(not(target_os = "macos"))]
 impl RouteGuard {
     #[cfg(target_os = "windows")]
-    fn install(server_ips: &[IpAddr], tun_if_index: u32) -> Result<Self> {
+    fn install(server_ips: &[IpAddr], tun_if_index: u32, phys_if6: Option<u32>) -> Result<Self> {
+        recover_stale_windows_tun_routes();
         let phys_gw = detect_physical_gateway()?;
         let gw_str = phys_gw.to_string();
+        let journal_path = win_tun_journal_path();
+        let mut journal = WinTunJournal {
+            pid: std::process::id(),
+            nonce: next_journal_nonce(),
+            tun_if_index,
+            ..WinTunJournal::default()
+        };
 
-        let mut server_v4: Vec<Ipv4Addr> = Vec::new();
         for ip in server_ips {
             if let IpAddr::V4(v4) = ip {
-                if server_v4.contains(v4) {
+                if journal.server_v4.contains(v4) {
                     continue;
                 }
                 let ip_str = v4.to_string();
@@ -158,7 +356,7 @@ impl RouteGuard {
                     ],
                 )
                 .with_context(|| format!("添加节点直连防回环路由失败 ({ip_str})"))?;
-                server_v4.push(*v4);
+                journal.server_v4.push(*v4);
             }
         }
 
@@ -187,10 +385,132 @@ impl RouteGuard {
             ],
         );
 
-        let guard = Self { server_v4 };
+        // 若宿主存在物理 IPv6 默认出口，同步安装 IPv6 防回环与半默认路由，避免双栈环境 IPv6 泄漏。
+        // 优先严格匹配 `GetBestInterfaceEx` 选出的物理 IPv6 网卡，避免与出站 socket 绑定分叉。
+        let phys_v6_gw = detect_physical_gateway_v6(tun_if_index, phys_if6);
+        if let Some((ref gw_v6, phys_v6_idx)) = phys_v6_gw {
+            journal.phys_v6_if_index = Some(phys_v6_idx);
+            let phys_if_arg = format!("interface={phys_v6_idx}");
+            let nexthop_arg = format!("nexthop={gw_v6}");
+            for ip in server_ips {
+                if let IpAddr::V6(v6) = ip {
+                    if journal.server_v6.contains(v6) {
+                        continue;
+                    }
+                    let prefix = format!("{v6}/128");
+                    let _ = run_hidden(
+                        "netsh",
+                        &[
+                            "interface",
+                            "ipv6",
+                            "delete",
+                            "route",
+                            &prefix,
+                            &phys_if_arg,
+                        ],
+                    );
+                    if let Err(e) = run_hidden(
+                        "netsh",
+                        &[
+                            "interface",
+                            "ipv6",
+                            "add",
+                            "route",
+                            &prefix,
+                            &phys_if_arg,
+                            &nexthop_arg,
+                            "metric=1",
+                            "store=active",
+                        ],
+                    ) {
+                        warn!("添加 IPv6 节点防回环路由失败 ({prefix}): {e:#}");
+                    } else {
+                        journal.server_v6.push(*v6);
+                    }
+                }
+            }
+            if let Err(e) = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv6",
+                    "set",
+                    "dnsservers",
+                    &format!("name={TUN_NAME}"),
+                    "static",
+                    "2606:4700:4700::1111",
+                    "primary",
+                ],
+            ) {
+                warn!("设置 Windows TUN IPv6 DNS 失败（将继续使用 IPv4 DNS）: {e:#}");
+            }
+        }
+
+        if let Some(ref path) = journal_path {
+            write_win_tun_journal(path, &journal);
+        }
+
+        let mut guard = Self {
+            journal,
+            journal_path,
+        };
         if let Err(e) = guard.install_half_default_routes(tun_if_index) {
             drop(guard);
             return Err(e);
+        }
+        if phys_v6_gw.is_some() {
+            let tun_if_arg = format!("interface={tun_if_index}");
+            let v6_lo = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv6",
+                    "add",
+                    "route",
+                    "::/1",
+                    &tun_if_arg,
+                    "metric=5",
+                    "store=active",
+                ],
+            );
+            let v6_hi = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv6",
+                    "add",
+                    "route",
+                    "8000::/1",
+                    &tun_if_arg,
+                    "metric=5",
+                    "store=active",
+                ],
+            );
+            if v6_lo.is_ok() && v6_hi.is_ok() {
+                guard.journal.ipv6_routes_installed = true;
+                if let Some(ref path) = guard.journal_path {
+                    write_win_tun_journal(path, &guard.journal);
+                }
+                info!("Windows TUN IPv6 半默认路由已启用（防 IPv6 泄漏）");
+            } else {
+                // 半装失败时撤回，不阻塞 IPv4 主隧道
+                let _ = run_hidden(
+                    "netsh",
+                    &["interface", "ipv6", "delete", "route", "::/1", &tun_if_arg],
+                );
+                let _ = run_hidden(
+                    "netsh",
+                    &[
+                        "interface",
+                        "ipv6",
+                        "delete",
+                        "route",
+                        "8000::/1",
+                        &tun_if_arg,
+                    ],
+                );
+                warn!("安装 Windows TUN IPv6 半默认路由失败，已降级为仅 IPv4 接管");
+            }
         }
 
         Ok(guard)
@@ -236,10 +556,8 @@ impl RouteGuard {
     }
 
     #[cfg(not(target_os = "windows"))]
-    fn install(_server_ips: &[IpAddr], _tun_if_index: u32) -> Result<Self> {
-        Ok(Self {
-            server_v4: Vec::new(),
-        })
+    fn install(_server_ips: &[IpAddr], _tun_if_index: u32, _phys_if6: Option<u32>) -> Result<Self> {
+        Ok(Self {})
     }
 }
 
@@ -248,18 +566,18 @@ impl Drop for RouteGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            let tun_gw_str = TUN_GW.to_string();
-            let _ = run_hidden(
-                "route",
-                &["delete", "0.0.0.0", "mask", "128.0.0.0", &tun_gw_str],
-            );
-            let _ = run_hidden(
-                "route",
-                &["delete", "128.0.0.0", "mask", "128.0.0.0", &tun_gw_str],
-            );
-            for v4 in &self.server_v4 {
-                let ip_str = v4.to_string();
-                let _ = run_hidden("route", &["delete", &ip_str, "mask", "255.255.255.255"]);
+            // 若磁盘上的日志已归属更新的会话（重连交接重叠），不得误删新会话的路由与日志。
+            if let Some(ref path) = self.journal_path {
+                if let Some(disk) = load_win_tun_journal(path)
+                    && !journal_matches_owner(&disk, &self.journal)
+                {
+                    debug!("检测到更新的 Windows TUN 会话日志，跳过旧 RouteGuard 路由清理");
+                    return;
+                }
+                cleanup_windows_routes_from_journal(&self.journal);
+                let _ = std::fs::remove_file(path);
+            } else {
+                cleanup_windows_routes_from_journal(&self.journal);
             }
         }
     }
@@ -347,10 +665,7 @@ fn get_or_create_direct_udp_session(
         direct_map.remove_if(&direct_key, |_, v| Arc::ptr_eq(v, &existing));
     }
 
-    #[cfg(target_os = "macos")]
     let socket = router_udp.dialer.bind_udp_for(actual_dst);
-    #[cfg(not(target_os = "macos"))]
-    let socket = router_udp.dialer.bind_udp_v4();
     let sock = match socket {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -455,7 +770,6 @@ struct DialerIfGuard(Arc<Router>);
 impl Drop for DialerIfGuard {
     fn drop(&mut self) {
         self.0.dialer.set_interface(None);
-        #[cfg(target_os = "macos")]
         self.0.dialer.set_ipv6_interface(None);
         crate::direct::clear_active_tun_physical_interfaces();
     }
@@ -477,7 +791,12 @@ fn build_tun_device_sync(tun_mtu: u16) -> std::io::Result<tun_rs::AsyncDevice> {
 
     #[cfg(target_os = "windows")]
     {
-        builder = builder.mtu_v4(tun_mtu);
+        // RFC 8200 要求 IPv6 最小 MTU 为 1280；注意当前 `tun_pkt` 的 IPv6 UDP 路径不做分片/重组
+        //（与 macOS TUN 一致），单包超过 ~1232 字节的 IPv6 UDP 属于已知限制。
+        builder = builder
+            .ipv6(TUN_IPV6, TUN_IPV6_PREFIX)
+            .mtu_v4(tun_mtu)
+            .mtu_v6(tun_mtu.max(1280));
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
@@ -593,6 +912,8 @@ pub(crate) async fn run_tun_mode(
     let if_index = dev.if_index().context("获取 TUN 网卡索引失败")?;
     #[cfg(not(target_os = "macos"))]
     let phys_if = crate::direct::detect_physical_interface_v4().filter(|&idx| idx != if_index);
+    #[cfg(not(target_os = "macos"))]
+    let phys_if6 = crate::direct::detect_physical_interface_v6().filter(|&idx| idx != if_index);
     #[cfg(target_os = "macos")]
     let (dev, tun_mtu, phys_if, phys_if6, tun_name) = {
         use std::os::fd::IntoRawFd;
@@ -607,7 +928,6 @@ pub(crate) async fn run_tun_mode(
             ipv6_index = ?prepared.ipv6,
             "macOS TUN：已接管网络助手提供的 utun 设备"
         );
-        router.dialer.set_ipv6_interface(prepared.ipv6);
         (
             dev,
             tun_mtu,
@@ -617,16 +937,13 @@ pub(crate) async fn run_tun_mode(
         )
     };
     router.dialer.set_interface(phys_if);
-    crate::direct::set_active_tun_physical_interfaces(
-        phys_if,
-        #[cfg(target_os = "macos")]
-        phys_if6,
-    );
+    router.dialer.set_ipv6_interface(phys_if6);
+    crate::direct::set_active_tun_physical_interfaces(phys_if, phys_if6);
     let _dialer_guard = DialerIfGuard(router.clone());
 
     #[cfg(not(target_os = "macos"))]
     let route_guard =
-        tokio::task::spawn_blocking(move || RouteGuard::install(&server_ips, if_index))
+        tokio::task::spawn_blocking(move || RouteGuard::install(&server_ips, if_index, phys_if6))
             .await
             .context("安装 TUN 路由任务异常中止")??;
     #[cfg(not(target_os = "macos"))]
@@ -807,7 +1124,7 @@ pub(crate) async fn run_tun_mode(
 
             // DNS：国内名字直连阿里 DNS；境外查询走主隧道。其余问路由器要出口分桶。
             let (route, direct_target): (Route, Option<(SocketAddr, Option<SocketAddr>)>) =
-                if remote_dst.port() == 53 && (cfg!(target_os = "macos") || remote_dst.is_ipv4()) {
+                if remote_dst.port() == 53 {
                     match router_udp.decide_dns_query(&payload) {
                         DnsRoute::Domestic => {
                             (Route::Direct, Some((DOMESTIC_DNS, Some(remote_dst))))
@@ -815,14 +1132,12 @@ pub(crate) async fn run_tun_mode(
                         DnsRoute::Direct => (Route::Direct, Some((remote_dst, None))),
                         DnsRoute::Proxy => (Route::Primary, None),
                     }
-                } else if cfg!(target_os = "macos") || remote_dst.is_ipv4() {
+                } else {
                     let route = router_udp.decide_ip_sync(remote_dst.ip());
                     let direct = (route == Route::Direct
                         || tunnels_udp.for_route_live_udp(route).is_none())
                     .then_some((remote_dst, None));
                     (route, direct)
-                } else {
-                    (Route::Primary, None)
                 };
             if let Some((actual_dst, spoof_reply_src)) = direct_target {
                 let Some(d_session) = get_or_create_direct_udp_session(
@@ -1107,13 +1422,10 @@ async fn handle_tun_tcp(
     stats: Arc<ClientStats>,
     router: Arc<Router>,
 ) -> Result<()> {
-    let dst = *stream.remote_addr();
-    #[cfg(target_os = "macos")]
-    let mut dst = dst;
+    let mut dst = *stream.remote_addr();
     let is_panel_ip = dst.ip() == IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
 
     let mut first_chunk: Vec<u8> = Vec::new();
-    #[cfg(target_os = "macos")]
     let dns_route = if dst.port() == 53 {
         // DNS over TCP 以两字节长度开头，后面才是查询。
         // 拼接时保留这个帧，包括长度前缀。
@@ -1138,8 +1450,6 @@ async fn handle_tun_tcp(
     } else {
         None
     };
-    #[cfg(not(target_os = "macos"))]
-    let dns_route = None;
     let route = if let Some(route) = dns_route {
         route
     } else if is_panel_ip {
@@ -1211,6 +1521,63 @@ mod tests {
         assert!(!is_retryable_wintun_create_error(
             &std::io::Error::from_raw_os_error(126)
         ));
+    }
+
+    #[test]
+    fn parse_windows_ipv6_default_gateway_picks_lowest_metric_non_tun() {
+        let sample = "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    5    ::/0                       99  fe80::1
+No       Manual    256  ::/0                       28  fe80::de65:55ff:fe59:a100
+No       Manual    100  ::/0                       12  fe80::abcd:1234
+No       System    256  ::1/128                     1  Loopback Pseudo-Interface 1
+";
+        assert_eq!(
+            parse_windows_ipv6_default_gateway(sample, 99, None),
+            Some(("fe80::abcd:1234".to_string(), 12))
+        );
+        // 指定首选物理接口时，严格按该接口匹配（避免选到 Hyper-V / 其他网卡）
+        assert_eq!(
+            parse_windows_ipv6_default_gateway(sample, 99, Some(28)),
+            Some(("fe80::de65:55ff:fe59:a100".to_string(), 28))
+        );
+        assert_eq!(
+            parse_windows_ipv6_default_gateway(sample, 99, Some(77)),
+            None
+        );
+        assert_eq!(
+            parse_windows_ipv6_default_gateway("No Manual 256 ::1/128 1 lo", 99, None),
+            None
+        );
+    }
+
+    #[test]
+    fn win_tun_journal_roundtrips_to_disk() {
+        let path = std::env::temp_dir().join(format!(
+            "ga-win-tun-journal-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let j = WinTunJournal {
+            pid: 1234,
+            nonce: 7,
+            server_v4: vec![Ipv4Addr::new(203, 0, 113, 10)],
+            server_v6: vec![Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)],
+            ipv6_routes_installed: true,
+            tun_if_index: 42,
+            phys_v6_if_index: Some(28),
+        };
+        write_win_tun_journal(&path, &j);
+        let loaded = load_win_tun_journal(&path).unwrap();
+        assert_eq!(loaded, j);
+        assert!(journal_matches_owner(&loaded, &j));
+        let newer = WinTunJournal {
+            nonce: 8,
+            ..j.clone()
+        };
+        assert!(!journal_matches_owner(&loaded, &newer));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
