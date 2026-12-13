@@ -73,10 +73,14 @@ impl GameAccelApp {
     /// 尝试预算用完就放弃。
     fn on_tunnel_lost(&mut self, reason: &str) {
         let now = Instant::now();
-        if self.reconnect.dropped(now).is_some() {
+        if let Some(delay) = self.reconnect.dropped(now) {
             let attempt = self.reconnect.attempt();
-            let secs = self.reconnect.countdown(now);
-            self.push_log(format!("{reason}，{secs} 秒后自动重连（第 {attempt} 次）"));
+            let wait = if delay.as_secs() == 0 {
+                format!("{} 毫秒", delay.as_millis())
+            } else {
+                format!("{} 秒", delay.as_secs())
+            };
+            self.push_log(format!("{reason}，{wait}后自动重连（第 {attempt} 次）"));
             // 保持系统代理开着：下一次尝试会把本地监听恢复回来。
             self.state = ConnState::Connecting;
             self.telemetry.clear_instant_rates();
@@ -456,16 +460,19 @@ impl GameAccelApp {
         if self.state == ConnState::Connecting && self.stats.connected.load(Ordering::Relaxed) {
             self.state = ConnState::Connected;
             self.last_error = None;
-            self.reconnect.connected(Instant::now());
+            if let Some((attempts, elapsed)) = self.reconnect.connected(Instant::now()) {
+                self.show_toast("自动重连成功");
+                self.push_log(format!(
+                    "自动重连成功，共尝试 {attempts} 次，耗时 {} 毫秒",
+                    elapsed.as_millis()
+                ));
+            }
             // 这次连接里 `acquire` 可能安装或升级了游戏加速；
             // 让缓存的 `Ready` 探测失效，设置页被看到时再查一次，
             // 但不打扰正在进行的探测（`Pending`）或授权（`Busy`）。
             #[cfg(target_os = "macos")]
             if matches!(self.resident_service, crate::ResidentServiceUi::Ready(_)) {
                 self.resident_service = crate::ResidentServiceUi::Unknown;
-            }
-            if self.reconnect.in_progress() {
-                self.show_toast("自动重连成功");
             }
         }
 

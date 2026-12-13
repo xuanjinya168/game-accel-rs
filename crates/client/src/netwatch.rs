@@ -1,7 +1,7 @@
 //! 主动的网络变化检测。
 //! Wi-Fi 或以太网切换、DHCP 重新分配地址、从休眠唤醒，都会悄悄把现有隧道黑洞掉
 //! （TCP AnyTLS 会话死掉，TUN 的 `/32` 服务端路由指向过期网关，QUIC 则等到空闲超时）。
-//! 与其等那个超时，不如用便宜的 2 秒轮询盯着「操作系统访问这个节点会用的源地址」，
+//! 与其等那个超时，不如用便宜的 1 秒轮询盯着「操作系统访问这个节点会用的源地址」，
 //! 再加墙钟和单调时钟的间隙，发现变化就立刻拆掉会话，让调用方马上重连。
 //! 探测是一只已连接但不用来发数据的 UDP 套接字（`connect()` 只做路由查找，不发包）。
 //! TUN 开着时节点 IP 被 `/32` 路由绑到物理网关，所以答案仍然反映物理网卡，而不是 TUN 适配器。
@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime};
 
 /// 监视器采样路由指纹的间隔。
-pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
+pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// 两次采样的间隔比 `POLL_INTERVAL` 长这么多，说明机器休眠了（或进程被冻住）：
 /// 这时每条隧道套接字都已经过期。
 const RESUME_GAP: Duration = Duration::from_secs(15);
@@ -129,9 +129,8 @@ impl NetChangeDetector {
 }
 
 /// 一直轮询，直到通往 `dest` 的路由变化，或机器从休眠恢复。
-pub(crate) async fn wait_for_change(dest: SocketAddr) -> NetChange {
-    let mut det =
-        NetChangeDetector::new(route_fingerprint(dest), SystemTime::now(), Instant::now());
+pub(crate) async fn wait_for_change(dest: SocketAddr, baseline: Option<IpAddr>) -> NetChange {
+    let mut det = NetChangeDetector::new(baseline, SystemTime::now(), Instant::now());
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
@@ -144,12 +143,49 @@ pub(crate) async fn wait_for_change(dest: SocketAddr) -> NetChange {
     }
 }
 
+/// CLI 退避时只有确认路由恢复或唤醒才提前重试，断网本身不触发拨号。
+pub async fn wait_for_usable_route_change() {
+    let mut detector = NetChangeDetector::new(
+        default_route_fingerprint(),
+        SystemTime::now(),
+        Instant::now(),
+    );
+    loop {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let fp = default_route_fingerprint();
+        if detector
+            .observe(fp, SystemTime::now(), Instant::now())
+            .is_some()
+            && fp.is_some()
+        {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ip(s: &str) -> Option<IpAddr> {
         Some(s.parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn route_changed_before_watcher_started() {
+        let change = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_change("127.0.0.1:9".parse().unwrap(), ip("192.0.2.1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            change,
+            NetChange::AddressChanged {
+                from: ip("192.0.2.1"),
+                to: ip("127.0.0.1")
+            }
+        );
     }
 
     #[test]

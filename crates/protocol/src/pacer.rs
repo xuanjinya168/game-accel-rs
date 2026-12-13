@@ -9,6 +9,11 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
+/// TUN、SOCKS5 和下行应答共用。DNS 和 HTTPS/QUIC 小包不触发游戏双发。
+pub fn game_packet_eligible(port: u16, len: usize) -> bool {
+    len < 200 && !matches!(port, 53 | 443)
+}
+
 const LOSS_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const ADAPTIVE_HOLD_DURATION: Duration = Duration::from_secs(15);
 const MIN_LOST_PACKETS_TO_TRIGGER: u64 = 2;
@@ -236,7 +241,7 @@ impl UdpDupPacer {
                         if conn.close_reason().is_some() {
                             break;
                         }
-                        if heap.len() < PACER_QUEUE_CAP {
+                        if dup_flag.load(Ordering::Relaxed) && heap.len() < PACER_QUEUE_CAP {
                             order_seq = order_seq.wrapping_add(1);
                             heap.push(Reverse(ScheduledDup { due, seq: order_seq, pkt }));
                         }
@@ -287,6 +292,27 @@ impl UdpDupPacer {
         self.loss_bps.load(Ordering::Relaxed)
     }
 
+    /// 干净链路和非游戏流直接转移所有权，只有确实需要双发时才增加引用。
+    pub fn send(&self, conn: &Connection, pkt: Bytes, eligible: bool) -> DatagramSendOutcome {
+        self.send_using(pkt, eligible, |pkt| send_datagram_outcome(conn, pkt))
+    }
+
+    fn send_using(
+        &self,
+        pkt: Bytes,
+        eligible: bool,
+        send: impl FnOnce(Bytes) -> DatagramSendOutcome,
+    ) -> DatagramSendOutcome {
+        if !eligible || !self.is_dup_active() {
+            return send(pkt);
+        }
+        let outcome = send(pkt.clone());
+        if outcome == DatagramSendOutcome::Accepted {
+            self.schedule_dup(pkt);
+        }
+        outcome
+    }
+
     /// 只有 QUIC 路径丢包已经打开自适应双发时，才调度一份零拷贝的 `Bytes` 副本。
     /// 干净路径上只做一次 relaxed 原子读，然后立刻返回。
     pub fn schedule_dup(&self, pkt: Bytes) {
@@ -317,7 +343,20 @@ pub enum DatagramSendOutcome {
 }
 
 pub fn send_datagram_outcome(conn: &Connection, pkt: Bytes) -> DatagramSendOutcome {
-    match conn.send_datagram(pkt) {
+    classify_send(conn, conn.send_datagram(pkt))
+}
+
+/// 仅用于独立的批量流接收任务，不能在共享转发循环中等待。
+/// 队列满时给 QUIC 一次短暂的排空机会，避免下载包挤掉已排队的游戏应答。
+pub async fn send_bulk_datagram(conn: &Connection, pkt: Bytes) -> DatagramSendOutcome {
+    match tokio::time::timeout(Duration::from_millis(5), conn.send_datagram_wait(pkt)).await {
+        Ok(result) => classify_send(conn, result),
+        Err(_) => DatagramSendOutcome::Dropped,
+    }
+}
+
+fn classify_send(conn: &Connection, result: Result<(), SendDatagramError>) -> DatagramSendOutcome {
+    match result {
         Ok(()) => DatagramSendOutcome::Accepted,
         Err(SendDatagramError::ConnectionLost(_)) => DatagramSendOutcome::Closed,
         Err(SendDatagramError::TooLarge) => {
@@ -352,6 +391,41 @@ pub fn send_datagram_outcome(conn: &Connection, pkt: Bytes) -> DatagramSendOutco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_dup_excludes_dns_quic_and_large_packets() {
+        assert!(game_packet_eligible(3074, 199));
+        assert!(!game_packet_eligible(3074, 200));
+        assert!(!game_packet_eligible(53, 64));
+        assert!(!game_packet_eligible(443, 64));
+    }
+
+    #[test]
+    fn only_accepted_game_packets_on_lossy_paths_get_copies() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let pacer = UdpDupPacer {
+            tx,
+            dup_active: Arc::new(AtomicBool::new(false)),
+            loss_bps: Arc::new(AtomicU32::new(0)),
+            jitter_seq: Arc::new(AtomicU64::new(0)),
+        };
+        for (loss, game) in [(false, true), (true, false)] {
+            pacer.dup_active.store(loss, Ordering::Relaxed);
+            pacer.send_using(Bytes::from(vec![7; 80]), game, |pkt| {
+                assert!(pkt.is_unique());
+                DatagramSendOutcome::Accepted
+            });
+        }
+        for outcome in [DatagramSendOutcome::Dropped, DatagramSendOutcome::Closed] {
+            pacer.send_using(Bytes::from_static(b"failed"), true, |_| outcome);
+        }
+        assert!(rx.try_recv().is_err());
+        pacer.send_using(Bytes::from_static(b"game"), true, |_| {
+            DatagramSendOutcome::Accepted
+        });
+        assert_eq!(rx.try_recv().unwrap().1.as_ref(), b"game");
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn adaptive_policy_stays_off_on_clean_and_isolated_loss() {

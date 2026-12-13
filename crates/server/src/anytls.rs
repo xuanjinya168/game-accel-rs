@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use protocol::anytls::{
     CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
     CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING_SCHEME, CMD_WASTE, MAX_PSH_PAYLOAD,
-    PROTOCOL_VERSION, PaddingFactory, UotRequest, decode_string_map, encode_frame,
+    PROTOCOL_VERSION, PaddingFactory, UotRequest, append_frame, decode_string_map, encode_frame,
     encode_string_map, encode_uot_packet, is_uot_v1_target, is_uot_v2_target, read_frame,
     read_uot_packet,
 };
@@ -28,7 +28,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -438,7 +438,37 @@ enum ServerWriteCmd {
         stream_id: u32,
         data: Bytes,
     },
-    Close,
+}
+
+/// 只在两端都停止传输时回收会话。计时器到期才检查最近的进展，避免每帧重设计时器。
+struct SessionActivity {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+
+impl SessionActivity {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn mark(&self) {
+        self.last_ms
+            .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    async fn wait_idle(&self, idle: Duration) {
+        loop {
+            let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+            let quiet = self.start.elapsed().saturating_sub(last);
+            if quiet >= idle {
+                return;
+            }
+            tokio::time::sleep(idle - quiet).await;
+        }
+    }
 }
 
 async fn run_anytls_session(
@@ -453,44 +483,36 @@ async fn run_anytls_session(
 
     let (write_tx, mut write_rx) = mpsc::channel::<ServerWriteCmd>(SERVER_TX_QUEUE);
     let session_closed = Arc::new(AtomicBool::new(false));
-    let writer_closed = session_closed.clone();
-    let writer_task = tokio::spawn(async move {
+    let activity = SessionActivity::new();
+    let writer = async {
         let mut batch = Vec::with_capacity(SERVER_WRITE_BATCH_BYTES);
-        let append_cmd = |out: &mut Vec<u8>, cmd: ServerWriteCmd| -> bool {
-            match cmd {
-                ServerWriteCmd::Frame {
-                    cmd,
-                    stream_id,
-                    data,
-                } => {
-                    if let Ok(wire) = encode_frame(cmd, stream_id, &data) {
-                        out.extend_from_slice(&wire);
-                    }
-                    false
+        let append_cmd = |out: &mut Vec<u8>, cmd: ServerWriteCmd| match cmd {
+            ServerWriteCmd::Frame {
+                cmd,
+                stream_id,
+                data,
+            } => {
+                if let Err(error) = append_frame(out, cmd, stream_id, &data) {
+                    warn!(%error, "AnyTLS 控制帧编码失败");
                 }
-                ServerWriteCmd::Data { stream_id, data } => {
-                    for chunk in data.chunks(MAX_PSH_PAYLOAD) {
-                        if let Ok(wire) = encode_frame(CMD_PSH, stream_id, chunk) {
-                            out.extend_from_slice(&wire);
-                        }
+            }
+            ServerWriteCmd::Data { stream_id, data } => {
+                for chunk in data.chunks(MAX_PSH_PAYLOAD) {
+                    if let Err(error) = append_frame(out, CMD_PSH, stream_id, chunk) {
+                        warn!(%error, "AnyTLS 数据帧编码失败");
                     }
-                    false
                 }
-                ServerWriteCmd::Close => true,
             }
         };
 
         while let Some(first_cmd) = write_rx.recv().await {
             batch.clear();
-            let mut should_close = append_cmd(&mut batch, first_cmd);
+            append_cmd(&mut batch, first_cmd);
             let mut count = 1usize;
-            while !should_close
-                && batch.len() < SERVER_WRITE_BATCH_BYTES
-                && count < SERVER_WRITE_BATCH_MAX_CMDS
-            {
+            while batch.len() < SERVER_WRITE_BATCH_BYTES && count < SERVER_WRITE_BATCH_MAX_CMDS {
                 match write_rx.try_recv() {
                     Ok(next) => {
-                        should_close = append_cmd(&mut batch, next);
+                        append_cmd(&mut batch, next);
                         count += 1;
                     }
                     Err(_) => break,
@@ -502,43 +524,62 @@ async fn run_anytls_session(
             {
                 break;
             }
-            if should_close {
-                let _ = tls_write.shutdown().await;
-                break;
+            if !batch.is_empty() {
+                activity.mark();
             }
         }
-        writer_closed.store(true, Ordering::Release);
-    });
+    };
 
     let streams: StreamMap = Arc::new(DashMap::new());
+    let read = receive_session_frames(
+        &mut reader,
+        &write_tx,
+        &streams,
+        &session_closed,
+        &ctx,
+        &padding,
+        &activity,
+    );
+    // 即便某个 TCP 消费者阻塞了分发，写端退出和主动断开仍必须立即生效。
+    tokio::select! {
+        biased;
+        _ = kick_rx.wait_for(|kicked| *kicked) => info!("AnyTLS session kicked for link '{}'", ctx.link_name),
+        _ = writer => debug!("AnyTLS writer ended"),
+        _ = activity.wait_idle(SESSION_IDLE_TIMEOUT) => debug!("AnyTLS session idle timeout"),
+        _ = read => {}
+    }
+    session_closed.store(true, Ordering::Release);
+    streams.clear();
+    Ok(())
+}
+
+async fn receive_session_frames(
+    reader: &mut (impl AsyncRead + Unpin),
+    write_tx: &mpsc::Sender<ServerWriteCmd>,
+    streams: &StreamMap,
+    session_closed: &Arc<AtomicBool>,
+    ctx: &Arc<StreamContext>,
+    padding: &PaddingFactory,
+    activity: &SessionActivity,
+) {
     let peer_version = Arc::new(AtomicU8::new(1));
     let mut received_settings = false;
+    let mut tasks = tokio::task::JoinSet::new();
 
     loop {
-        if *kick_rx.borrow() || session_closed.load(Ordering::Acquire) {
-            break;
-        }
-        let next_frame = tokio::select! {
-            biased;
-            _ = kick_rx.changed() => {
-                info!("AnyTLS session kicked for link '{}'", ctx.link_name);
-                break;
-            }
-            res = tokio::time::timeout(SESSION_IDLE_TIMEOUT, read_frame(&mut reader)) => res,
-        };
-
-        let (hdr, payload) = match next_frame {
-            Ok(Ok(f)) => f,
-            Ok(Err(e)) => {
+        let (hdr, payload) = match read_frame(reader).await {
+            Ok(frame) => frame,
+            Err(e) => {
                 debug!("AnyTLS session read ended: {e}");
                 break;
             }
-            Err(_) => {
-                debug!("AnyTLS session idle timeout");
-                break;
-            }
         };
-
+        activity.mark();
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                warn!("AnyTLS stream task failed: {error}");
+            }
+        }
         match hdr.cmd {
             CMD_SETTINGS => {
                 received_settings = true;
@@ -590,7 +631,7 @@ async fn run_anytls_session(
                 let s_closed = session_closed.clone();
                 let s_ctx = ctx.clone();
                 let s_ver = peer_version.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     if let Err(e) = handle_anytls_stream(
                         sid, s_rx, s_write_tx, s_streams, s_closed, s_ver, s_ctx, datagram,
                     )
@@ -603,8 +644,8 @@ async fn run_anytls_session(
             CMD_PSH => {
                 if !payload.is_empty() {
                     dispatch_psh(
-                        &streams,
-                        &write_tx,
+                        streams,
+                        write_tx,
                         hdr.stream_id,
                         payload,
                         SLOW_UOT_STREAM_TIMEOUT,
@@ -629,12 +670,6 @@ async fn run_anytls_session(
             _ => {}
         }
     }
-
-    session_closed.store(true, Ordering::Release);
-    streams.clear();
-    let _ = write_tx.try_send(ServerWriteCmd::Close);
-    writer_task.abort();
-    Ok(())
 }
 
 struct ServerStreamGuard {
@@ -919,7 +954,7 @@ async fn handle_anytls_stream(
 async fn handle_anytls_uot_stream(
     stream_id: u32,
     is_v2: bool,
-    mut send: AnyTlsServerSend,
+    send: AnyTlsServerSend,
     mut recv: AnyTlsServerRecv,
     write_tx: &mpsc::Sender<ServerWriteCmd>,
     peer_version: &AtomicU8,
@@ -945,15 +980,13 @@ async fn handle_anytls_uot_stream(
             return Err(e.into());
         }
     };
-    let udp_sock = Arc::new(UdpSocket::from_std(std_sock)?);
+    let udp_sock = UdpSocket::from_std(std_sock)?;
     send_synack(write_tx, peer_version, stream_id, None).await;
 
     let is_connect = req.is_connect;
     let fixed_dst = req.destination;
 
-    let rx_sock = udp_sock.clone();
-    let rx_counters = ctx.counters.clone();
-    let mut rx_task = tokio::spawn(async move {
+    let download = async {
         let mut buf = vec![0u8; 65535];
         let mut err_tracker = protocol::udp::RecvErrorTracker::new();
         loop {
@@ -970,7 +1003,7 @@ async fn handle_anytls_uot_stream(
                 }
             }
 
-            let (n, peer) = match rx_sock.recv_from(&mut buf).await {
+            let (n, peer) = match udp_sock.recv_from(&mut buf).await {
                 Ok(v) => {
                     err_tracker.on_ok();
                     v
@@ -987,82 +1020,90 @@ async fn handle_anytls_uot_stream(
                 },
             };
             let src = SocketAddr::new(peer.ip().to_canonical(), peer.port());
-            rx_counters.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            ctx.counters.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
             let Ok(encoded) = encode_uot_packet(is_connect, &TargetAddr::Ip(src), &buf[..n]) else {
                 continue;
             };
-            if send.write_all(&encoded).await.is_err() {
+            let Ok(permit) = write_tx.reserve().await else {
+                break;
+            };
+            if send.guard.session_closed.load(Ordering::Acquire)
+                || !send.guard.streams.contains_key(&stream_id)
+            {
                 break;
             }
+            permit.send(ServerWriteCmd::Data {
+                stream_id,
+                data: encoded,
+            });
         }
         // 立刻注销这条逻辑流并发出 `cmdFIN`，让客户端停止往半死的 UoT 流里发送，
         // 下一个包再开一条新的。
         send.guard.close_stream();
-    });
+    };
 
-    let mut rx_finished = false;
-    let mut seen_targets: HashSet<String> = HashSet::new();
-    loop {
-        let pkt = tokio::select! {
-            biased;
-            _ = &mut rx_task => {
-                rx_finished = true;
-                break;
-            }
-            res = read_uot_packet(&mut recv, is_connect, &fixed_dst) => res,
-        };
-        let Ok((dst, payload)) = pkt else {
-            break;
-        };
-        let (target_sock, host_str) = match &dst {
-            TargetAddr::Ip(addr) => (*addr, addr.ip().to_string()),
-            TargetAddr::Domain(host, port) => match dns::resolve(host, *port).await {
-                Ok(addrs) => {
-                    let Some(addr) = addrs.into_iter().find(|a| dual_stack || a.is_ipv4()) else {
+    let upload = async {
+        let mut seen_targets = HashSet::new();
+        while let Ok((dst, payload)) = read_uot_packet(&mut recv, is_connect, &fixed_dst).await {
+            let target_sock = match &dst {
+                TargetAddr::Ip(addr) => *addr,
+                TargetAddr::Domain(host, port) => match dns::resolve(host, *port).await {
+                    Ok(addrs) => {
+                        let Some(addr) = addrs.into_iter().find(|a| dual_stack || a.is_ipv4())
+                        else {
+                            continue;
+                        };
+                        addr
+                    }
+                    Err(e) => {
+                        debug!("AnyTLS UoT dns resolve {host}:{port} failed: {e}");
                         continue;
+                    }
+                },
+            };
+            let send_addr = match target_sock {
+                SocketAddr::V4(v4) if dual_stack => {
+                    SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+                }
+                other => other,
+            };
+            // 不阻塞：套接字缓冲满了就丢掉这个数据报，而不是堵住这条流
+            // （再通过它满的队列堵住共享会话读端）。
+            if let protocol::udp::TrySend::Sent(sent) =
+                protocol::udp::try_send_to(&udp_sock, &payload, send_addr)
+            {
+                ctx.counters
+                    .tx_bytes
+                    .fetch_add(sent as u64, Ordering::Relaxed);
+                if ctx.state.is_access_log_enabled()
+                    && seen_targets.len() < 64
+                    && !seen_targets.contains(&dst)
+                {
+                    let target_str = dst.to_host_port();
+                    let host_str = match &dst {
+                        TargetAddr::Ip(addr) => addr.ip().to_string(),
+                        TargetAddr::Domain(host, _) => host.clone(),
                     };
-                    (addr, host.clone())
+                    seen_targets.insert(dst);
+                    ctx.state.record_access(AccessLogRecord {
+                        link_id: ctx.link_id.clone(),
+                        link_name: ctx.link_name.clone(),
+                        client_ip: ctx.client_ip.clone(),
+                        proto: "UDP".to_string(),
+                        root_domain: extract_root_domain(&host_str),
+                        target: target_str,
+                        tx_bytes: sent as u64,
+                        rx_bytes: 0,
+                        duration_ms: 0,
+                        outcome: AccessOutcome::Ok,
+                    });
                 }
-                Err(e) => {
-                    debug!("AnyTLS UoT dns resolve {host}:{port} failed: {e}");
-                    continue;
-                }
-            },
-        };
-        let send_addr = match target_sock {
-            SocketAddr::V4(v4) if dual_stack => {
-                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
-            }
-            other => other,
-        };
-        // 不阻塞：套接字缓冲满了就丢掉这个数据报，而不是堵住这条流
-        // （再通过它满的队列堵住共享会话读端）。
-        if let protocol::udp::TrySend::Sent(sent) =
-            protocol::udp::try_send_to(&udp_sock, &payload, send_addr)
-        {
-            ctx.counters
-                .tx_bytes
-                .fetch_add(sent as u64, Ordering::Relaxed);
-            let target_str = dst.to_host_port();
-            if seen_targets.len() < 64 && seen_targets.insert(target_str.clone()) {
-                ctx.state.record_access(AccessLogRecord {
-                    link_id: ctx.link_id.clone(),
-                    link_name: ctx.link_name.clone(),
-                    client_ip: ctx.client_ip.clone(),
-                    proto: "UDP".to_string(),
-                    root_domain: extract_root_domain(&host_str),
-                    target: target_str,
-                    tx_bytes: sent as u64,
-                    rx_bytes: 0,
-                    duration_ms: 0,
-                    outcome: AccessOutcome::Ok,
-                });
             }
         }
-    }
-
-    if !rx_finished {
-        rx_task.abort();
+    };
+    tokio::select! {
+        _ = download => {}
+        _ = upload => {}
     }
     Ok(())
 }
@@ -1070,6 +1111,27 @@ async fn handle_anytls_uot_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn outbound_progress_extends_session_idle_deadline() {
+        let activity = SessionActivity::new();
+        let idle = Duration::from_millis(160);
+        let deadline = activity.wait_idle(idle);
+        tokio::pin!(deadline);
+        for _ in 0..4 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), &mut deadline)
+                    .await
+                    .is_err()
+            );
+            activity.mark();
+        }
+        let last = Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), deadline)
+            .await
+            .unwrap();
+        assert!(last.elapsed() >= Duration::from_millis(145));
+    }
 
     fn slot(cap: usize, datagram: bool) -> (ServerStreamSlot, mpsc::Receiver<Bytes>) {
         let (tx, rx) = mpsc::channel(cap);

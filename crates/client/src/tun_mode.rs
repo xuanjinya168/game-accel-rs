@@ -606,14 +606,6 @@ impl Drop for TunUdpSession {
     }
 }
 
-struct RxAliveGuard(Arc<AtomicBool>);
-
-impl Drop for RxAliveGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 struct TunDirectUdpSession {
     socket: Arc<tokio::net::UdpSocket>,
     last_active: Arc<AtomicU64>,
@@ -680,9 +672,8 @@ fn get_or_create_direct_udp_session(
     let sock_rx = sock.clone();
     let out_tx_direct = out_tx.clone();
     let router_rx = router_udp.clone();
-    let map_rx = direct_map.clone();
+    let map_rx = Arc::downgrade(direct_map);
     let rx_handle = tokio::spawn(async move {
-        let _alive_guard = RxAliveGuard(alive_rx);
         // 完整的 64 KiB 数据报缓冲：更小的话，Windows 在大应答上会让 `recv_from` 失败，
         // 错误是 WSAEMSGSIZE（10040）。
         let mut buf = vec![0u8; 65_535];
@@ -740,7 +731,11 @@ fn get_or_create_direct_udp_session(
             }
         }
         // 立刻清掉我们这条死会话，空闲套接字也不必再等回收器。
-        map_rx.remove_if(&direct_key, |_, v| !v.is_alive());
+        // 此时任务还未返回，is_finished() 仍为 false。仅移除本代会话。
+        alive_rx.store(false, Ordering::Release);
+        if let Some(map) = map_rx.upgrade() {
+            map.remove_if(&direct_key, |_, v| Arc::ptr_eq(&v.alive, &alive_rx));
+        }
     });
     let session = Arc::new(TunDirectUdpSession {
         socket: sock,
@@ -750,6 +745,11 @@ fn get_or_create_direct_udp_session(
         rx_task: rx_handle,
     });
     direct_map.insert(direct_key, session.clone());
+    // 多线程运行时上，接收任务可能在插入之前就退出。
+    if !session.is_alive() {
+        direct_map.remove_if(&direct_key, |_, v| Arc::ptr_eq(v, &session));
+        return None;
+    }
     Some(session)
 }
 
@@ -1070,11 +1070,24 @@ pub(crate) async fn run_tun_mode(
         let stats = stats.clone();
         let router = router.clone();
         Some(tokio::spawn(async move {
-            while let Some((stream, _local, _remote)) = listener.next().await {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let stream = tokio::select! {
+                    next = listener.next() => {
+                        let Some((stream, _, _)) = next else { break };
+                        stream
+                    }
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            warn!("tun tcp task failed: {error}");
+                        }
+                        continue;
+                    }
+                };
                 let tunnels_tcp = tunnels_tcp.clone();
                 let stats = stats.clone();
                 let router = router.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     if let Err(e) = handle_tun_tcp(stream, tunnels_tcp, stats, router).await {
                         debug!("tun tcp ended: {:#}", e);
                     }
@@ -1250,10 +1263,7 @@ pub(crate) async fn run_tun_mode(
             let payload_len = payload.len();
             let payload_bytes = Bytes::from(payload);
 
-            let is_game_pkt = session.tunnel.game_dup_enabled()
-                && payload_len < 200
-                && remote_dst.port() != 53
-                && remote_dst.port() != 443;
+            let is_game_pkt = protocol::pacer::game_packet_eligible(remote_dst.port(), payload_len);
 
             if !session.tunnel.send_udp(
                 session.flow_id,
@@ -1667,6 +1677,11 @@ No       System    256  ::1/128                     1  Loopback Pseudo-Interface
         }
         assert!(!s1.is_alive(), "sustained recv errors must exit rx_task");
 
+        assert!(
+            direct_map.is_empty(),
+            "dead session retained until next packet"
+        );
+
         // 3. 紧接着的下一个发出的包必须重建一个全新会话，并恢复应答
         let s2 = get_or_create_direct_udp_session(
             &direct_map,
@@ -1691,6 +1706,10 @@ No       System    256  ::1/128                     1  Loopback Pseudo-Interface
             .expect("rebuilt direct UDP session must restore reply delivery")
             .unwrap();
         assert_eq!(&reply2[..], b"ping-recovered");
+        // 接收任务不能强持有会话表，否则取消整个 TUN 时套接字会一直存活。
+        let weak = Arc::downgrade(&direct_map);
+        drop(direct_map);
+        assert!(weak.upgrade().is_none());
         echo_task.abort();
     }
 }

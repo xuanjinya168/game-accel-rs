@@ -32,7 +32,6 @@ use quinn::Endpoint;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tracing::{error, info, warn};
@@ -148,8 +147,8 @@ where
 
     // 立刻启动反向管道（服务端到客户端），这样服务端先说话的协议
     // （SSH、MySQL、游戏横幅）嗅探延迟为零，并按块实时计字节。
-    let c_rx = ctx.counters.clone();
-    let s2c = tokio::spawn(async move {
+    let c_rx = &ctx.counters;
+    let s2c = async move {
         let n_total = protocol::io::copy_with_counter_half_close(
             &mut tcp_read,
             &mut proxy_send,
@@ -158,18 +157,18 @@ where
             HALF_CLOSE_IDLE_TIMEOUT,
         )
         .await;
-        let _ = proxy_send.shutdown().await;
         let _ = s2c_eof_tx.send(true);
+        let _ = tokio::time::timeout(HALF_CLOSE_IDLE_TIMEOUT, proxy_send.shutdown()).await;
         n_total
-    });
+    };
 
     // 正向管道（客户端到服务端）：顺手嗅探客户端的第一块，
     // 不堵住 `s2c`，也不加任何超时延迟，然后实时按流计数。
-    let c_tx = ctx.counters.clone();
+    let c_tx = &ctx.counters;
     let initial_host = meta.host_name;
     let port = meta.port;
     let was_ip = meta.was_ip;
-    let c2s = tokio::spawn(async move {
+    let c2s = async move {
         let mut proto = if port == 443 {
             "HTTPS"
         } else if port == 80 {
@@ -196,9 +195,15 @@ where
                     final_host = sniffed_host;
                 }
             }
-            if tcp_write.write_all(&first_buf[..first_n]).await.is_ok() {
-                c_tx.tx_bytes.fetch_add(first_n as u64, Ordering::Relaxed);
-                n_total += first_n as u64;
+            n_total = protocol::io::write_with_half_close_idle(
+                &mut tcp_write,
+                &first_buf[..first_n],
+                Some(&c_tx.tx_bytes),
+                &mut s2c_eof_rx,
+                HALF_CLOSE_IDLE_TIMEOUT,
+            )
+            .await as u64;
+            if n_total == first_n as u64 {
                 n_total += protocol::io::copy_with_counter_half_close(
                     &mut proxy_recv,
                     &mut tcp_write,
@@ -209,14 +214,12 @@ where
                 .await;
             }
         }
-        let _ = tcp_write.shutdown().await;
         let _ = c2s_eof_tx.send(true);
+        let _ = tokio::time::timeout(HALF_CLOSE_IDLE_TIMEOUT, tcp_write.shutdown()).await;
         (n_total, proto, final_host)
-    });
+    };
 
-    let (tx_res, rx_res) = tokio::join!(c2s, s2c);
-    let (tx_bytes, proto, final_host) = tx_res.unwrap_or((0, "TCP", String::new()));
-    let rx_bytes = rx_res.unwrap_or(0);
+    let ((tx_bytes, proto, final_host), rx_bytes) = tokio::join!(c2s, s2c);
 
     if !meta.is_internal_panel {
         ctx.state.record_access(AccessLogRecord {
@@ -573,24 +576,18 @@ pub(crate) async fn handle_connection(
     let dgram_conn = conn.clone();
     // 域名目标可能堵在 DNS 上；把它们挪出接收循环，这样一次慢查询
     // 不会拖住每一条以 IP 为目标的（游戏）流，并发有上限。
-    let resolve_slots = Arc::new(tokio::sync::Semaphore::new(32));
     let dgram_task = tokio::spawn(async move {
+        let mut domains = crate::nat::DomainTasks::default();
         while let Ok(data) = dgram_conn.read_datagram().await {
             let needs_resolve = data.get(5) == Some(&ATYP_DOMAIN);
             if needs_resolve {
-                match resolve_slots.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        let nat = nat.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(e) = nat.handle_datagram(data).await {
-                                warn!("udp datagram error: {:#}", e);
-                            }
-                        });
+                let nat = nat.clone();
+                if !domains.try_spawn(async move {
+                    if let Err(e) = nat.handle_datagram(data).await {
+                        warn!("udp datagram error: {:#}", e);
                     }
-                    Err(_) => {
-                        warn!("dropping domain-targeted udp datagram: dns resolve queue full");
-                    }
+                }) {
+                    warn!("dropping domain-targeted udp datagram: dns resolve queue full");
                 }
             } else if let Err(e) = nat.handle_datagram(data).await {
                 warn!("udp datagram error: {:#}", e);

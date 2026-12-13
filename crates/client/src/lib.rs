@@ -43,8 +43,8 @@ use dashmap::DashMap;
 use protocol::auth::{AUTH_OK, write_auth_request};
 use protocol::frame::UdpFrame;
 use protocol::hy2::{
-    Hy2UdpReassembler, decode_hy2_udp_message, encode_h3_control_stream, header_val,
-    parse_hy2_addr, read_h3_headers, write_h3_auth_request,
+    Hy2UdpReassembler, encode_h3_control_stream, header_val, parse_hy2_addr, read_h3_headers,
+    write_h3_auth_request,
 };
 use protocol::pacer::UdpDupPacer;
 use protocol::share::NodeProtocol;
@@ -145,7 +145,7 @@ impl RttHandle {
                 if tick_index.is_multiple_of(3) || c.needs_control_recovery() {
                     c.refresh_rtt().await
                 } else {
-                    Some(c.rtt_ms())
+                    None // 缓存的 RTT 不能重复计入抖动估计。
                 }
             }
         }
@@ -378,7 +378,7 @@ async fn run_client(
     let initial_rtt = primary.initial_rtt_ms;
     init_session_stats_and_logs(&opts, &stats, &primary, secondary.as_ref(), &emit);
 
-    // 主节点看门狗：任一车道死亡（空闲超时、服务端重启，或套接字比 2 秒路由监视更早发现的网络变化）
+    // 主节点看门狗：任一车道死亡（空闲超时、服务端重启，或套接字比 1 秒路由监视更早发现的网络变化）
     // 都会拆掉整个会话，并记下非主动断开的原因，这样 CLI 和调用方不会把它当成用户主动停止。
     let baseline_fp = netwatch::route_fingerprint(primary.server_addr);
     let tunnel_lost: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
@@ -512,6 +512,7 @@ async fn run_client(
     let net_change: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let _net_watch_guard = spawn_netwatch_guard(
         primary.server_addr,
+        baseline_fp,
         net_change.clone(),
         shutdown_tx.clone(),
         log_tx.clone(),
@@ -602,7 +603,7 @@ async fn run_client(
         cur_fp,
     );
 
-    rtt_task.abort();
+    drop(rtt_task);
     // 丢掉上游会中止它们的数据报任务，并关掉连接和端点。
     drop(primary);
     drop(secondary);
@@ -733,11 +734,12 @@ fn spawn_rtt_sampler(
     secondary: Option<&Upstream>,
     rtt_stats: Arc<ClientStats>,
     initial_rtt: u64,
-) -> tokio::task::JoinHandle<()> {
+) -> AbortOnDrop {
     let rtt_primary = primary.rtt_handle();
     let rtt_secondary = secondary.map(Upstream::rtt_handle);
     let rtt_pacer = primary.tunnel.pacer().cloned();
-    tokio::spawn(async move {
+    let secondary_stats = rtt_stats.clone();
+    let primary_loop = async move {
         let mut jitter_est = JitterEstimator::default();
         let _ = jitter_est.observe_rtt_ms(initial_rtt);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -767,14 +769,40 @@ fn spawn_rtt_sampler(
                 rtt_stats.loss_bps.store(0, Ordering::Relaxed);
                 rtt_stats.dup_active.store(false, Ordering::Relaxed);
             }
-            if let Some(sec_handle) = &rtt_secondary
-                && !sec_handle.is_closed()
-                && let Some(sec_rtt) = sec_handle.sample_rtt_ms(tick_index).await
-            {
-                rtt_stats.secondary_rtt_ms.store(sec_rtt, Ordering::Relaxed);
-            }
         }
-    })
+    };
+    // 副节点拨号、心跳超时不能阻塞主节点探测。两条循环共用一个任务，退出时一起取消。
+    let secondary_loop = async move {
+        if let Some(handle) = rtt_secondary {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut index = 0u64;
+            while !handle.is_closed() {
+                tick.tick().await;
+                index = index.wrapping_add(1);
+                if let Some(rtt) = handle.sample_rtt_ms(index).await {
+                    secondary_stats
+                        .secondary_rtt_ms
+                        .store(rtt, Ordering::Relaxed);
+                }
+            }
+            secondary_stats.secondary_rtt_ms.store(0, Ordering::Relaxed);
+        }
+    };
+    spawn_link_monitors(primary_loop, secondary_loop)
+}
+
+fn spawn_link_monitors(
+    primary_loop: impl std::future::Future<Output = ()> + Send + 'static,
+    secondary_loop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> AbortOnDrop {
+    AbortOnDrop(tokio::spawn(async move {
+        tokio::pin!(primary_loop);
+        tokio::select! {
+            _ = &mut primary_loop => {}
+            _ = secondary_loop => primary_loop.await,
+        }
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -819,12 +847,13 @@ fn spawn_tun_task(
 
 fn spawn_netwatch_guard(
     dest: SocketAddr,
+    baseline: Option<std::net::IpAddr>,
     slot: Arc<std::sync::Mutex<Option<String>>>,
     tx: watch::Sender<bool>,
     log: Option<mpsc::UnboundedSender<String>>,
 ) -> AbortOnDrop {
     AbortOnDrop(tokio::spawn(async move {
-        let change = netwatch::wait_for_change(dest).await;
+        let change = netwatch::wait_for_change(dest, baseline).await;
         let msg = format!("{}，正在主动断开并立即重连", change.describe());
         warn!("{msg}");
         if let Some(tx) = &log {
@@ -1115,12 +1144,11 @@ fn spawn_quic_datagram_dispatcher(
                     }
                     Err(e) => warn!("invalid udp frame from server: {:#}", e),
                 },
-                NodeProtocol::Hysteria2 => match decode_hy2_udp_message(&raw) {
-                    Ok(msg) => {
-                        if let Some((sid, pid, addr_str, payload)) = hy2_reasm.push(msg) {
+                NodeProtocol::Hysteria2 => match hy2_reasm.decode(raw) {
+                    Ok(Some((sid, pid, addr_str, payload))) => {
+                        if let Ok(flow_id) = u16::try_from(sid) {
                             match parse_hy2_addr(&addr_str) {
                                 Ok(addr) => {
-                                    let flow_id = sid as u16;
                                     if let Some(tx) = dispatch.get(&flow_id) {
                                         let _ = tx.try_send(UdpFrame {
                                             flow_id,
@@ -1135,6 +1163,7 @@ fn spawn_quic_datagram_dispatcher(
                             }
                         }
                     }
+                    Ok(None) => {}
                     Err(e) => warn!("invalid hy2 udp datagram from server: {:#}", e),
                 },
                 NodeProtocol::AnyTls => {}

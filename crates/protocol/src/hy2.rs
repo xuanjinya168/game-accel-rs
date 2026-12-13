@@ -4,8 +4,9 @@
 use crate::frame::TargetAddr;
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const HY2_TCP_STREAM_TYPE: u64 = 0x401;
@@ -167,7 +168,11 @@ pub fn encode_hy2_udp_datagrams(
     max_dgram: usize,
 ) -> Vec<Bytes> {
     let addr_bytes = addr.as_bytes();
-    let mut header_base = BytesMut::with_capacity(16 + addr_bytes.len());
+    if payload.len() > u16::MAX as usize || addr_bytes.len().saturating_add(9) > max_dgram {
+        return Vec::new();
+    }
+    let mut header_base =
+        BytesMut::with_capacity((16 + addr_bytes.len() + payload.len()).min(max_dgram));
     header_base.put_u32(session_id);
     header_base.put_u16(packet_id);
     header_base.put_u8(0); // 分片编号占位
@@ -185,13 +190,13 @@ pub fn encode_hy2_udp_datagrams(
     if max_chunk == 0 {
         return Vec::new();
     }
-    let chunks: Vec<&[u8]> = payload.chunks(max_chunk).collect();
+    let chunks = payload.chunks(max_chunk);
     if chunks.len() > u8::MAX as usize {
         return Vec::new();
     }
     let count = chunks.len() as u8;
     let mut out = Vec::with_capacity(chunks.len());
-    for (idx, chunk) in chunks.into_iter().enumerate() {
+    for (idx, chunk) in chunks.enumerate() {
         let mut pkt = BytesMut::with_capacity(header_len + chunk.len());
         pkt.put_u32(session_id);
         pkt.put_u16(packet_id);
@@ -225,25 +230,43 @@ pub fn parse_hy2_addr(addr: &str) -> Result<TargetAddr> {
     Ok(TargetAddr::Domain(clean_host.to_string(), port))
 }
 
+const MAX_PENDING_PACKETS: usize = 512;
+const FRAGMENT_TTL: Duration = Duration::from_secs(5);
+type PacketKey = (u32, u16);
+type Reassembled = (u32, u16, String, Bytes);
+
 struct FragState {
-    packet_id: u16,
-    frag_count: u8,
+    created: Instant,
     addr: String,
     frags: Vec<Option<Vec<u8>>>,
-    received: u8,
+    received: usize,
+    total: usize,
 }
 
-/// 按连接的 Hysteria2 UDP 分片重组器（最多 512 个未完成会话）。
+/// 同一个会话可同时接收多个乱序分片包。按首次到达时间淘汰，不允许重复分片续期。
 #[derive(Default)]
 pub struct Hy2UdpReassembler {
-    sessions: HashMap<u32, FragState>,
+    pending: HashMap<PacketKey, FragState>,
+    oldest: BTreeSet<(Instant, PacketKey)>,
 }
 
 impl Hy2UdpReassembler {
-    /// 喂入一条解码后的 Hysteria2 UDP 消息。全部分片到齐后，
-    /// 返回 `Some((session_id, packet_id, addr, payload))`。
-    pub fn push(&mut self, msg: Hy2UdpMessage<'_>) -> Option<(u32, u16, String, Bytes)> {
-        if msg.frag_count == 0 || msg.frag_id >= msg.frag_count {
+    /// 整包直接切出 QUIC 载荷，只有跨包重组才需要复制。
+    pub fn decode(&mut self, raw: Bytes) -> Result<Option<Reassembled>> {
+        let msg = decode_hy2_udp_message(&raw)?;
+        if msg.frag_count == 1 && msg.frag_id == 0 {
+            let payload = raw.slice(raw.len() - msg.data.len()..);
+            return Ok(Some((msg.session_id, msg.packet_id, msg.addr, payload)));
+        }
+        Ok(self.push(msg))
+    }
+
+    pub fn push(&mut self, msg: Hy2UdpMessage<'_>) -> Option<Reassembled> {
+        self.push_at(msg, Instant::now())
+    }
+
+    fn push_at(&mut self, msg: Hy2UdpMessage<'_>, now: Instant) -> Option<Reassembled> {
+        if msg.frag_id >= msg.frag_count || msg.data.len() > u16::MAX as usize {
             return None;
         }
         if msg.frag_count == 1 {
@@ -254,49 +277,50 @@ impl Hy2UdpReassembler {
                 Bytes::copy_from_slice(msg.data),
             ));
         }
-
-        if self.sessions.len() >= 512 && !self.sessions.contains_key(&msg.session_id) {
-            self.sessions.clear();
+        let key = (msg.session_id, msg.packet_id);
+        while let Some(&(created, old)) = self.oldest.first() {
+            let expired = now.saturating_duration_since(created) >= FRAGMENT_TTL;
+            if !expired
+                && (self.pending.len() < MAX_PENDING_PACKETS || self.pending.contains_key(&key))
+            {
+                break;
+            }
+            self.oldest.pop_first();
+            self.pending.remove(&old);
         }
-        let entry = self
-            .sessions
-            .entry(msg.session_id)
-            .or_insert_with(|| FragState {
-                packet_id: msg.packet_id,
-                frag_count: msg.frag_count,
+        let count = msg.frag_count as usize;
+        let item = self.pending.entry(key).or_insert_with(|| {
+            self.oldest.insert((now, key));
+            FragState {
+                created: now,
                 addr: msg.addr.clone(),
-                frags: vec![None; msg.frag_count as usize],
+                frags: vec![None; count],
                 received: 0,
-            });
-        if entry.packet_id != msg.packet_id || entry.frag_count != msg.frag_count {
-            *entry = FragState {
-                packet_id: msg.packet_id,
-                frag_count: msg.frag_count,
-                addr: msg.addr.clone(),
-                frags: vec![None; msg.frag_count as usize],
-                received: 0,
-            };
-        }
+                total: 0,
+            }
+        });
         let idx = msg.frag_id as usize;
-        if entry.frags[idx].is_none() {
-            entry.frags[idx] = Some(msg.data.to_vec());
-            entry.received += 1;
-        }
-        if entry.received < entry.frag_count {
+        if item.frags.len() != count || item.addr != msg.addr || item.frags[idx].is_some() {
             return None;
         }
-        let done = self.sessions.remove(&msg.session_id)?;
-        let total: usize = done.frags.iter().flatten().map(Vec::len).sum();
-        let mut assembled = BytesMut::with_capacity(total);
+        if item.total + msg.data.len() > u16::MAX as usize {
+            self.oldest.remove(&(item.created, key));
+            self.pending.remove(&key);
+            return None;
+        }
+        item.total += msg.data.len();
+        item.frags[idx] = Some(msg.data.to_vec());
+        item.received += 1;
+        if item.received < count {
+            return None;
+        }
+        let done = self.pending.remove(&key)?;
+        self.oldest.remove(&(done.created, key));
+        let mut assembled = BytesMut::with_capacity(done.total);
         for part in done.frags.into_iter().flatten() {
             assembled.put_slice(&part);
         }
-        Some((
-            msg.session_id,
-            done.packet_id,
-            done.addr,
-            assembled.freeze(),
-        ))
+        Some((key.0, key.1, done.addr, assembled.freeze()))
     }
 }
 
@@ -942,6 +966,95 @@ mod tests {
         let resp_h = read_h3_headers(&mut resp_cur).await.unwrap();
         assert_eq!(header_val(&resp_h, ":status"), Some("233"));
         assert_eq!(header_val(&resp_h, "hysteria-udp"), Some("true"));
+    }
+
+    #[test]
+    fn unfragmented_datagram_keeps_the_original_payload_storage() {
+        let mut r = Hy2UdpReassembler::default();
+        let wire = encode_hy2_udp_datagrams(1, 5, "game.test:1", &[8; 50], 1100)
+            .pop()
+            .unwrap();
+        let payload = decode_hy2_udp_message(&wire).unwrap().data.as_ptr();
+        let (_, _, _, received) = r.decode(wire).unwrap().unwrap();
+        assert_eq!(received.as_ptr(), payload);
+        assert!(r.pending.is_empty());
+    }
+
+    #[test]
+    fn fragment_capacity_and_age_are_bounded_independently() {
+        let mut r = Hy2UdpReassembler::default();
+        let now = Instant::now();
+        let part = |packet_id, frag_id| Hy2UdpMessage {
+            session_id: 5,
+            packet_id,
+            frag_id,
+            frag_count: 2,
+            addr: "game.test:1".into(),
+            data: b"tick",
+        };
+        for id in 0..=MAX_PENDING_PACKETS as u16 {
+            assert!(
+                r.push_at(part(id, 0), now + Duration::from_millis(id as u64))
+                    .is_none()
+            );
+        }
+        assert_eq!(r.pending.len(), MAX_PENDING_PACKETS);
+        assert!(!r.pending.contains_key(&(5, 0)));
+        assert!(
+            r.push_at(part(1, 1), now + Duration::from_secs(1))
+                .is_some()
+        );
+        assert!(
+            r.push_at(part(2, 1), now + FRAGMENT_TTL + Duration::from_secs(1))
+                .is_none()
+        );
+        assert_eq!(r.pending.len(), 1);
+        assert_eq!(r.oldest.len(), 1);
+        let huge = || Hy2UdpMessage {
+            data: &[1; 40000],
+            ..part(3, 0)
+        };
+        assert!(r.push(huge()).is_none());
+        assert!(
+            r.push(Hy2UdpMessage {
+                frag_id: 1,
+                ..huge()
+            })
+            .is_none()
+        );
+        assert!(!r.pending.contains_key(&(5, 3)));
+    }
+
+    #[test]
+    fn interleaved_packets_in_one_session_survive_reordering() {
+        let a = encode_hy2_udp_datagrams(42, 65535, "127.0.0.1:53", &[1; 1400], 1000);
+        let b = encode_hy2_udp_datagrams(42, 0, "127.0.0.1:53", &[2; 1400], 1000);
+        let mut r = Hy2UdpReassembler::default();
+        for wire in [&a[0], &b[1], &a[0]] {
+            assert!(r.push(decode_hy2_udp_message(wire).unwrap()).is_none());
+        }
+        let da = r.push(decode_hy2_udp_message(&a[1]).unwrap()).unwrap();
+        let db = r
+            .push(decode_hy2_udp_message(&b[0]).unwrap())
+            .expect("second packet lost after interleaving");
+        assert_eq!(da.3.as_ref(), &[1; 1400]);
+        assert_eq!(db.3.as_ref(), &[2; 1400]);
+    }
+
+    #[test]
+    fn fragment_address_mismatch_does_not_mix_payloads() {
+        let a = encode_hy2_udp_datagrams(7, 9, "127.0.0.1:53", &[1; 1300], 1000);
+        let b = encode_hy2_udp_datagrams(7, 9, "127.0.0.1:80", &[2; 1300], 1000);
+        let mut r = Hy2UdpReassembler::default();
+        assert!(r.push(decode_hy2_udp_message(&a[0]).unwrap()).is_none());
+        assert!(r.push(decode_hy2_udp_message(&b[1]).unwrap()).is_none());
+        assert_eq!(
+            r.push(decode_hy2_udp_message(&a[1]).unwrap())
+                .unwrap()
+                .3
+                .as_ref(),
+            &[1; 1300]
+        );
     }
 
     #[test]

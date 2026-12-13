@@ -5,14 +5,14 @@ use dashmap::DashMap;
 use protocol::dedup::DedupWindow;
 use protocol::domain::{AccessLogRecord, AccessOutcome};
 use protocol::frame::{FLAG_GAME_MODE, TargetAddr, UdpFrame};
-use protocol::pacer::{DatagramSendOutcome, UdpDupPacer, send_datagram_outcome};
+use protocol::pacer::{DatagramSendOutcome, UdpDupPacer};
 use protocol::sniff::extract_root_domain;
 use protocol::unix_now_secs as now_secs;
 use quinn::Connection;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
@@ -35,6 +35,26 @@ const NAT_SOCKET_BUFFER: usize = 512 * 1024;
 /// 超大应答会被丢弃：Linux 会截断（`n == buf.len()`），Windows 报 WSAEMSGSIZE（10040），
 /// `is_recoverable_recv_error` 已经会跳过它。
 const NAT_RECV_BUF: usize = 2048;
+
+/// 每条 QUIC 连接独立持有域名转发任务。接收循环退出时取消未完成的解析，
+/// 防止连接关闭后迟到的解析结果继续发包、持有 NAT 表。
+#[derive(Default)]
+pub(crate) struct DomainTasks(tokio::task::JoinSet<()>);
+
+impl DomainTasks {
+    pub(crate) fn try_spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+        while let Some(result) = self.0.try_join_next() {
+            if let Err(error) = result {
+                warn!(%error, "UDP domain task failed");
+            }
+        }
+        if self.0.len() >= 32 {
+            return false;
+        }
+        self.0.spawn(task);
+        true
+    }
+}
 
 pub(crate) fn idle_timeout_for_port(port: u16) -> u64 {
     if port == 53 {
@@ -146,28 +166,21 @@ struct NatEntry {
     meta: Arc<FlowMeta>,
     alive: Arc<AtomicBool>,
     seen_full: AtomicBool,
-    seen_targets: Mutex<HashSet<String>>,
-    recv_task: Mutex<Option<JoinHandle<()>>>,
+    seen_targets: Mutex<HashSet<TargetAddr>>,
+    recv_task: OnceLock<JoinHandle<()>>,
 }
 
 impl NatEntry {
     /// 按流的接收任务退出之后为 `false`（这只套接字不能再把应答送回客户端）。
     fn recv_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
-            && self
-                .recv_task
-                .lock()
-                .map(|g| g.as_ref().is_none_or(|h| !h.is_finished()))
-                .unwrap_or(true)
+        self.alive.load(Ordering::Acquire) && self.recv_task.get().is_none_or(|h| !h.is_finished())
     }
 }
 
 impl Drop for NatEntry {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        if let Ok(mut guard) = self.recv_task.lock()
-            && let Some(h) = guard.take()
-        {
+        if let Some(h) = self.recv_task.take() {
             h.abort();
         }
     }
@@ -175,6 +188,7 @@ impl Drop for NatEntry {
 
 /// 限定在单条 QUIC 客户端连接上的全锥 NAT（NAT1）表。
 pub struct FullConeNat {
+    reaper: JoinHandle<()>,
     conn: Connection,
     pacer: UdpDupPacer,
     entries: Arc<DashMap<u16, Arc<NatEntry>>>,
@@ -188,6 +202,13 @@ pub struct FullConeNat {
     injected_recv_errors: Arc<std::sync::atomic::AtomicU32>,
 }
 
+impl Drop for FullConeNat {
+    fn drop(&mut self) {
+        self.reaper.abort();
+        self.entries.clear();
+    }
+}
+
 impl FullConeNat {
     pub(crate) fn new(conn: Connection, pacer: UdpDupPacer, ctx: Arc<StreamContext>) -> Self {
         let entries: Arc<DashMap<u16, Arc<NatEntry>>> = Arc::new(DashMap::new());
@@ -197,7 +218,7 @@ impl FullConeNat {
         let reaper_entries = entries.clone();
         let reaper_metas = flow_metas.clone();
         let reaper_conn = conn.clone();
-        tokio::spawn(async move {
+        let reaper = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
                 interval.tick().await;
@@ -220,6 +241,7 @@ impl FullConeNat {
         });
 
         Self {
+            reaper,
             conn,
             pacer,
             entries,
@@ -298,7 +320,6 @@ impl FullConeNat {
             .fetch_max(idle_timeout_for_port(target_port), Ordering::Relaxed);
 
         let is_game = (frame.flags & FLAG_GAME_MODE) != 0;
-        entry.meta.game_mode.store(is_game, Ordering::Relaxed);
 
         let is_new = {
             let mut dedup = entry.meta.dedup.lock().unwrap_or_else(|e| e.into_inner());
@@ -308,15 +329,16 @@ impl FullConeNat {
             return Ok(());
         }
 
-        let (domain_host, dst) = match frame.addr {
-            TargetAddr::Ip(addr) => (None, addr),
+        entry.meta.game_mode.store(is_game, Ordering::Relaxed);
+        let dst = match &frame.addr {
+            TargetAddr::Ip(addr) => *addr,
             TargetAddr::Domain(host, port) => {
-                let resolved = crate::dns::resolve(&host, port)
+                let resolved = crate::dns::resolve(host, *port)
                     .await?
                     .into_iter()
                     .find(|a| entry.dual_stack || a.is_ipv4());
                 match resolved {
-                    Some(addr) => (Some(host), addr),
+                    Some(addr) => addr,
                     None => {
                         warn!("failed to resolve udp target {host}:{port}");
                         return Ok(());
@@ -354,20 +376,13 @@ impl FullConeNat {
             .fetch_add(sent as u64, Ordering::Relaxed);
 
         if self.ctx.state.is_access_log_enabled() && !entry.seen_full.load(Ordering::Relaxed) {
-            let (host_str, target_str) = match domain_host {
-                Some(h) => {
-                    let t = format!("{h}:{}", dst.port());
-                    (h, t)
-                }
-                None => (dst.ip().to_string(), dst.to_string()),
-            };
             let should_log = {
                 let mut seen = entry.seen_targets.lock().unwrap_or_else(|e| e.into_inner());
                 if seen.len() >= 64 {
                     entry.seen_full.store(true, Ordering::Relaxed);
                     false
                 } else {
-                    let inserted = seen.insert(target_str.clone());
+                    let inserted = !seen.contains(&frame.addr) && seen.insert(frame.addr.clone());
                     if seen.len() >= 64 {
                         entry.seen_full.store(true, Ordering::Relaxed);
                     }
@@ -375,13 +390,17 @@ impl FullConeNat {
                 }
             };
             if should_log {
+                let host_str = match &frame.addr {
+                    TargetAddr::Ip(a) => a.ip().to_string(),
+                    TargetAddr::Domain(host, _) => host.clone(),
+                };
                 self.ctx.state.record_access(AccessLogRecord {
                     link_id: self.ctx.link_id.clone(),
                     link_name: self.ctx.link_name.clone(),
                     client_ip: self.ctx.client_ip.clone(),
                     proto: "UDP".to_string(),
                     root_domain: extract_root_domain(&host_str),
-                    target: target_str,
+                    target: frame.addr.to_host_port(),
                     tx_bytes: sent as u64,
                     rx_bytes: 0,
                     duration_ms: 0,
@@ -455,14 +474,14 @@ impl FullConeNat {
             alive: alive.clone(),
             seen_full: AtomicBool::new(false),
             seen_targets: Mutex::new(HashSet::new()),
-            recv_task: Mutex::new(None),
+            recv_task: OnceLock::new(),
         });
 
         self.entries.insert(flow_id, entry.clone());
         let conn = self.conn.clone();
         let pacer = self.pacer.clone();
         let counters_rx = self.ctx.counters.clone();
-        let entries_rx = self.entries.clone();
+        let entries_rx = Arc::downgrade(&self.entries);
         let tx_seqs_rx = self.tx_seqs.clone();
         // 重要：捕获 `Weak<NatEntry>`，绝不要 `Arc<NatEntry>`。这样从 `self.entries` 里拿掉这一项
         // （空闲回收或容量清退）会立刻丢掉 `NatEntry`，跑 `NatEntry::drop()`（`h.abort()`），并释放操作系统套接字。
@@ -510,17 +529,27 @@ impl FullConeNat {
                         }
                         let seq = tx_seqs_rx.next_seq(flow_id);
 
-                        let payload = Bytes::copy_from_slice(&buf[..n]);
                         let flags = if is_game { FLAG_GAME_MODE } else { 0 };
-                        let frame = UdpFrame {
+                        if let Ok(encoded) = UdpFrame::encode_parts(
                             flow_id,
                             seq,
                             flags,
-                            addr: TargetAddr::Ip(src_addr),
-                            payload,
-                        };
-                        if let Ok(encoded) = frame.encode() {
-                            let outcome = send_datagram_outcome(&conn, encoded.clone());
+                            &TargetAddr::Ip(src_addr),
+                            &buf[..n],
+                        ) {
+                            let outcome = if !is_game && n >= 512 && src_addr.port() != 53 {
+                                protocol::pacer::send_bulk_datagram(&conn, encoded).await
+                            } else {
+                                pacer.send(
+                                    &conn,
+                                    encoded,
+                                    is_game
+                                        && protocol::pacer::game_packet_eligible(
+                                            src_addr.port(),
+                                            n,
+                                        ),
+                                )
+                            };
                             #[cfg(test)]
                             if !is_game && outcome == DatagramSendOutcome::Accepted {
                                 counters_rx
@@ -529,9 +558,6 @@ impl FullConeNat {
                             }
                             if outcome == DatagramSendOutcome::Closed {
                                 break;
-                            }
-                            if is_game && n < 200 {
-                                pacer.schedule_dup(encoded);
                             }
                         }
                     }
@@ -550,12 +576,17 @@ impl FullConeNat {
                     },
                 }
             }
-            entries_rx.remove_if(&flow_id, |_, cur| {
-                std::ptr::eq(Arc::as_ptr(cur), entry_weak.as_ptr())
-            });
+            if let Some(entries) = entries_rx.upgrade() {
+                entries.remove_if(&flow_id, |_, cur| {
+                    std::ptr::eq(Arc::as_ptr(cur), entry_weak.as_ptr())
+                });
+            }
         });
 
-        *entry.recv_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        entry
+            .recv_task
+            .set(handle)
+            .expect("one receiver per NAT entry");
         Ok(entry)
     }
 }
@@ -563,6 +594,25 @@ impl FullConeNat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn domain_tasks_are_bounded_and_cancelled_on_disconnect() {
+        let mut tasks = DomainTasks::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        for _ in 0..32 {
+            let tx = tx.clone();
+            assert!(tasks.try_spawn(async move { tx.closed().await }));
+        }
+        drop(tx);
+        assert!(!tasks.try_spawn(async {}));
+        drop(tasks);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn dns_port_uses_short_timeout_and_other_ports_use_full_timeout() {

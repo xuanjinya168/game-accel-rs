@@ -33,132 +33,114 @@ where
     total
 }
 
-/// 从 `reader` 读一块。`peer_eof` 变成 `true`（或其发送端被丢掉）之后，才套上 `half_close_idle_timeout`。
-/// 两个方向都还开着时不设超时，这样空闲的全双工连接（SSH、WebSocket、HTTP/2）不会被掐掉。
-pub async fn read_with_half_close_idle<R>(
+/// 先等单次 I/O 或对向 EOF。对向关闭后，给同一个尚未完成的操作加上空闲期限。
+/// 保留原 future，切换计时状态时不重复执行已经产生副作用的操作。
+async fn progress_or_idle(
+    operation: impl Future<Output = std::io::Result<usize>>,
+    peer_eof: &mut watch::Receiver<bool>,
+    idle: Duration,
+) -> std::io::Result<usize> {
+    tokio::pin!(operation);
+    if !*peer_eof.borrow() {
+        tokio::select! {
+            biased;
+            result = &mut operation => return result,
+            _ = peer_eof.wait_for(|eof| *eof) => {}
+        }
+    }
+    tokio::time::timeout(idle, operation).await.unwrap_or(Ok(0))
+}
+
+/// 对向 EOF 或通知通道关闭后，读取停滞达到空闲期限时返回 0。
+pub async fn read_with_half_close_idle<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
     peer_eof: &mut watch::Receiver<bool>,
-    half_close_idle_timeout: Duration,
-) -> std::io::Result<usize>
-where
-    R: AsyncRead + Unpin,
-{
-    loop {
-        if *peer_eof.borrow_and_update() {
-            return match tokio::time::timeout(half_close_idle_timeout, reader.read(buf)).await {
-                Ok(r) => r,
-                Err(_) => Ok(0),
-            };
-        }
-        tokio::select! {
-            r = reader.read(buf) => return r,
-            res = peer_eof.changed() => {
-                if res.is_err() {
-                    // 发送端被丢掉：对端已经结束，立刻开始计超时。
-                    return match tokio::time::timeout(half_close_idle_timeout, reader.read(buf)).await {
-                        Ok(r) => r,
-                        Err(_) => Ok(0),
-                    };
+    idle: Duration,
+) -> std::io::Result<usize> {
+    progress_or_idle(reader.read(buf), peer_eof, idle).await
+}
+
+/// 每次成功写入都重置半关闭空闲计时。发生错误或超时时仍记录已经交付的字节。
+pub async fn write_with_half_close_idle<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    buf: &[u8],
+    counter: Option<&AtomicU64>,
+    peer_eof: &mut watch::Receiver<bool>,
+    idle: Duration,
+) -> usize {
+    let mut written = 0;
+    while written < buf.len() {
+        match progress_or_idle(writer.write(&buf[written..]), peer_eof, idle).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                written += n;
+                if let Some(counter) = counter {
+                    counter.fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
         }
     }
+    written
 }
 
-/// 和 [`copy_with_counter`] 一样，但另一方向在 `peer_eof` 上发出 EOF 之后，
-/// 后续每次读都必须在 `half_close_idle_timeout` 内有进展。
-/// 这样合法的半关闭流还能走完（例如 HTTP/1.0 先关掉写半边，再读多块响应），
-/// 同时限制僵尸半关闭流把目标套接字 FD 耗尽。
-pub async fn copy_with_counter_half_close<R, W>(
+async fn copy_half_close<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
-    counter: &AtomicU64,
+    counter: Option<&AtomicU64>,
     peer_eof: &mut watch::Receiver<bool>,
-    half_close_idle_timeout: Duration,
-) -> u64
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+    idle: Duration,
+) -> u64 {
     let mut buf = vec![0u8; COPY_BUF_SIZE];
-    let mut total = 0u64;
+    let mut total = 0;
     loop {
-        match read_with_half_close_idle(reader, &mut buf, peer_eof, half_close_idle_timeout).await {
+        match read_with_half_close_idle(reader, &mut buf, peer_eof, idle).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if writer.write_all(&buf[..n]).await.is_err() {
+                let written =
+                    write_with_half_close_idle(writer, &buf[..n], counter, peer_eof, idle).await;
+                total += written as u64;
+                if written < n {
                     break;
                 }
-                let n64 = n as u64;
-                counter.fetch_add(n64, Ordering::Relaxed);
-                total += n64;
             }
         }
     }
     total
 }
 
-/// 两条全双工流的双向拼接，带半关闭空闲超时：
-/// 两边都开着时不设超时；任一边遇到 EOF 并关掉对面的写半边之后，
-/// 剩下的方向必须在 `half_close_idle_timeout` 内持续有进展。
-pub async fn splice_half_close<A, B>(a: A, b: B, half_close_idle_timeout: Duration)
+/// 和 [`copy_with_counter`] 一样，对向 EOF 后读写均须持续取得进展。
+pub async fn copy_with_counter_half_close<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    counter: &AtomicU64,
+    peer_eof: &mut watch::Receiver<bool>,
+    idle: Duration,
+) -> u64 {
+    copy_half_close(reader, writer, Some(counter), peer_eof, idle).await
+}
+
+/// 两个方向共同归属于调用方，取消拼接时同时释放两边的套接字。
+pub async fn splice_half_close<A, B>(a: A, b: B, idle: Duration)
 where
-    A: AsyncRead + AsyncWrite + Send + 'static,
-    B: AsyncRead + AsyncWrite + Send + 'static,
+    A: AsyncRead + AsyncWrite,
+    B: AsyncRead + AsyncWrite,
 {
     let (mut a_read, mut a_write) = tokio::io::split(a);
     let (mut b_read, mut b_write) = tokio::io::split(b);
     let (a2b_eof_tx, mut a2b_eof_rx) = watch::channel(false);
     let (b2a_eof_tx, mut b2a_eof_rx) = watch::channel(false);
-
-    let a2b = tokio::spawn(async move {
-        let mut buf = vec![0u8; COPY_BUF_SIZE];
-        loop {
-            match read_with_half_close_idle(
-                &mut a_read,
-                &mut buf,
-                &mut b2a_eof_rx,
-                half_close_idle_timeout,
-            )
-            .await
-            {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if b_write.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = b_write.shutdown().await;
+    let a2b = async {
+        copy_half_close(&mut a_read, &mut b_write, None, &mut b2a_eof_rx, idle).await;
         let _ = a2b_eof_tx.send(true);
-    });
-
-    let b2a = tokio::spawn(async move {
-        let mut buf = vec![0u8; COPY_BUF_SIZE];
-        loop {
-            match read_with_half_close_idle(
-                &mut b_read,
-                &mut buf,
-                &mut a2b_eof_rx,
-                half_close_idle_timeout,
-            )
-            .await
-            {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if a_write.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = a_write.shutdown().await;
+        let _ = tokio::time::timeout(idle, b_write.shutdown()).await;
+    };
+    let b2a = async {
+        copy_half_close(&mut b_read, &mut a_write, None, &mut a2b_eof_rx, idle).await;
         let _ = b2a_eof_tx.send(true);
-    });
-
-    let _ = tokio::join!(a2b, b2a);
+        let _ = tokio::time::timeout(idle, a_write.shutdown()).await;
+    };
+    tokio::join!(a2b, b2a);
 }
 
 #[cfg(test)]
@@ -167,6 +149,77 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
     use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn cancelling_splice_releases_both_sockets() {
+        let (mut left, a) = duplex(16);
+        let (mut right, b) = duplex(16);
+        let relay = tokio::spawn(splice_half_close(a, b, Duration::from_secs(30)));
+        left.write_all(b"x").await.unwrap();
+        assert_eq!(right.read_u8().await.unwrap(), b'x');
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_millis(500), async {
+            assert_eq!(left.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(right.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("relay kept sockets after cancellation");
+    }
+
+    #[tokio::test]
+    async fn blocked_write_starts_idle_timer_only_after_peer_eof() {
+        let (mut src, mut reader) = duplex(64);
+        let (mut writer, mut dst) = duplex(1);
+        let (tx, mut rx) = watch::channel(false);
+        let counter = Arc::new(AtomicU64::new(0));
+        let bytes = counter.clone();
+        src.write_all(b"abcdefgh").await.unwrap();
+        let task = tokio::spawn(async move {
+            copy_with_counter_half_close(
+                &mut reader,
+                &mut writer,
+                &bytes,
+                &mut rx,
+                Duration::from_millis(80),
+            )
+            .await
+        });
+        assert_eq!(dst.read_u8().await.unwrap(), b'a');
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(!task.is_finished());
+        tx.send(true).unwrap();
+        let total = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("write stayed blocked after peer EOF")
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn half_closed_write_with_regular_progress_preserves_all_bytes() {
+        let (mut src, mut reader) = duplex(64);
+        let (mut writer, mut dst) = duplex(1);
+        let (_tx, mut rx) = watch::channel(true);
+        src.write_all(b"abcdef").await.unwrap();
+        drop(src);
+        let task = tokio::spawn(async move {
+            copy_with_counter_half_close(
+                &mut reader,
+                &mut writer,
+                &AtomicU64::new(0),
+                &mut rx,
+                Duration::from_millis(120),
+            )
+            .await
+        });
+        for expected in b"abcdef" {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(dst.read_u8().await.unwrap(), *expected);
+        }
+        assert_eq!(task.await.unwrap(), 6);
+    }
 
     #[tokio::test]
     async fn updates_counter_before_eof_and_keeps_bytes_on_reset() {

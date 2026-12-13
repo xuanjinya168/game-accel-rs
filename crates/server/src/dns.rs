@@ -46,10 +46,8 @@ fn is_cache_fresh(entry: &CacheEntry, inserted_at: Instant) -> bool {
 }
 
 fn should_negative_cache(kind: io::ErrorKind) -> bool {
-    !matches!(
-        kind,
-        io::ErrorKind::TimedOut | io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-    )
+    // 系统解析器也可能以 Other 返回临时故障，不能让网络恢复后继续命中失败缓存。
+    matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::InvalidInput)
 }
 
 fn insert_cache(cache: &DnsCache, key: String, entry: CacheEntry) {
@@ -274,6 +272,30 @@ mod tests {
             1,
             "10 concurrent cold lookups must coalesce into exactly 1 upstream resolve"
         );
+    }
+
+    #[tokio::test]
+    async fn dns_recovers_immediately_after_network_failure() {
+        static CACHE: LazyLock<DnsCache> = LazyLock::new(DashMap::new);
+        static INFLIGHT: LazyLock<InflightMap> = LazyLock::new(DashMap::new);
+        let key = "recover.test";
+        let result = resolve_with_loader(&CACHE, &INFLIGHT, key.into(), 53, |_| async {
+            Err(io::Error::from(io::ErrorKind::NetworkUnreachable))
+        })
+        .await;
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::NetworkUnreachable
+        );
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let recovered =
+            resolve_with_loader(&CACHE, &INFLIGHT, key.into(), 53, move |_| async move {
+                Ok(vec![ip])
+            })
+            .await
+            .unwrap();
+        assert_eq!(recovered, vec![SocketAddr::new(ip, 53)]);
+        assert!(!should_negative_cache(io::ErrorKind::Other));
     }
 
     #[tokio::test]

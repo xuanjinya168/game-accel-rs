@@ -221,24 +221,21 @@ pub(crate) async fn open_proxy_tcp_stream(
     ))
 }
 
-/// RAII 守卫：即使中继任务被取消，`stats.active_tcp` 也一定会减回去。
-struct ActiveTcpGuard(Arc<ClientStats>);
+/// 连接正常结束或任务被取消时都要归还计数。
+pub(crate) struct ActiveConnection<'a>(&'a AtomicU64);
 
-impl ActiveTcpGuard {
-    fn new(stats: Arc<ClientStats>) -> Self {
-        stats.active_tcp.fetch_add(1, Ordering::Relaxed);
-        Self(stats)
+impl<'a> ActiveConnection<'a> {
+    pub(crate) fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
     }
 }
 
-impl Drop for ActiveTcpGuard {
+impl Drop for ActiveConnection<'_> {
     fn drop(&mut self) {
-        self.0
-            .active_tcp
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            })
-            .ok();
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
     }
 }
 
@@ -280,10 +277,11 @@ pub(crate) const ANYTLS_DRAIN_IDLE: std::time::Duration = std::time::Duration::f
 /// 这条流沉默达到 `idle` 就中止它。用精确时间戳，所以上传 EOF 之后几毫秒才到的应答
 /// 不会再把中止推到整整第二个窗口（旧的 2 倍、10 秒保留）。
 pub(crate) async fn drain_download_after_upload_eof(
-    d: &mut tokio::task::JoinHandle<bool>,
+    d: impl Future<Output = bool>,
     activity: &RxActivity,
     idle: std::time::Duration,
 ) -> bool {
+    tokio::pin!(d);
     let upload_done_at = tokio::time::Instant::now();
     loop {
         let quiet_since = activity
@@ -291,11 +289,10 @@ pub(crate) async fn drain_download_after_upload_eof(
             .map_or(upload_done_at, |t| t.max(upload_done_at));
         let deadline = quiet_since + idle;
         if tokio::time::Instant::now() >= deadline {
-            d.abort();
             return true;
         }
-        if let Ok(res) = tokio::time::timeout_at(deadline, &mut *d).await {
-            return res.unwrap_or(false);
+        if let Ok(res) = tokio::time::timeout_at(deadline, &mut d).await {
+            return res;
         }
     }
 }
@@ -342,55 +339,46 @@ pub(crate) async fn relay_fast_open<S>(
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let _active_guard = ActiveTcpGuard::new(stats.clone());
+    let _active_guard = ActiveConnection::new(&stats.active_tcp);
     let (mut s_read, mut s_write) = tokio::io::split(stream);
-    let stream_rx = Arc::new(RxActivity::new());
+    let stream_rx = RxActivity::new();
     let (u_eof_tx, mut u_eof_rx) = tokio::sync::watch::channel(false);
     let (d_eof_tx, mut d_eof_rx) = tokio::sync::watch::channel(false);
 
-    let stats_u = stats.clone();
-    let u = tokio::spawn(async move {
+    let u = async {
         let _ = protocol::io::copy_with_counter_half_close(
             &mut s_read,
             &mut proxy_send,
-            &stats_u.tx_bytes,
+            &stats.tx_bytes,
             &mut d_eof_rx,
             HALF_CLOSE_IDLE_TIMEOUT,
         )
         .await;
         proxy_send.finish();
         let _ = u_eof_tx.send(true);
-    });
+    };
 
-    let stats_d = stats.clone();
-    let stream_rx_d = stream_rx.clone();
-    let d = tokio::spawn(async move {
+    let d = async {
         let ok = match protocol {
-            NodeProtocol::Gacl => {
-                let ok = matches!(proxy_recv.read_u8().await, Ok(AUTH_OK));
-                if ok {
-                    let _ = protocol::io::copy_with_counter_half_close(
-                        &mut proxy_recv,
-                        &mut s_write,
-                        &stats_d.rx_bytes,
-                        &mut u_eof_rx,
-                        HALF_CLOSE_IDLE_TIMEOUT,
-                    )
-                    .await;
-                } else if let Some(reply) = fail_reply {
-                    let _ = s_write.write_all(reply).await;
-                }
-                ok
-            }
-            NodeProtocol::Hysteria2 => {
-                let ok = protocol::hy2::read_hy2_tcp_response(&mut proxy_recv)
+            NodeProtocol::Gacl | NodeProtocol::Hysteria2 => {
+                // 只限制开流响应，不能给已建立的全双工长连接施加空闲超时。
+                let response = async {
+                    if protocol == NodeProtocol::Gacl {
+                        matches!(proxy_recv.read_u8().await, Ok(AUTH_OK))
+                    } else {
+                        protocol::hy2::read_hy2_tcp_response(&mut proxy_recv)
+                            .await
+                            .is_ok()
+                    }
+                };
+                let ok = tokio::time::timeout(HALF_CLOSE_IDLE_TIMEOUT, response)
                     .await
-                    .is_ok();
+                    .unwrap_or(false);
                 if ok {
                     let _ = protocol::io::copy_with_counter_half_close(
                         &mut proxy_recv,
                         &mut s_write,
-                        &stats_d.rx_bytes,
+                        &stats.rx_bytes,
                         &mut u_eof_rx,
                         HALF_CLOSE_IDLE_TIMEOUT,
                     )
@@ -404,8 +392,8 @@ where
                 let n = copy_with_stream_counter(
                     &mut proxy_recv,
                     &mut s_write,
-                    &stats_d.rx_bytes,
-                    &stream_rx_d,
+                    &stats.rx_bytes,
+                    &stream_rx,
                 )
                 .await;
                 let ok = !proxy_recv.anytls_dial_failed();
@@ -418,36 +406,28 @@ where
                 ok
             }
         };
-        let _ = s_write.shutdown().await;
         let _ = d_eof_tx.send(true);
+        let _ = tokio::time::timeout(HALF_CLOSE_IDLE_TIMEOUT, s_write.shutdown()).await;
         ok
-    });
+    };
 
-    let ok = if protocol == NodeProtocol::AnyTls {
-        // AnyTLS 的 `cmdFIN` 会关掉整条流（没有半关闭）：
-        // - 服务端先关（`d` 结束）就立刻中止 `u`，让池化的 TLS 会话还回去。
-        // - 本地应用先关（`u` 结束）就继续排空 `d`，只要这条流还在收字节；
-        //   这条流精确沉默达到 `ANYTLS_DRAIN_IDLE` 后再中止（从最后收到的字节算起，
-        //   避免半关闭的流卡住，又没有 2 倍滞后）。
-        let mut u = u;
-        let mut d = d;
-        tokio::select! {
-            d_res = &mut d => {
-                u.abort();
-                d_res.unwrap_or(false)
+    // 双向转发共用父任务。父任务被取消时不会留下独立的上传或下载任务。
+    tokio::pin!(u, d);
+    let ok = tokio::select! {
+        result = &mut d => {
+            if result && protocol != NodeProtocol::AnyTls {
+                u.await;
             }
-            _ = &mut u => {
-                drain_download_after_upload_eof(&mut d, &stream_rx, ANYTLS_DRAIN_IDLE).await
+            result
+        }
+        _ = &mut u => {
+            if protocol == NodeProtocol::AnyTls {
+                // AnyTLS 的 FIN 关闭整条流。本地上传结束后，允许对端继续发送响应。
+                drain_download_after_upload_eof(d, &stream_rx, ANYTLS_DRAIN_IDLE).await
+            } else {
+                d.await
             }
         }
-    } else {
-        let ok = d.await.unwrap_or(false);
-        if ok {
-            let _ = u.await;
-        } else {
-            u.abort();
-        }
-        ok
     };
     if ok {
         Ok(())
@@ -500,13 +480,15 @@ mod tests {
         let idle = Duration::from_millis(300);
         let activity = Arc::new(RxActivity::new());
         let act_d = activity.clone();
-        let mut d = tokio::spawn(async move {
+        let (held, released) = tokio::sync::oneshot::channel::<()>();
+        let d = async move {
+            let _held = held;
             tokio::time::sleep(Duration::from_millis(20)).await;
             act_d.mark();
             std::future::pending::<bool>().await
-        });
+        };
         let started = tokio::time::Instant::now();
-        let ok = drain_download_after_upload_eof(&mut d, &activity, idle).await;
+        let ok = drain_download_after_upload_eof(d, &activity, idle).await;
         let elapsed = started.elapsed();
         assert!(ok);
         assert!(
@@ -515,7 +497,7 @@ mod tests {
             idle + Duration::from_millis(20),
             idle * 2
         );
-        assert!(d.await.unwrap_err().is_cancelled());
+        assert!(released.await.is_err(), "idle download must be cancelled");
     }
 
     #[tokio::test]
@@ -523,16 +505,16 @@ mod tests {
         let idle = Duration::from_millis(200);
         let activity = Arc::new(RxActivity::new());
         let act_d = activity.clone();
-        let mut d = tokio::spawn(async move {
+        let d = async move {
             // 大约 600 毫秒内每 100 毫秒收一次（短于 idle），然后沉默。
             for _ in 0..6 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 act_d.mark();
             }
             std::future::pending::<bool>().await
-        });
+        };
         let started = tokio::time::Instant::now();
-        assert!(drain_download_after_upload_eof(&mut d, &activity, idle).await);
+        assert!(drain_download_after_upload_eof(d, &activity, idle).await);
         let elapsed = started.elapsed();
         assert!(
             elapsed >= Duration::from_millis(780) && elapsed < Duration::from_millis(1100),
@@ -543,11 +525,11 @@ mod tests {
     #[tokio::test]
     async fn drain_returns_download_result_when_it_finishes() {
         let activity = RxActivity::new();
-        let mut d = tokio::spawn(async {
+        let d = async {
             tokio::time::sleep(Duration::from_millis(30)).await;
             false
-        });
-        assert!(!drain_download_after_upload_eof(&mut d, &activity, Duration::from_secs(5)).await);
+        };
+        assert!(!drain_download_after_upload_eof(d, &activity, Duration::from_secs(5)).await);
     }
 
     #[test]

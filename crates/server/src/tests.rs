@@ -11,6 +11,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -53,6 +54,12 @@ impl ServerCertVerifier for TestSkipVerify {
 }
 
 async fn spawn_loopback_quic() -> (Endpoint, quinn::Connection, PathBuf) {
+    spawn_loopback_with_loss(None).await
+}
+
+async fn spawn_loopback_with_loss(
+    loss: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> (Endpoint, quinn::Connection, PathBuf) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let data_path = std::env::temp_dir().join(format!(
         "game-accel-loopback-{}.json",
@@ -73,6 +80,39 @@ async fn spawn_loopback_quic() -> (Endpoint, quinn::Connection, PathBuf) {
     let server_cfg = build_server_config(None, None, "localhost", 0).unwrap();
     let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
     let server_addr = server_ep.local_addr().unwrap();
+
+    // 在本地转发加密后的 QUIC 数据报。认证完成前计数器为 MAX，认证后双向按固定种子丢包。
+    let server_addr = if let Some(drops) = loss.clone() {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut client = None;
+            let mut seed = 17u32;
+            let mut buf = vec![0; 65535];
+            while let Ok((n, from)) = relay.recv_from(&mut buf).await {
+                let to = if from == server_addr {
+                    let Some(peer) = client else { continue };
+                    peer
+                } else {
+                    if from != *client.get_or_insert(from) {
+                        continue;
+                    }
+                    server_addr
+                };
+                if drops.load(Ordering::Relaxed) != u64::MAX {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if seed % 100 < 3 {
+                        drops.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                relay.send_to(&buf[..n], to).await.unwrap();
+            }
+        });
+        addr
+    } else {
+        server_addr
+    };
 
     let ep_bg = server_ep.clone();
     let st_bg = state.clone();
@@ -110,7 +150,66 @@ async fn spawn_loopback_quic() -> (Endpoint, quinn::Connection, PathBuf) {
     let _ = s.finish();
     assert_eq!(r.read_u8().await.unwrap(), AUTH_OK);
 
+    if let Some(drops) = &loss {
+        drops.store(0, Ordering::Relaxed);
+    }
     (client_ep, conn, data_path)
+}
+
+#[tokio::test]
+async fn game_udp_survives_three_percent_quic_loss() {
+    let drops = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let (ep, conn, path) = spawn_loopback_with_loss(Some(drops.clone())).await;
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = TargetAddr::Ip(echo.local_addr().unwrap());
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0; 128];
+        while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
+            echo.send_to(&buf[..n], peer).await.unwrap();
+        }
+    });
+    // 每秒 100 个游戏包。长测沿用同一连接，覆盖序号回绕和 NAT 空闲回收周期。
+    let seconds = std::env::var("GACL_SOAK_SECONDS").map_or(3u64, |s| s.parse().unwrap());
+    assert!((3..=72 * 3600).contains(&seconds));
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sent = 0u64;
+    let mut received = 0u64;
+    let mut last = None;
+    let start = Instant::now();
+    let mut progress = start;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        tokio::select! {
+            _ = tick.tick() => {
+                assert!(progress.elapsed() < Duration::from_secs(2), "game replies stalled");
+                let mut payload = [0;64];
+                payload[..8].copy_from_slice(&sent.to_be_bytes());
+                conn.send_datagram(UdpFrame::encode_parts(1, sent as u16, FLAG_GAME_MODE, &addr, &payload).unwrap()).unwrap();
+                sent += 1;
+            }
+            raw = conn.read_datagram() => {
+                let frame = UdpFrame::decode(raw.unwrap()).unwrap();
+                let id = u64::from_be_bytes(frame.payload[..8].try_into().unwrap());
+                assert!(id < sent);
+                if last.is_none_or(|prev| id > prev) {
+                    last = Some(id);
+                    received += 1;
+                    progress = Instant::now();
+                }
+            }
+        }
+    }
+    let dropped = drops.load(Ordering::Relaxed);
+    echo_task.abort();
+    conn.close(0u32.into(), b"done");
+    ep.close(0u32.into(), b"done");
+    let _ = std::fs::remove_file(path);
+    assert!(dropped > 0);
+    assert!(
+        received * 100 >= sent * 80,
+        "only {received}/{sent} game replies"
+    );
+    eprintln!("game replies {received}/{sent}, injected QUIC drops {dropped}");
 }
 
 #[tokio::test]
@@ -1540,6 +1639,17 @@ async fn full_cone_nat_eviction_releases_socket_and_rebuild_keeps_tx_seq_continu
         vec![b"game-shot-50".to_vec(), b"game-shot-51".to_vec()],
         "late duplicate seq=50 must NOT be delivered twice across NatEntry self-removal + rebuild"
     );
+
+    // QUIC 句柄尚在时也必须能独立释放整张 NAT 表，不能依赖下一轮回收。
+    let active = nat.socket_weak_of_flow(dup_flow).unwrap();
+    drop(nat);
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while active.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("NAT worker retained a socket after manager drop");
 
     game_target_task.abort();
     echo_task.abort();

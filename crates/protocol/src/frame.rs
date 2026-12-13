@@ -12,7 +12,7 @@ pub const ATYP_IPV6: u8 = 0x04;
 pub const FLAG_DUP: u8 = 0b0000_0001;
 pub const FLAG_GAME_MODE: u8 = 0b0000_0010;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TargetAddr {
     Ip(SocketAddr),
     Domain(String, u16),
@@ -161,12 +161,34 @@ pub struct UdpFrame {
 
 impl UdpFrame {
     pub fn encode(&self) -> Result<Bytes> {
-        let mut buf = BytesMut::with_capacity(32 + self.payload.len());
-        buf.put_u16(self.flow_id);
-        buf.put_u16(self.seq);
-        buf.put_u8(self.flags);
-        self.addr.encode_into(&mut buf)?;
-        buf.put_slice(&self.payload);
+        Self::encode_parts(
+            self.flow_id,
+            self.seq,
+            self.flags,
+            &self.addr,
+            &self.payload,
+        )
+    }
+
+    /// 从套接字接收缓冲区直接构造帧，避免先复制到临时 Bytes。
+    pub fn encode_parts(
+        flow_id: u16,
+        seq: u16,
+        flags: u8,
+        addr: &TargetAddr,
+        payload: &[u8],
+    ) -> Result<Bytes> {
+        let addr_len = match addr {
+            TargetAddr::Ip(SocketAddr::V4(_)) => 7,
+            TargetAddr::Ip(SocketAddr::V6(_)) => 19,
+            TargetAddr::Domain(host, _) => 4 + host.len().min(255),
+        };
+        let mut buf = BytesMut::with_capacity(5 + addr_len + payload.len());
+        buf.put_u16(flow_id);
+        buf.put_u16(seq);
+        buf.put_u8(flags);
+        addr.encode_into(&mut buf)?;
+        buf.put_slice(payload);
         Ok(buf.freeze())
     }
 
@@ -191,6 +213,25 @@ impl UdpFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_udp_payload_survives_socket_buffer_reuse() {
+        for addr in [
+            TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
+            TargetAddr::Ip("[::1]:443".parse().unwrap()),
+            TargetAddr::Domain("a".repeat(255), 80),
+        ] {
+            let mut buf = [42; 1200];
+            let bytes = UdpFrame::encode_parts(7, 9, FLAG_GAME_MODE, &addr, &buf).unwrap();
+            buf.fill(0);
+            let frame = UdpFrame::decode(bytes).unwrap();
+            assert_eq!(frame.addr, addr);
+            assert_eq!(frame.payload.as_ref(), &[42; 1200]);
+        }
+        assert!(
+            UdpFrame::encode_parts(0, 0, 0, &TargetAddr::Domain("a".repeat(256), 80), &[]).is_err()
+        );
+    }
 
     #[test]
     fn udp_frame_roundtrip() {

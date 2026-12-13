@@ -15,6 +15,8 @@ const REDACTED: &str = "[REDACTED]";
 pub(crate) struct DiagnosticSnapshot {
     pub(crate) conn_state: ConnState,
     pub(crate) is_admin: bool,
+    pub(crate) quality: Option<protocol::domain::LinkQuality>,
+    pub(crate) last_recovery: Option<(u32, std::time::Duration)>,
     pub(crate) last_error: Option<String>,
     pub(crate) recent_ui_logs: Vec<String>,
 }
@@ -112,6 +114,29 @@ fn build_summary(
         .map(|s| redact_log_text(s, known_secrets))
         .unwrap_or_else(|| "无".to_string());
 
+    let quality = snapshot.quality.map_or_else(
+        || "无实时样本".into(),
+        |sample| {
+            let loss = if cfg
+                .active_node()
+                .is_some_and(|node| !node.protocol.is_tcp())
+            {
+                format!("{:.2}%", sample.loss_percent())
+            } else {
+                "不可用".into()
+            };
+            format!(
+                "RTT {} ms，抖动 {:.1} ms，QUIC 丢包率 {loss}",
+                sample.rtt_ms,
+                sample.jitter_ms()
+            )
+        },
+    );
+    let recovery = snapshot.last_recovery.map_or_else(
+        || "无".into(),
+        |(attempts, elapsed)| format!("{attempts} 次尝试，耗时 {} ms", elapsed.as_millis()),
+    );
+
     format!(
         "GameAccel 诊断摘要\n\
          ==================\n\
@@ -128,6 +153,8 @@ fn build_summary(
          节点统计: 总计 {}（GACL {}, Hysteria2 {}, AnyTLS {}，当前协议 {}）\n\
          订阅数量: {}\n\
          自定义规则: 已启用 {} / 共 {} 条\n\
+         链路质量: {quality}\n\
+         最近自动恢复: {recovery}\n\
          最近错误: {}\n",
         Local::now().format("%Y-%m-%d %H:%M:%S %z"),
         env!("CARGO_PKG_VERSION"),
@@ -465,7 +492,14 @@ mod tests {
             ..AppConfig::default()
         };
         let snap = DiagnosticSnapshot {
-            conn_state: ConnState::Disconnected,
+            conn_state: ConnState::Connected,
+            quality: Some(protocol::domain::LinkQuality {
+                rtt_ms: 45,
+                jitter_tenths_ms: 12,
+                loss_bps: 120,
+                dup_active: true,
+            }),
+            last_recovery: Some((2, std::time::Duration::from_millis(1350))),
             is_admin: false,
             last_error: Some(format!("auth failed with {secret}")),
             recent_ui_logs: vec![format!("[12:00:00] tried {secret}")],
@@ -477,6 +511,8 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"PK\x05\x06"));
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("summary.txt"));
+        assert!(text.contains("RTT 45 ms，抖动 1.2 ms，QUIC 丢包率 1.20%"));
+        assert!(text.contains("2 次尝试，耗时 1350 ms"));
         assert!(text.contains("config-redacted.json"));
         assert!(text.contains("app-tail.log"));
         assert!(text.contains("ui-recent.log"));

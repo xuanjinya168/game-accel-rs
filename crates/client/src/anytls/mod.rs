@@ -26,7 +26,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -43,6 +42,14 @@ const HEARTBEAT_MAX_CONSECUTIVE_TIMEOUTS: u32 = 2;
 /// 控制连接失联后静默重建的总超时预算。
 const CONTROL_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const UOT_FLOW_SAFETY_IDLE_TIMEOUT: Duration = Duration::from_secs(200);
+
+// 首次探测随最近的 RTT 调整。出现一次超时后恢复完整预算，避免短时抖动触发重建。
+fn heartbeat_budget(rtt_ms: u64, failures: u32) -> Duration {
+    if failures > 0 {
+        return HEARTBEAT_TIMEOUT;
+    }
+    Duration::from_millis(rtt_ms.saturating_mul(6).max(2000)).min(HEARTBEAT_TIMEOUT)
+}
 
 /// 单个节点的池化 AnyTLS v2 客户端传输（TCP 流加 UoT v2 的 UDP 流）。
 pub(crate) struct AnyTlsClient {
@@ -67,7 +74,7 @@ pub(crate) struct AnyTlsClient {
     closed_rx: watch::Receiver<bool>,
     close_reason: Mutex<Option<String>>,
     udp_flow_gen: AtomicU64,
-    udp_flows: DashMap<u16, (u64, mpsc::Sender<(TargetAddr, Bytes)>)>,
+    udp_flows: UdpFlows,
     _cleanup_task: AbortOnDrop,
 }
 
@@ -258,12 +265,13 @@ impl AnyTlsClient {
         !self.is_closed() && self.current_control_session().is_closed()
     }
 
-    pub(crate) fn rtt_ms(&self) -> u64 {
-        self.rtt_ms.load(Ordering::Relaxed)
-    }
-
     fn heartbeat_timeout(&self) -> Duration {
-        Duration::from_millis(self.heartbeat_timeout_ms.load(Ordering::Relaxed))
+        let cap = self.heartbeat_timeout_ms.load(Ordering::Relaxed);
+        heartbeat_budget(
+            self.rtt_ms.load(Ordering::Relaxed),
+            self.consecutive_heartbeat_timeouts.load(Ordering::Acquire),
+        )
+        .min(Duration::from_millis(cap))
     }
 
     #[cfg(test)]
@@ -284,7 +292,7 @@ impl AnyTlsClient {
         if self.is_closed() {
             return None;
         }
-        let timeout = self.heartbeat_timeout();
+        let timeout = Duration::from_millis(self.heartbeat_timeout_ms.load(Ordering::Relaxed));
         let recovery_budget = CONTROL_RECOVERY_TIMEOUT.max(timeout);
         let seq = self.session_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let mut closed_rx = self.closed_rx.clone();
@@ -500,10 +508,13 @@ impl AnyTlsClient {
             Some(self.all_sessions.clone()),
         )
         .await?;
-        self.all_sessions
-            .lock()
-            .unwrap()
-            .insert(seq, Arc::downgrade(&sess));
+        let mut all = self.all_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() || sess.is_closed() {
+            drop(all);
+            sess.close();
+            bail!("AnyTLS 会话已关闭");
+        }
+        all.insert(seq, Arc::downgrade(&sess));
         Ok(sess)
     }
 
@@ -517,9 +528,10 @@ impl AnyTlsClient {
             bail!("AnyTLS 客户端已关闭");
         }
         if let Some(reused) = self.pop_idle_session() {
-            match reused.open_stream(target, true).await {
-                Ok(pair) => return Ok(pair),
-                Err(_) => reused.close(),
+            let guard = SessionCloseGuard::new(reused);
+            if let Ok(pair) = guard.session().open_stream(target, true).await {
+                guard.disarm();
+                return Ok(pair);
             }
         }
         let fresh = SessionCloseGuard::new(self.dial_pooled_session().await?);
@@ -579,9 +591,17 @@ impl AnyTlsClient {
                 .lock()
                 .unwrap()
                 .insert(seq, Arc::downgrade(&fresh));
-            *self.uot_session.lock().unwrap() = Some(fresh.clone());
+            let mut slot = self.uot_session.lock().unwrap();
+            if self.is_closed() {
+                drop(slot);
+                fresh.close();
+                bail!("AnyTLS 客户端已关闭");
+            }
+            fresh.watch_uot(Duration::from_secs(3), HEARTBEAT_TIMEOUT);
+            *slot = Some(fresh.clone());
             fresh
         };
+        drop(_dial_guard);
         sess.open_stream(target, false).await
     }
 
@@ -596,27 +616,49 @@ impl AnyTlsClient {
         if self.is_closed() {
             return false;
         }
-        if let Some(entry) = self.udp_flows.get(&flow_id).map(|e| (e.0, e.1.clone())) {
-            match entry.1.try_send((dst.clone(), payload.clone())) {
-                Ok(()) | Err(TrySendError::Full(_)) => return true,
-                Err(TrySendError::Closed(_)) => {
-                    self.udp_flows
-                        .remove_if(&flow_id, |_, (gen_id, _)| *gen_id == entry.0);
+        let Some((dst, payload)) = enqueue_existing_udp(&self.udp_flows, flow_id, (dst, payload))
+        else {
+            return true;
+        };
+
+        // 仅新流查分发表，旧流迟到的回包不能交给复用同一 ID 的新消费者。
+        let Some(reply) = udp_dispatch.get(&flow_id) else {
+            return true;
+        };
+        let mut entry = self.udp_flows.entry(flow_id);
+        if self.is_closed() {
+            return false;
+        }
+        // 另一发送方可能已在两次查表之间完成建流。
+        let first = match &mut entry {
+            dashmap::mapref::entry::Entry::Occupied(existing) => {
+                match existing.get().tx.try_send((dst, payload)) {
+                    Ok(()) | Err(TrySendError::Full(_)) => return true,
+                    Err(TrySendError::Closed(packet)) => packet,
                 }
             }
-        }
-
-        let flow_gen = self.udp_flow_gen.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel::<(TargetAddr, Bytes)>(256);
-        let _ = tx.try_send((dst, payload));
-        // 重要：唯一的 `mpsc::Sender` 留在 `self.udp_flows` 里（绝不把克隆传进 `run_uot_flow`），
-        // 这样 `release_udp_flow` 会立刻关掉 `rx`。
-        self.udp_flows.insert(flow_id, (flow_gen, tx));
-
+            dashmap::mapref::entry::Entry::Vacant(_) => (dst, payload),
+        };
+        let generation = self.udp_flow_gen.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(256);
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let _ = tx.try_send(first);
+        entry.insert(UdpFlow {
+            generation,
+            tx,
+            _stop: stop,
+        });
         let client = self.clone();
-        let dispatch = udp_dispatch.clone();
+        let reply = reply.clone();
         tokio::spawn(async move {
-            run_uot_flow(client, flow_id, flow_gen, rx, dispatch).await;
+            tokio::select! {
+                biased;
+                _ = cancelled => return,
+                _ = run_uot_flow(&client, flow_id, rx, reply) => {}
+            }
+            client
+                .udp_flows
+                .remove_if(&flow_id, |_, flow| flow.generation == generation);
         });
         true
     }
@@ -626,73 +668,83 @@ impl AnyTlsClient {
     }
 }
 
-async fn run_uot_flow(
-    client: Arc<AnyTlsClient>,
+struct UdpFlow {
+    generation: u64,
+    tx: mpsc::Sender<(TargetAddr, Bytes)>,
+    // 释放时立即取消等待拨号、排队或半帧读取，不再排空失效的数据报。
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+type UdpFlows = DashMap<u16, UdpFlow>;
+
+/// 已有流直接接收数据报的所有权。队列满时只丢当前包，流不存在或已关闭时交还原包用于重建。
+fn enqueue_existing_udp(
+    flows: &UdpFlows,
     flow_id: u16,
-    flow_gen: u64,
+    packet: (TargetAddr, Bytes),
+) -> Option<(TargetAddr, Bytes)> {
+    let Some(entry) = flows.get(&flow_id) else {
+        return Some(packet);
+    };
+    match entry.tx.try_send(packet) {
+        Ok(()) | Err(TrySendError::Full(_)) => None,
+        Err(TrySendError::Closed(packet)) => Some(packet),
+    }
+}
+
+async fn run_uot_flow(
+    client: &AnyTlsClient,
+    flow_id: u16,
     mut rx: mpsc::Receiver<(TargetAddr, Bytes)>,
-    dispatch: UdpDispatchMap,
+    reply: mpsc::Sender<UdpFrame>,
 ) {
     let magic = TargetAddr::Domain(UOT_V2_MAGIC_HOST.to_string(), 0);
-    let Ok((mut send, mut recv)) = client.open_uot_stream(&magic).await else {
-        remove_udp_flow_if_same(&client, flow_id, flow_gen);
-        return;
+    let (mut send, mut recv) = match client.open_uot_stream(&magic).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            debug!(flow_id, %error, "AnyTLS UDP 建流失败");
+            return;
+        }
     };
-
     let zero_addr = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
     let req = UotRequest {
         is_connect: false,
         destination: zero_addr.clone(),
     };
-    if req.write_to(&mut send).await.is_err() {
-        remove_udp_flow_if_same(&client, flow_id, flow_gen);
+    if let Err(error) = req.write_to(&mut send).await {
+        debug!(flow_id, %error, "AnyTLS UDP 请求发送失败");
         return;
     }
-
-    let mut rx_task = tokio::spawn(async move {
+    // 每个方向各保留一个 future。另一方向有进展时不重启尚未读完的 UoT 帧。
+    let download = async {
         while let Ok((addr, payload)) = read_uot_packet(&mut recv, false, &zero_addr).await {
-            if let Some(flow_tx) = dispatch.get(&flow_id) {
-                let _ = flow_tx.try_send(UdpFrame {
-                    flow_id,
-                    seq: 0,
-                    flags: 0,
-                    addr,
-                    payload,
-                });
-            } else {
+            if let Err(TrySendError::Closed(_)) = reply.try_send(UdpFrame {
+                flow_id,
+                seq: 0,
+                flags: 0,
+                addr,
+                payload,
+            }) {
                 break;
             }
         }
-    });
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut rx_task => break,
-            pkt_res = tokio::time::timeout(UOT_FLOW_SAFETY_IDLE_TIMEOUT, rx.recv()) => {
-                match pkt_res {
-                    Ok(Some((dst, payload))) => {
-                        let Ok(pkt) = encode_uot_packet(false, &dst, &payload) else {
-                            continue;
-                        };
-                        if send.write_all(&pkt).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
-                }
+    };
+    let upload = async {
+        while let Ok(Some((dst, payload))) =
+            tokio::time::timeout(UOT_FLOW_SAFETY_IDLE_TIMEOUT, rx.recv()).await
+        {
+            let Ok(pkt) = encode_uot_packet(false, &dst, &payload) else {
+                continue;
+            };
+            if send.send_packet(pkt).await.is_err() {
+                break;
             }
         }
+    };
+    tokio::select! {
+        _ = download => {}
+        _ = upload => {}
     }
-    send.finish();
-    rx_task.abort();
-    remove_udp_flow_if_same(&client, flow_id, flow_gen);
-}
-
-fn remove_udp_flow_if_same(client: &AnyTlsClient, flow_id: u16, flow_gen: u64) {
-    client
-        .udp_flows
-        .remove_if(&flow_id, |_, (cur_gen, _)| *cur_gen == flow_gen);
 }
 
 pub(crate) fn parse_server_name(
@@ -755,9 +807,46 @@ mod tests {
     use super::session::WriteCmd;
     use super::*;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn heartbeat_budget_is_bounded_and_tolerates_a_second_slow_probe() {
+        assert_eq!(heartbeat_budget(40, 0), Duration::from_secs(2));
+        assert_eq!(heartbeat_budget(500, 0), Duration::from_secs(3));
+        assert_eq!(heartbeat_budget(u64::MAX, 0), HEARTBEAT_TIMEOUT);
+        assert_eq!(heartbeat_budget(40, 1), HEARTBEAT_TIMEOUT);
+    }
+
+    #[test]
+    fn udp_queue_preserves_packet_on_rebuild_and_drops_only_overflow() {
+        let flows = UdpFlows::new();
+        let packet = |data| {
+            (
+                TargetAddr::Domain("game.test".into(), 1234),
+                Bytes::from_static(data),
+            )
+        };
+        let first = enqueue_existing_udp(&flows, 7, packet(b"first")).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        flows.insert(
+            7,
+            UdpFlow {
+                generation: 1,
+                tx,
+                _stop: oneshot::channel().0,
+            },
+        );
+        assert!(enqueue_existing_udp(&flows, 7, first).is_none());
+        assert!(enqueue_existing_udp(&flows, 7, packet(b"overflow")).is_none());
+        assert_eq!(rx.try_recv().unwrap(), packet(b"first"));
+        drop(rx);
+        assert_eq!(
+            enqueue_existing_udp(&flows, 7, packet(b"retry")),
+            Some(packet(b"retry"))
+        );
+    }
 
     /// 即使写队列已满（`WriteCmd::Close` 入不了队）、写端又堵在一个不再读的对端上，
     /// `close()` 也必须结束写任务并释放操作系统套接字。
@@ -1022,6 +1111,68 @@ mod tests {
         assert_eq!(fin_sid, slow_sid);
     }
 
+    #[tokio::test]
+    async fn missing_uot_synack_does_not_disconnect_other_streams() {
+        use protocol::anytls::{CMD_FIN, CMD_PSH, CMD_SERVER_SETTINGS, encode_frame, read_frame};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = test_tls_acceptor();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            read_anytls_auth_header(&mut tls).await.unwrap();
+            tls.write_all(&encode_frame(CMD_SERVER_SETTINGS, 0, b"v=2").unwrap())
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            // 不确认第二条流，等客户端单独关闭它，再往第一条流发送数据。
+            while let Ok((h, _)) = read_frame(&mut tls).await {
+                if h.cmd == CMD_FIN && h.stream_id == 2 {
+                    tls.write_all(&encode_frame(CMD_PSH, 1, b"ok").unwrap())
+                        .await
+                        .unwrap();
+                    tls.flush().await.unwrap();
+                }
+            }
+        });
+        let sess = AnyTlsSession::dial(
+            1,
+            addr,
+            ServerName::try_from("localhost").unwrap(),
+            "pw",
+            Arc::new(build_rustls_client_config(true, None)),
+            Arc::new(RwLock::new(PaddingFactory::default_scheme())),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        sess.set_evict_slow_streams(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sess.peer_version() != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let target = TargetAddr::Domain(UOT_V2_MAGIC_HOST.into(), 0);
+        let (_tx, mut rx) = sess.open_stream(&target, false).await.unwrap();
+        let _stuck = sess.open_stream(&target, false).await.unwrap();
+        let mut buf = [0; 2];
+        let result = tokio::time::timeout(Duration::from_secs(5), rx.read_exact(&mut buf)).await;
+        assert!(
+            !sess.is_closed(),
+            "one missing SYNACK closed the shared UoT session"
+        );
+        result.unwrap().unwrap();
+        assert_eq!(&buf, b"ok");
+        sess.close();
+        srv.await.unwrap();
+    }
+
     async fn read_anytls_auth_header(
         rd: &mut (impl tokio::io::AsyncRead + Unpin),
     ) -> std::io::Result<()> {
@@ -1123,6 +1274,86 @@ mod tests {
         assert!(!client.is_closed());
         assert_eq!(client.current_control_session().seq, initial_seq);
 
+        client.close_all();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn uot_blackhole_only_replaces_the_udp_session() {
+        use protocol::anytls::{
+            CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_SYN, encode_frame, read_frame,
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = test_tls_acceptor();
+        let srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    if read_anytls_auth_header(&mut tls).await.is_err() {
+                        return;
+                    }
+                    let mut data_session = false;
+                    while let Ok((hdr, _)) = read_frame(&mut tls).await {
+                        if hdr.cmd == CMD_SYN {
+                            data_session = true;
+                        }
+                        if hdr.cmd == CMD_HEART_REQUEST && !data_session {
+                            tls.write_all(
+                                &encode_frame(CMD_HEART_RESPONSE, hdr.stream_id, &[]).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                            tls.flush().await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let (client, _) = AnyTlsClient::connect(addr, "localhost", "pw", true)
+            .await
+            .unwrap();
+        // 在共享连接还未拨通时释放流，不能等到排队的拨号结束才释放回包通道。
+        let dispatch = UdpDispatchMap::default();
+        let (tx, mut replies) = mpsc::channel(1);
+        dispatch.insert(7, tx);
+        let dial = client.uot_dial_lock.lock().await;
+        let dst = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
+        assert!(client.send_udp(7, dst, Bytes::from_static(b"query"), &dispatch));
+        tokio::task::yield_now().await;
+        client.release_udp_flow(7);
+        dispatch.remove(&7);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), replies.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(dial);
+        let control = client.current_control_session();
+        let target = TargetAddr::Domain(UOT_V2_MAGIC_HOST.into(), 0);
+        // 模拟一条在两次采样之间就结束的 DNS 流，仍须识别没有回应的共享连接。
+        drop(client.open_uot_stream(&target).await.unwrap());
+        let first = client.uot_session.lock().unwrap().clone().unwrap();
+        first.watch_uot(Duration::from_millis(10), Duration::from_millis(40));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !first.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(client.refresh_rtt().await.is_some());
+        assert!(Arc::ptr_eq(&control, &client.current_control_session()));
+        let _new_stream = client.open_uot_stream(&target).await.unwrap();
+        assert_ne!(
+            first.seq,
+            client.uot_session.lock().unwrap().as_ref().unwrap().seq
+        );
         client.close_all();
         srv.abort();
     }

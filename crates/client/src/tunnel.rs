@@ -13,7 +13,7 @@ use crate::rules::Route;
 use anyhow::Result;
 use bytes::Bytes;
 use protocol::frame::{FLAG_GAME_MODE, TargetAddr, UdpFrame};
-use protocol::pacer::{UdpDupPacer, send_datagram_checked};
+use protocol::pacer::{DatagramSendOutcome, UdpDupPacer, send_datagram_checked};
 use protocol::share::NodeProtocol;
 use quinn::Connection;
 use std::sync::Arc;
@@ -176,10 +176,13 @@ impl TunnelSession {
     }
 
     pub fn release_flow(&self, flow_id: u16) {
-        self.udp_dispatch.remove(&flow_id);
-        if let TunnelTransport::AnyTls { client } = &self.transport {
-            client.release_udp_flow(flow_id);
-        }
+        // 在 ID 重新可用前，先摘掉它对应的 AnyTLS 发送队列。
+        self.udp_dispatch.remove_if(&flow_id, |_, _| {
+            if let TunnelTransport::AnyTls { client } = &self.transport {
+                client.release_udp_flow(flow_id);
+            }
+            true
+        });
     }
 
     /// 打开一条被代理的双向 TCP 流，并写入对应协议的打开头
@@ -249,12 +252,8 @@ impl TunnelSession {
                             payload,
                         };
                         if let Ok(encoded) = frame.encode() {
-                            if !send_datagram_checked(udp_conn, encoded.clone()) {
-                                return false;
-                            }
-                            if use_game_dup {
-                                pacer.schedule_dup(encoded);
-                            }
+                            return pacer.send(udp_conn, encoded, use_game_dup)
+                                != DatagramSendOutcome::Closed;
                         }
                         true
                     }

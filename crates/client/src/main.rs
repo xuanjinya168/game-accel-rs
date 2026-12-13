@@ -167,7 +167,7 @@ async fn main() -> Result<()> {
     };
 
     // 已建立的会话掉了就重连（和 GUI 一样）：`NetworkChanged` 或 `TunnelLost`，
-    // 例如主隧道在 2 秒路由监视确认 2 次采样之前就发现了网卡切换。
+    // 例如主隧道在 1 秒路由监视确认 2 次采样之前就发现了网卡切换。
     // `Ok(())` 严格只留给调用方要求的停止。
     // 恢复期间，暂时的建立失败（DNS 还没回来、握手超时）按退避继续重试；
     // 永久性的（认证被拒绝、端口被占用）仍然退出。
@@ -193,6 +193,10 @@ async fn main() -> Result<()> {
                         }
                     }
                     _ = tokio::time::sleep(pause) => {}
+                    _ = client::netwatch::wait_for_usable_route_change(), if pause > client::netwatch::POLL_INTERVAL * 2 => {
+                        policy.step = 0;
+                        warn!("本地网络已恢复，提前结束退避并重试");
+                    }
                 }
             }
             None => return Err(err),
@@ -287,7 +291,7 @@ mod tests {
     fn primary_tunnel_drop_before_netwatch_enters_recovery_and_keeps_retrying() {
         let mut p = CliReconnect::default();
         // 隧道先掉（例如 TUN 关掉时 Wi-Fi 切换导致套接字重置，早于 netwatch 的
-        // 2 乘 2 秒确认）：CLI 必须进入恢复，并在 DNS 和连接错误中继续重试。
+        // 2 乘 1 秒确认）：CLI 必须进入恢复，并在 DNS 和连接错误中继续重试。
         assert_eq!(
             p.on_session_end(&tunnel_lost(), Duration::from_secs(15)),
             Some(Duration::from_millis(500))

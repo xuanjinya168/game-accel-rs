@@ -53,6 +53,9 @@ impl Drop for StreamGuard {
         {
             let evicted = {
                 let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+                if self.session.is_closed() {
+                    return;
+                }
                 guard.insert(self.session.seq, (Instant::now(), self.session.clone()));
                 let mut extra = Vec::new();
                 while guard.len() > MAX_IDLE_SESSIONS {
@@ -91,6 +94,22 @@ impl AnyTlsSendHalf {
             guard,
             reserve_fut: None,
         }
+    }
+
+    /// 已组帧的 UoT 包直接移入写队列。写任务按 MAX_PSH_PAYLOAD 切分。
+    pub(super) async fn send_packet(&mut self, data: Bytes) -> io::Result<()> {
+        let session = &self.guard.session;
+        let stream_id = self.guard.stream_id;
+        let permit = session
+            .write_tx
+            .reserve()
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if session.is_closed() || !session.streams.contains_key(&stream_id) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        permit.send(WriteCmd::Data { stream_id, data });
+        Ok(())
     }
 
     /// AnyTLS 没有半关闭命令（`cmdFIN` 会结束整条流），所以这里的半关闭故意是空操作；

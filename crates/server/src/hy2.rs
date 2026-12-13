@@ -17,9 +17,8 @@ use protocol::frame::TargetAddr;
 pub(crate) use protocol::hy2::encode_varint;
 pub(crate) use protocol::hy2::read_varint;
 use protocol::hy2::{
-    HY2_TCP_STREAM_TYPE, Hy2UdpReassembler, decode_hy2_udp_message, encode_h3_control_stream,
-    encode_hy2_udp_datagrams, header_val, parse_hy2_addr, read_h3_headers, write_h3_response,
-    write_varint,
+    HY2_TCP_STREAM_TYPE, Hy2UdpReassembler, encode_h3_control_stream, encode_hy2_udp_datagrams,
+    header_val, parse_hy2_addr, read_h3_headers, write_h3_response, write_varint,
 };
 use protocol::sniff::extract_root_domain;
 use protocol::unix_now_secs as now_secs;
@@ -207,38 +206,41 @@ pub(crate) async fn handle_hy2_connection(
     res
 }
 
-fn hy2_datagram_needs_dns(raw: &[u8]) -> bool {
-    let Ok(msg) = decode_hy2_udp_message(raw) else {
-        return false;
-    };
-    matches!(parse_hy2_addr(&msg.addr), Ok(TargetAddr::Domain(..)))
-}
-
 async fn run_hy2_session(conn: quinn::Connection, ctx: Arc<StreamContext>) -> Result<()> {
     let udp_nat = Arc::new(Hy2UdpManager::new(conn.clone(), ctx.clone()));
     let dgram_conn = conn.clone();
     let dgram_nat = udp_nat.clone();
     // 以 IP 为目标的（游戏）UDP 数据报在线内处理，以保住分片顺序，并避免按包拉起任务或丢掉许可；
-    // 只有域名目标才把 DNS 卸到 `resolve_slots` 上。
-    let resolve_slots = Arc::new(tokio::sync::Semaphore::new(32));
+    // 只有域名目标才把 DNS 交给有上限的后台任务。
     let dgram_task = tokio::spawn(async move {
+        let mut domains = crate::nat::DomainTasks::default();
+        // 重组在同一个接收循环内完成，只有完整的域名数据报才占用 DNS 并发名额。
+        let mut reasm = Hy2UdpReassembler::default();
         while let Ok(data) = dgram_conn.read_datagram().await {
-            if hy2_datagram_needs_dns(&data) {
-                let nat = dgram_nat.clone();
-                match resolve_slots.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(e) = nat.handle_datagram(data).await {
-                                debug!("hy2 udp datagram error: {:#}", e);
-                            }
-                        });
-                    }
-                    Err(_) => {
-                        debug!("dropping domain-targeted hy2 udp datagram: dns resolve queue full");
-                    }
+            let (session_id, _, addr, payload) = match reasm.decode(data) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                Err(error) => {
+                    debug!(%error, "invalid hy2 datagram");
+                    continue;
                 }
-            } else if let Err(e) = dgram_nat.handle_datagram(data).await {
+            };
+            let Ok(target) = parse_hy2_addr(&addr) else {
+                continue;
+            };
+            if matches!(target, TargetAddr::Domain(..)) {
+                let nat = dgram_nat.clone();
+                if !domains.try_spawn(async move {
+                    if let Err(e) = nat.handle_datagram(session_id, target, addr, payload).await {
+                        debug!("hy2 udp datagram error: {:#}", e);
+                    }
+                }) {
+                    debug!("dropping domain-targeted hy2 udp datagram: dns resolve queue full");
+                }
+            } else if let Err(e) = dgram_nat
+                .handle_datagram(session_id, target, addr, payload)
+                .await
+            {
                 debug!("hy2 udp datagram error: {:#}", e);
             }
         }
@@ -386,10 +388,16 @@ struct Hy2UdpManager {
     closed: AtomicBool,
     sessions: Arc<DashMap<u32, Arc<Hy2UdpSession>>>,
     create_lock: Mutex<()>,
-    reasm: Mutex<Hy2UdpReassembler>,
     ctx: Arc<StreamContext>,
     tx_packet_id: Arc<AtomicU16>,
     reaper: JoinHandle<()>,
+}
+
+impl Drop for Hy2UdpManager {
+    fn drop(&mut self) {
+        self.reaper.abort();
+        self.sessions.clear();
+    }
 }
 
 impl Hy2UdpManager {
@@ -413,7 +421,6 @@ impl Hy2UdpManager {
             closed: AtomicBool::new(false),
             sessions,
             create_lock: Mutex::new(()),
-            reasm: Mutex::new(Hy2UdpReassembler::default()),
             ctx,
             tx_packet_id: Arc::new(AtomicU16::new(1)),
             reaper,
@@ -427,42 +434,19 @@ impl Hy2UdpManager {
         self.sessions.clear();
     }
 
-    async fn handle_datagram(&self, raw: Bytes) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let msg = decode_hy2_udp_message(&raw)?;
-        if msg.frag_count == 0 || msg.frag_id >= msg.frag_count {
-            return Ok(());
-        }
-
-        let initial_port = parse_hy2_addr(&msg.addr)
-            .map(|t| match t {
-                TargetAddr::Ip(a) => a.port(),
-                TargetAddr::Domain(_, p) => p,
-            })
-            .unwrap_or(0);
-        let session = self.get_or_create_session(msg.session_id, initial_port)?;
-        session.last_active.store(now_secs(), Ordering::Relaxed);
-
-        let (addr_str, payload): (String, Bytes) = if msg.frag_count == 1 {
-            (msg.addr, Bytes::copy_from_slice(msg.data))
-        } else {
-            let assembled = {
-                let mut reasm = self.reasm.lock().unwrap_or_else(|e| e.into_inner());
-                reasm.push(msg)
-            };
-            let Some((_, _, addr_s, data)) = assembled else {
-                return Ok(());
-            };
-            (addr_s, data)
-        };
-
-        let target = parse_hy2_addr(&addr_str)?;
+    async fn handle_datagram(
+        &self,
+        session_id: u32,
+        target: TargetAddr,
+        addr_str: String,
+        payload: Bytes,
+    ) -> Result<()> {
         let target_port = match &target {
             TargetAddr::Ip(a) => a.port(),
             TargetAddr::Domain(_, p) => *p,
         };
+        let session = self.get_or_create_session(session_id, target_port)?;
+        session.last_active.store(now_secs(), Ordering::Relaxed);
         session
             .idle_timeout_secs
             .fetch_max(idle_timeout_for_port(target_port), Ordering::Relaxed);
@@ -511,7 +495,7 @@ impl Hy2UdpManager {
                     session.seen_full.store(true, Ordering::Relaxed);
                     false
                 } else {
-                    let inserted = seen.insert(addr_str.clone());
+                    let inserted = !seen.contains(&addr_str) && seen.insert(addr_str.clone());
                     if seen.len() >= 64 {
                         session.seen_full.store(true, Ordering::Relaxed);
                     }
@@ -580,7 +564,7 @@ impl Hy2UdpManager {
         let rx_last = last_active.clone();
         let rx_alive = alive.clone();
         let rx_pid = self.tx_packet_id.clone();
-        let rx_sessions = self.sessions.clone();
+        let rx_sessions = Arc::downgrade(&self.sessions);
 
         let rx_task = tokio::spawn(async move {
             let _alive_guard = Hy2AliveGuard(rx_alive);
@@ -620,8 +604,9 @@ impl Hy2UdpManager {
                     }
                 }
             }
-            drop(_alive_guard);
-            rx_sessions.remove_if(&session_id, |_, s| !s.is_alive());
+            if let Some(sessions) = rx_sessions.upgrade() {
+                sessions.remove_if(&session_id, |_, s| Arc::ptr_eq(&s.alive, &_alive_guard.0));
+            }
         });
 
         let entry = Arc::new(Hy2UdpSession {

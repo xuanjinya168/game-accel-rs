@@ -305,7 +305,7 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
         let mut pkt = vec![0x00, 0x00, 0x00, 0x01, 8, 8, 8, 8, 0, 53];
         pkt.extend_from_slice(msg);
         local_udp.send_to(&pkt, udp_relay).await.unwrap();
-        let mut rbuf = [0u8; 256];
+        let mut rbuf = vec![0u8; 65535];
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), local_udp.recv_from(&mut rbuf))
             .await
             .expect("udp echo timeout")
@@ -614,11 +614,16 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
             u16::from_be_bytes([rep[8], rep[9]]),
         );
         let local_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let msg = format!("anytls-udp-{idx}");
+        // 超过原 2048 字节本地缓冲，同时保持在 macOS 默认单次 UDP 发送上限以内。
+        let msg = if idx == 0 {
+            "z".repeat(8192)
+        } else {
+            format!("anytls-udp-{idx}")
+        };
         let mut pkt = vec![0x00, 0x00, 0x00, 0x01, 8, 8, 8, 8, 0, 53];
         pkt.extend_from_slice(msg.as_bytes());
         local_udp.send_to(&pkt, udp_relay).await.unwrap();
-        let mut rbuf = [0u8; 256];
+        let mut rbuf = vec![0u8; 65535];
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), local_udp.recv_from(&mut rbuf))
             .await
             .expect("AnyTLS UoT udp echo timeout")
@@ -645,6 +650,17 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
         uot_fins.load(Ordering::Relaxed) - fins_before_udp
     );
 
+    // 故意保留未完成握手及一个空闲的 UDP ASSOCIATE，主会话退出必须收回这两条连接。
+    let mut idle = tokio::net::TcpStream::connect(free_port).await.unwrap();
+    idle.write_all(&[5]).await.unwrap();
+    let mut ctrl = tokio::net::TcpStream::connect(free_port).await.unwrap();
+    ctrl.write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0; 12];
+    ctrl.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[..4], [5, 0, 5, 0]);
+
     let _ = shut_tx.send(true);
     let clean_exit = tokio::time::timeout(Duration::from_secs(3), client_task)
         .await
@@ -654,6 +670,14 @@ async fn anytls_client_end_to_end_probe_socks5_tcp_and_udp_loopback() {
         clean_exit.is_ok(),
         "user-requested shutdown must return Ok(())"
     );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for stream in [&mut idle, &mut ctrl] {
+            assert!(!matches!(stream.read(&mut [0]).await, Ok(n) if n > 0));
+        }
+    })
+    .await
+    .expect("old proxy clients survived session shutdown");
+    assert_eq!(stats.active_udp.load(Ordering::Relaxed), 0);
     srv_task.abort();
 }
 
@@ -817,4 +841,35 @@ fn resolve_session_exit_preserves_tunnel_lost_when_tun_is_enabled() {
     );
     let c3 = classify(&out3.unwrap_err());
     assert!(!c3.is_tunnel_lost() && c3.is_retryable());
+}
+
+#[tokio::test]
+async fn stalled_secondary_cannot_block_primary_and_both_stop_together() {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (held, mut released) = tokio::sync::oneshot::channel::<()>();
+    let _task = super::spawn_link_monitors(
+        async move {
+            ready_rx.await.unwrap();
+            progress_tx.send(()).unwrap();
+            let _ = stop_rx.await;
+        },
+        async move {
+            ready_tx.send(()).unwrap();
+            let _held = held;
+            std::future::pending::<()>().await;
+        },
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(1), progress_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    stop_tx.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut released)
+            .await
+            .unwrap()
+            .is_err()
+    );
 }

@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 
-/// 连续重连尝试之间的退避：1、2、4、8、16，然后 30 秒。
+/// 连续重连尝试之间的退避：0.5、2、4、8、16，然后 30 秒。
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// 连续失败这么多次就放弃（大约试了 4.5 分钟）。
 const MAX_ATTEMPTS: u32 = 12;
-/// 会话至少维持这么久就算稳定：下一次掉线从 1 秒重新开始。
+/// 会话至少维持这么久就算稳定：下一次掉线从 500 毫秒重新开始。
 const STABLE_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default)]
@@ -12,19 +12,31 @@ pub(crate) struct ReconnectPolicy {
     /// 最近一次已安排的尝试序号，从 1 开始；不在重连连续失败里时为 0。
     attempt: u32,
     next_at: Option<Instant>,
+    recovery_started: Option<Instant>,
+    recovery_attempts: u32,
+    pub(crate) last_recovery: Option<(u32, Duration)>,
     connected_since: Option<Instant>,
 }
 
 impl ReconnectPolicy {
     fn backoff(attempt: u32) -> Duration {
+        if attempt == 1 {
+            return Duration::from_millis(500);
+        }
         Duration::from_secs(1u64 << (attempt - 1).min(5)).min(MAX_BACKOFF)
     }
 
     /// 隧道起来了。失败计数要等这次会话证明稳定（见 `dropped`）才清掉，
     /// 这样来回抖的服务端不会被 1 秒一次地打。
-    pub(crate) fn connected(&mut self, now: Instant) {
+    pub(crate) fn connected(&mut self, now: Instant) -> Option<(u32, Duration)> {
         self.next_at = None;
         self.connected_since = Some(now);
+        let attempts = std::mem::take(&mut self.recovery_attempts);
+        self.last_recovery = self
+            .recovery_started
+            .take()
+            .map(|start| (attempts, now.saturating_duration_since(start)));
+        self.last_recovery
     }
 
     /// 已建立的隧道掉了，或一次重连尝试失败了。
@@ -41,6 +53,7 @@ impl ReconnectPolicy {
             self.next_at = None;
             return None;
         }
+        self.recovery_started.get_or_insert(now);
         self.attempt += 1;
         let delay = Self::backoff(self.attempt);
         self.next_at = Some(now + delay);
@@ -50,6 +63,7 @@ impl ReconnectPolicy {
     /// 本地网络变了（网卡切换、新地址、从休眠唤醒）：忘掉失败连续计数，
     /// 立刻发起第 1 次尝试，并给回完整的尝试预算。
     pub(crate) fn network_changed(&mut self, now: Instant) {
+        self.recovery_started.get_or_insert(now);
         self.attempt = 1;
         self.connected_since = None;
         self.next_at = Some(now);
@@ -60,7 +74,7 @@ impl ReconnectPolicy {
     }
 
     pub(crate) fn in_progress(&self) -> bool {
-        self.attempt > 0
+        self.recovery_started.is_some()
     }
 
     /// 等待中或进行中的尝试序号，从 1 开始。
@@ -84,6 +98,7 @@ impl ReconnectPolicy {
         match self.next_at {
             Some(t) if now >= t => {
                 self.next_at = None;
+                self.recovery_attempts = self.recovery_attempts.saturating_add(1);
                 true
             }
             _ => false,
@@ -97,6 +112,23 @@ mod tests {
 
     fn at(base: Instant, secs: u64) -> Instant {
         base + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn recovery_timing_survives_network_change_and_resets_after_success() {
+        let base = Instant::now();
+        let mut p = ReconnectPolicy::default();
+        assert_eq!(p.connected(base), None);
+        p.dropped(base);
+        assert!(p.take_due(base + Duration::from_millis(500)));
+        p.dropped(at(base, 1));
+        p.network_changed(at(base, 2));
+        assert!(p.take_due(at(base, 2)));
+        assert_eq!(p.connected(at(base, 3)), Some((2, Duration::from_secs(3))));
+        assert!(!p.in_progress());
+        p.dropped(at(base, 4));
+        p.reset();
+        assert_eq!(p.connected(at(base, 5)), None);
     }
 
     #[test]
@@ -114,7 +146,7 @@ mod tests {
         assert_eq!(
             delays,
             vec![
-                Duration::from_secs(1),
+                Duration::from_millis(500),
                 Duration::from_secs(2),
                 Duration::from_secs(4),
                 Duration::from_secs(8),
@@ -149,7 +181,11 @@ mod tests {
         // 活得够久的会话会清掉失败历史
         p.connected(at(base, 100));
         let d = p.dropped(at(base, 200)).unwrap();
-        assert_eq!(d, Duration::from_secs(1), "streak must restart at 1s");
+        assert_eq!(
+            d,
+            Duration::from_millis(500),
+            "streak must restart at 500ms"
+        );
     }
 
     #[test]
@@ -192,7 +228,7 @@ mod tests {
         assert!(p.in_progress() && p.is_waiting());
         assert!(!p.take_due(at(base, 0)));
         assert_eq!(p.countdown(at(base, 0)), 1);
-        assert_eq!(p.countdown(base + Duration::from_millis(500)), 1);
+        assert_eq!(p.countdown(base + Duration::from_millis(499)), 1);
         assert_eq!(p.countdown(at(base, 1)), 0);
         assert!(p.take_due(at(base, 1)));
         assert!(!p.is_waiting());

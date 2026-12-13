@@ -6,8 +6,8 @@ use dashmap::DashMap;
 use protocol::anytls::{
     CMD_ALERT, CMD_FIN, CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_PSH, CMD_SERVER_SETTINGS,
     CMD_SETTINGS, CMD_SYN, CMD_SYNACK, CMD_UPDATE_PADDING_SCHEME, CMD_WASTE, FrameHeader,
-    MAX_PSH_PAYLOAD, PROTOCOL_VERSION, PaddingFactory, PaddingShaper, decode_string_map,
-    encode_auth_header, encode_frame, encode_string_map, read_frame,
+    MAX_PSH_PAYLOAD, PROTOCOL_VERSION, PaddingFactory, PaddingShaper, append_frame,
+    decode_string_map, encode_auth_header, encode_string_map, read_frame,
 };
 use protocol::frame::TargetAddr;
 use rustls::pki_types::ServerName;
@@ -221,16 +221,15 @@ fn encode_write_cmd(out: &mut Vec<u8>, shaper: &mut PaddingShaper, cmd: WriteCmd
             if let Some(b) = set_buffering {
                 shaper.set_buffering(b);
             }
-            match encode_frame(cmd, stream_id, &data) {
-                Ok(bytes) => out.extend_from_slice(&bytes),
-                Err(e) => warn!("anytls encode control frame failed: {e:#}"),
+            if let Err(e) = append_frame(out, cmd, stream_id, &data) {
+                warn!("anytls encode control frame failed: {e:#}");
             }
             false
         }
         WriteCmd::Data { stream_id, data } => {
             for chunk in data.chunks(MAX_PSH_PAYLOAD) {
-                if let Ok(frame) = encode_frame(CMD_PSH, stream_id, chunk) {
-                    out.extend_from_slice(&frame);
+                if let Err(e) = append_frame(out, CMD_PSH, stream_id, chunk) {
+                    warn!("anytls encode data frame failed: {e:#}");
                 }
             }
             false
@@ -287,16 +286,22 @@ fn spawn_writer_task(
             }
 
             if !wire.is_empty() {
-                let records = {
+                let records = shaper.is_shaping().then(|| {
                     let pf = writer_padding.read().unwrap_or_else(|e| e.into_inner());
                     shaper.shape_write(&wire, &pf)
-                };
+                });
                 let write_res = tokio::select! {
                     biased;
                     _ = writer_closed.changed() => None,
                     r = async {
-                        for rec in &records {
-                            tls_write.write_all(rec).await?;
+                        if let Some(records) = records {
+                            for rec in records {
+                                tls_write.write_all(&rec).await?;
+                                tls_write.flush().await?;
+                            }
+                        } else {
+                            // 初始整形完成后直接借用批次，省去每批整块内存复制。
+                            tls_write.write_all(&wire).await?;
                             tls_write.flush().await?;
                         }
                         Ok::<(), io::Error>(())
@@ -692,7 +697,12 @@ impl AnyTlsSession {
             Err(mpsc::error::TrySendError::Full(ev)) => ev,
         };
         if !self.evict_slow_streams.load(Ordering::Relaxed) {
-            let _ = slot.tx.send(ev).await;
+            // 保留 TCP 背压，关闭会话时即使消费者仍持有满队列也要释放读端。
+            let mut closed = self.closed_rx.clone();
+            tokio::select! {
+                _ = closed.wait_for(|v| *v) => {}
+                _ = slot.tx.send(ev) => {}
+            }
             return;
         }
         // 每次饱和的累计停顿预算：消费者若在每次等待到期前刚好腾出一个槽，
@@ -793,42 +803,87 @@ impl AnyTlsSession {
         anyhow::anyhow!("{fallback}")
     }
 
+    /// 控制连接正常时，共享 UDP 连接也可能单独失联。探测活跃和刚使用过的连接，
+    /// 不依赖游戏服务器是否应答。连续失败仅关闭本次 UoT 会话。
+    pub(super) fn watch_uot(self: &Arc<Self>, interval: Duration, timeout: Duration) {
+        let weak = Arc::downgrade(self);
+        let mut closed = self.closed_rx.clone();
+        tokio::spawn(async move {
+            let mut failures = 0;
+            let mut last_stream = 0;
+            loop {
+                tokio::select! {
+                    _ = closed.wait_for(|v| *v) => return,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                // DNS 等短流可能完全落在采样间隔内。探测失败后，即使最后一条流
+                // 已退出，也要完成复查，否则下次开流可能一直复用失联的连接。
+                let current = session.next_stream_id.load(Ordering::Relaxed);
+                if failures == 0 && current == last_stream && session.streams.is_empty() {
+                    continue;
+                }
+                last_stream = current;
+                if session.ping_rtt(timeout).await.is_ok() {
+                    failures = 0;
+                    continue;
+                }
+                if session.is_closed() {
+                    return;
+                }
+                failures += 1;
+                if failures >= super::HEARTBEAT_MAX_CONSECUTIVE_TIMEOUTS {
+                    warn!(failures, "AnyTLS UDP 会话心跳连续超时，下一包重新建连");
+                    session.close();
+                    return;
+                }
+            }
+        });
+    }
+
     /// 发送 AnyTLS v2 的 `cmdHeartRequest`，并测量往返时延。
     pub(crate) async fn ping_rtt(&self, timeout: Duration) -> Result<u64> {
         if self.is_closed() {
             return Err(self.closed_session_error("AnyTLS 会话已关闭"));
         }
+        // 写队列拥塞和等待回包共用同一份预算，否则控制连接可能一直卡在入队。
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let permit = tokio::time::timeout_at(deadline, self.write_tx.reserve())
+            .await
+            .context("AnyTLS 心跳超时")?
+            .map_err(|_| self.closed_session_error("发送 AnyTLS 心跳失败"))?;
+        if self.is_closed() {
+            return Err(self.closed_session_error("AnyTLS 会话已关闭"));
+        }
+
         let hid = self.next_heart_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.heart_waiters.insert(hid, tx);
-
-        let started = Instant::now();
-        if self
-            .write_tx
-            .send(WriteCmd::Control {
-                cmd: CMD_HEART_REQUEST,
-                stream_id: hid,
-                data: Vec::new(),
-                set_buffering: Some(false),
-            })
+        // 外层探测也可能被主动取消，此时不会走到 timeout 的错误分支。
+        struct PendingHeartbeat<'a>(&'a AnyTlsSession, u32);
+        impl Drop for PendingHeartbeat<'_> {
+            fn drop(&mut self) {
+                self.0.heart_waiters.remove(&self.1);
+            }
+        }
+        let _pending = PendingHeartbeat(self, hid);
+        if self.is_closed() {
+            return Err(self.closed_session_error("AnyTLS 会话已关闭"));
+        }
+        permit.send(WriteCmd::Control {
+            cmd: CMD_HEART_REQUEST,
+            stream_id: hid,
+            data: Vec::new(),
+            set_buffering: Some(false),
+        });
+        let done_at = tokio::time::timeout_at(deadline, rx)
             .await
-            .is_err()
-        {
-            self.heart_waiters.remove(&hid);
-            return Err(self.closed_session_error("发送 AnyTLS 心跳失败"));
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(done_at)) => Ok(done_at.saturating_duration_since(started).as_millis() as u64),
-            Ok(Err(_)) => {
-                self.heart_waiters.remove(&hid);
-                Err(self.closed_session_error("AnyTLS 连接在心跳期间断开"))
-            }
-            Err(_) => {
-                self.heart_waiters.remove(&hid);
-                bail!("AnyTLS 心跳超时")
-            }
-        }
+            .context("AnyTLS 心跳超时")?
+            .map_err(|_| self.closed_session_error("AnyTLS 连接在心跳期间断开"))?;
+        Ok(done_at.saturating_duration_since(started).as_millis() as u64)
     }
 
     /// 短暂等待最初的 `cmdServerSettings` 和 `cmdHeartResponse`，用来确认认证和 RTT。
@@ -851,6 +906,18 @@ impl AnyTlsSession {
         if self.is_closed() {
             bail!("AnyTLS 会话已关闭");
         }
+        // 先验证地址并一次预留 SYN、PSH 两个槽位。等待期间取消不会遗留流，
+        // 也不会把本地排队时间算进服务端 SYNACK 超时。
+        let mut addr_buf = BytesMut::with_capacity(64);
+        target.encode_into(&mut addr_buf)?;
+        let mut permits =
+            tokio::time::timeout(super::HEARTBEAT_TIMEOUT, self.write_tx.reserve_many(2))
+                .await
+                .context("AnyTLS 开流写队列超时")?
+                .map_err(|_| self.closed_session_error("AnyTLS 写队列已关闭"))?;
+        if self.is_closed() {
+            return Err(self.closed_session_error("AnyTLS 会话已关闭"));
+        }
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (ev_tx, ev_rx) = mpsc::channel(STREAM_RX_QUEUE);
 
@@ -868,7 +935,12 @@ impl AnyTlsSession {
                         "anytls session {} synack timeout on stream {}",
                         sess.seq, sid
                     );
-                    sess.close();
+                    // 共享 UoT 由独立心跳判断整条连接是否可用。单流超时只发它的 FIN。
+                    if sess.evict_slow_streams.load(Ordering::Relaxed) {
+                        sess.evict_stream(sid);
+                    } else {
+                        sess.close();
+                    }
                 }
             });
             Some(tx)
@@ -885,39 +957,29 @@ impl AnyTlsSession {
             }),
         );
 
-        let mut addr_buf = BytesMut::with_capacity(64);
-        target.encode_into(&mut addr_buf)?;
-
-        // 把 `cmdSYN` 和 `cmdSettings`（若还在缓冲）拼在一起，再和 `SocksAddr` 一起刷出。
-        if self
-            .write_tx
+        // close() 可能已在预留之后、注册之前清空过表。
+        if self.is_closed() {
+            self.streams.remove(&sid);
+            return Err(self.closed_session_error("AnyTLS 会话已关闭"));
+        }
+        permits
+            .next()
+            .expect("reserved SYN slot")
             .send(WriteCmd::Control {
                 cmd: CMD_SYN,
                 stream_id: sid,
                 data: Vec::new(),
                 set_buffering: None,
-            })
-            .await
-            .is_err()
-        {
-            self.streams.remove(&sid);
-            bail!("发送 AnyTLS cmdSYN 失败");
-        }
-
-        if self
-            .write_tx
+            });
+        permits
+            .next()
+            .expect("reserved PSH slot")
             .send(WriteCmd::Control {
                 cmd: CMD_PSH,
                 stream_id: sid,
                 data: addr_buf.to_vec(),
                 set_buffering: Some(false),
-            })
-            .await
-            .is_err()
-        {
-            self.streams.remove(&sid);
-            bail!("发送 AnyTLS 目标地址失败");
-        }
+            });
 
         let guard = Arc::new(StreamGuard::new(self.clone(), sid, return_to_pool));
         let send = AnyTlsSendHalf::new(guard.clone());
@@ -930,6 +992,31 @@ impl AnyTlsSession {
 mod tests {
     use super::*;
     use crate::quic::build_rustls_client_config;
+    use protocol::anytls::encode_frame;
+
+    #[tokio::test]
+    async fn large_uot_packet_spans_multiple_psh_frames_without_truncation() {
+        let data = Bytes::from(vec![0xab; 40_000]);
+        let mut batch = Vec::with_capacity(65536);
+        let mut shaper = PaddingShaper::new(false);
+        assert!(!encode_write_cmd(
+            &mut batch,
+            &mut shaper,
+            WriteCmd::Data {
+                stream_id: 5,
+                data: data.clone()
+            }
+        ));
+        let mut input = batch.as_slice();
+        let mut recovered = Vec::new();
+        while !input.is_empty() {
+            let (header, bytes) = read_frame(&mut input).await.unwrap();
+            assert_eq!((header.cmd, header.stream_id), (CMD_PSH, 5));
+            assert!(bytes.len() <= MAX_PSH_PAYLOAD);
+            recovered.extend_from_slice(&bytes);
+        }
+        assert_eq!(recovered, data);
+    }
 
     /// 会话写队列已满时踢掉慢流，仍然必须把 `cmdFIN` 送出去
     /// （否则服务端会永远留着这条流和它的 UDP 套接字）。
@@ -983,6 +1070,41 @@ mod tests {
         .await
         .unwrap();
 
+        // 预留全部槽位，确定性模拟写队列阻塞。心跳的超时也必须覆盖入队。
+        let permits = sess.write_tx.reserve_many(SESSION_TX_QUEUE).await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            sess.ping_rtt(Duration::from_millis(30)),
+        )
+        .await
+        .expect("heartbeat blocked on enqueue")
+        .unwrap_err();
+        assert!(err.to_string().contains("心跳超时"));
+        assert!(sess.heart_waiters.is_empty());
+        let target = TargetAddr::Domain("example.test".into(), 443);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), sess.open_stream(&target, false))
+                .await
+                .is_err()
+        );
+        assert!(sess.streams.is_empty());
+        assert_eq!(sess.next_stream_id.load(Ordering::Relaxed), 0);
+        drop(permits);
+        let invalid = TargetAddr::Domain("x".repeat(256), 443);
+        assert!(sess.open_stream(&invalid, false).await.is_err());
+        assert!(sess.streams.is_empty());
+
+        // 服务端尚未读包，取消已入队的心跳也要释放等待者。
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(30),
+                sess.ping_rtt(Duration::from_secs(5)),
+            )
+            .await
+            .is_err()
+        );
+        assert!(sess.heart_waiters.is_empty());
+
         // 先把内核缓冲填到写端堵住，再把写队列完全填满。
         let chunk = Bytes::from(vec![0x5au8; 60 * 1024]);
         let mut full = false;
@@ -1015,6 +1137,23 @@ mod tests {
         sess.evict_stream(99);
         assert!(!sess.streams.contains_key(&99));
 
+        // 普通 TCP 保持背压，直到关闭会话。消费者可以一直持有已满的接收队列。
+        let (tx, _consumer) = mpsc::channel(1);
+        tx.try_send(StreamEvent::Data(Bytes::from_static(b"first")))
+            .unwrap();
+        let slot = StreamSlot {
+            tx,
+            synack_notify: Mutex::new(None),
+            congested_since: Mutex::new(None),
+        };
+        let delivery = sess.deliver(100, &slot, StreamEvent::Data(Bytes::from_static(b"next")));
+        tokio::pin!(delivery);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut delivery)
+                .await
+                .is_err()
+        );
+
         let _ = resume_tx.send(());
         let got_fin = tokio::time::timeout(Duration::from_secs(20), srv)
             .await
@@ -1022,6 +1161,9 @@ mod tests {
             .unwrap();
         assert!(got_fin, "cmdFIN for the evicted stream was lost");
         sess.close();
+        tokio::time::timeout(Duration::from_secs(1), delivery)
+            .await
+            .expect("reader stuck delivering to a closed session");
     }
 
     /// 认证前连接被丢或 TCP 重置（TLS 握手和心跳已发出，但还没有任何服务端帧）

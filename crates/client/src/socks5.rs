@@ -1,10 +1,10 @@
 use crate::AbortOnDrop;
 use crate::error::ConnectError;
 use crate::http_proxy::handle_http_proxy_client;
+use crate::relay::{ActiveConnection, SOCKS_FLOW_MIN, relay_direct};
 pub use crate::relay::{ClientStats, UdpDispatchMap};
-use crate::relay::{SOCKS_FLOW_MIN, relay_direct};
 use crate::rules::{Route, Router};
-use crate::tunnel::Tunnels;
+use crate::tunnel::{TunnelSession, Tunnels};
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use protocol::dedup::DedupWindow;
@@ -54,6 +54,7 @@ pub(crate) async fn serve_mixed_proxy(
         let _ = tx.send(msg);
     }
 
+    let mut clients = tokio::task::JoinSet::new();
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -62,6 +63,11 @@ pub(crate) async fn serve_mixed_proxy(
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
+                }
+            }
+            result = clients.join_next(), if !clients.is_empty() => {
+                if let Some(Err(error)) = result {
+                    warn!("local proxy client task failed: {error}");
                 }
             }
             accepted = listener.accept() => {
@@ -78,7 +84,7 @@ pub(crate) async fn serve_mixed_proxy(
                 let stats = stats.clone();
                 let router = router.clone();
 
-                tokio::spawn(async move {
+                clients.spawn(async move {
                     let _ = stream.set_nodelay(true);
                     if let Err(e) = handle_mixed_client(stream, tunnels, next_flow_id, stats, router).await {
                         debug!("proxy client {} ended: {:#}", peer, e);
@@ -87,6 +93,7 @@ pub(crate) async fn serve_mixed_proxy(
             }
         }
     }
+    clients.shutdown().await;
     Ok(())
 }
 
@@ -177,6 +184,19 @@ async fn handle_tcp_connect(
         .with_context(|| format!("tcp to {}", target.to_host_port()))
 }
 
+struct SocksUdpLane {
+    tunnel: Arc<TunnelSession>,
+    id: u16,
+    next_seq: u16,
+    _pump: AbortOnDrop,
+}
+
+impl Drop for SocksUdpLane {
+    fn drop(&mut self) {
+        self.tunnel.release_flow(self.id);
+    }
+}
+
 async fn handle_udp_associate(
     mut tcp_ctrl: TcpStream,
     tunnels: Arc<Tunnels>,
@@ -196,51 +216,45 @@ async fn handle_udp_associate(
     TargetAddr::Ip(bind_addr).encode_into(&mut reply)?;
     tcp_ctrl.write_all(&reply).await?;
 
-    stats.active_udp.fetch_add(1, Ordering::Relaxed);
-
-    // 每条出口流的应答帧汇到这个通道，再由一只本地 UDP 套接字发出。
+    let _active = ActiveConnection::new(&stats.active_udp);
     let (out_tx, mut out_rx) = mpsc::channel::<(TargetAddr, Bytes)>(512);
-    let (ctrl_closed_tx, ctrl_closed_rx) = watch::channel(false);
-
-    let client_udp_addr: Arc<tokio::sync::RwLock<Option<SocketAddr>>> =
-        Arc::new(tokio::sync::RwLock::new(None));
-
-    let sock_in = udp_sock.clone();
-    let tunnels_tx = tunnels.clone();
-    let peer_addr_writer = client_udp_addr.clone();
-    let stats_tx = stats.clone();
-    let next_flow = next_flow_id.clone();
-    let out_tx_flow = out_tx.clone();
-    let mut ctrl_closed = ctrl_closed_rx.clone();
-    let tx_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 2048];
-        // 每个出口的流 ID 和序号计数，第一次用到时才预留。
-        let mut primary_lane: Option<(u16, u16)> = None;
-        let mut secondary_lane: Option<(u16, u16)> = None;
+    let client_udp_addr = Arc::new(tokio::sync::RwLock::new(None));
+    let tx = async {
+        // UoT 与 Hysteria2 可转发大数据报。短缓冲会截断 Unix 数据报或让 Windows 报错退出。
+        let mut buf = vec![0u8; 65_535];
+        let mut primary_lane: Option<SocksUdpLane> = None;
+        let mut secondary_lane: Option<SocksUdpLane> = None;
         let mut direct: Option<(Arc<UdpSocket>, AbortOnDrop)> = None;
+        let mut errors = protocol::udp::RecvErrorTracker::new();
         loop {
-            let received = tokio::select! {
-                _ = ctrl_closed.changed() => break,
-                res = sock_in.recv_from(&mut buf) => res,
+            let (n, src) = match udp_sock.recv_from(&mut buf).await {
+                Ok(packet) => {
+                    errors.on_ok();
+                    packet
+                }
+                Err(e) => match errors.on_err(&e) {
+                    protocol::udp::RecvErrorAction::Continue => continue,
+                    protocol::udp::RecvErrorAction::AbortSession => {
+                        debug!("SOCKS5 UDP receive failed: {e}");
+                        break;
+                    }
+                },
             };
-            let Ok((n, src)) = received else {
-                break;
-            };
-            if *peer_addr_writer.read().await != Some(src) {
-                *peer_addr_writer.write().await = Some(src);
-            }
             let Ok((dst, payload)) = parse_socks5_udp_packet(Bytes::copy_from_slice(&buf[..n]))
             else {
                 continue;
             };
 
+            if *client_udp_addr.read().await != Some(src) {
+                *client_udp_addr.write().await = Some(src);
+            }
             let route = match &dst {
                 TargetAddr::Ip(SocketAddr::V6(_)) => Route::Primary,
                 TargetAddr::Ip(a) => router.decide_ip_sync(a.ip()),
                 TargetAddr::Domain(..) => router.decide(&dst).await,
             };
 
-            if route == Route::Direct || tunnels_tx.for_route(route).is_none() {
+            let Some(tunnel) = tunnels.for_route_live_udp(route) else {
                 if direct.as_ref().is_none_or(|(_, g)| g.0.is_finished()) {
                     direct = None;
                     match router.dialer.bind_udp_v4() {
@@ -248,8 +262,8 @@ async fn handle_udp_associate(
                             let s = Arc::new(s);
                             let pump = spawn_direct_udp_reply_pump(
                                 s.clone(),
-                                sock_in.clone(),
-                                peer_addr_writer.clone(),
+                                udp_sock.clone(),
+                                client_udp_addr.clone(),
                             );
                             direct = Some((s, AbortOnDrop(pump)));
                         }
@@ -268,97 +282,84 @@ async fn handle_udp_associate(
                         .map(|ip| SocketAddr::new(ip, *p)),
                 };
                 if let (Some((s, _)), Some(a)) = (&direct, dst_addr)
-                    && let Err(e) = s.send_to(&payload, a).await
+                    && let protocol::udp::TrySend::Failed(e) =
+                        protocol::udp::try_send_to(s, &payload, a)
                 {
                     debug!("direct udp send to {a} failed: {e}");
                 }
                 continue;
-            }
-
-            let Some(tunnel) = tunnels_tx.for_route(route) else {
-                continue;
             };
-            let is_primary = Arc::ptr_eq(tunnel, tunnels_tx.primary());
+            let is_primary = Arc::ptr_eq(tunnel, tunnels.primary());
             let lane = if is_primary {
                 &mut primary_lane
             } else {
                 &mut secondary_lane
             };
-            let (flow_id, cur_seq) = match *lane {
-                Some((fid, seq)) => {
-                    *lane = Some((fid, seq.wrapping_add(1)));
-                    (fid, seq)
-                }
-                None => {
-                    let (f_tx, f_rx) = mpsc::channel::<UdpFrame>(256);
-                    let Some(fid) = tunnel.reserve_socks_flow(&next_flow, f_tx) else {
-                        warn!("SOCKS5 UDP flow_id space exhausted on {route:?} egress");
-                        continue;
-                    };
-                    let out = out_tx_flow.clone();
-                    let dedup_rx = tunnel.should_dedup_rx();
-                    tokio::spawn(pump_socks_udp_flow(f_rx, dedup_rx, out));
-                    *lane = Some((fid, 1));
-                    (fid, 0)
-                }
+            if lane.is_none() {
+                let (f_tx, f_rx) = mpsc::channel::<UdpFrame>(256);
+                let Some(id) = tunnel.reserve_socks_flow(&next_flow_id, f_tx) else {
+                    warn!("SOCKS5 UDP flow_id space exhausted on {route:?} egress");
+                    continue;
+                };
+                *lane = Some(SocksUdpLane {
+                    id,
+                    tunnel: tunnel.clone(),
+                    next_seq: 0,
+                    _pump: AbortOnDrop(tokio::spawn(pump_socks_udp_flow(
+                        f_rx,
+                        tunnel.should_dedup_rx(),
+                        out_tx.clone(),
+                    ))),
+                });
+            }
+            let flow = lane.as_mut().expect("reserved UDP lane");
+            let cur_seq = flow.next_seq;
+            flow.next_seq = cur_seq.wrapping_add(1);
+            let port = match &dst {
+                TargetAddr::Ip(addr) => addr.port(),
+                TargetAddr::Domain(_, port) => *port,
             };
-
             let payload_len = payload.len();
-            let is_game_pkt = tunnel.game_dup_enabled() && payload_len < 200;
+            let is_game_pkt = protocol::pacer::game_packet_eligible(port, payload_len);
 
-            if !tunnel.send_udp(flow_id, cur_seq, is_game_pkt, dst, payload) {
+            if !tunnel.send_udp(flow.id, cur_seq, is_game_pkt, dst, payload) {
                 if is_primary {
                     break;
                 }
-                if let Some((fid, _)) = secondary_lane.take() {
-                    tunnel.release_flow(fid);
-                }
+                *lane = None;
                 continue;
             }
-            stats_tx
+            stats
                 .tx_bytes
                 .fetch_add(payload_len as u64, Ordering::Relaxed);
         }
-
-        // SOCKS 控制连接拥有这些流：它关掉时把它们释放掉。
-        if let Some((fid, _)) = primary_lane {
-            tunnels_tx.primary().release_flow(fid);
-        }
-        if let (Some(sec), Some((fid, _))) = (tunnels_tx.secondary(), secondary_lane) {
-            sec.release_flow(fid);
-        }
-        drop(direct);
-    });
-    drop(out_tx);
-
-    let sock_out = udp_sock.clone();
-    let peer_addr_reader = client_udp_addr.clone();
-    let stats_rx = stats.clone();
-    let rx_task = tokio::spawn(async move {
+    };
+    let rx = async {
         while let Some((addr, payload)) = out_rx.recv().await {
-            let Some(peer) = *peer_addr_reader.read().await else {
+            let Some(peer) = *client_udp_addr.read().await else {
                 continue;
             };
             if let Ok(pkt) = build_socks5_udp_packet(&addr, &payload) {
-                if let Err(e) = sock_out.send_to(&pkt, peer).await {
+                if let Err(e) = udp_sock.send_to(&pkt, peer).await {
                     warn!("local udp send error: {}", e);
                 } else {
-                    stats_rx
+                    stats
                         .rx_bytes
                         .fetch_add(payload.len() as u64, Ordering::Relaxed);
                 }
             }
         }
-    });
-
-    let mut drain = [0u8; 16];
-    while tcp_ctrl.read(&mut drain).await.unwrap_or(0) > 0 {}
-
-    let _ = ctrl_closed_tx.send(true);
-    // 发送任务退出时释放它预留的流；接收任务在丢掉 out_tx 时结束。
-    let _ = tx_task.await;
-    let _ = rx_task.await;
-    stats.active_udp.fetch_sub(1, Ordering::Relaxed);
+    };
+    // 控制连接关闭或任一方向退出时同步释放 socket、流 ID 和转发任务。
+    let control = async {
+        let mut drain = [0u8; 16];
+        while tcp_ctrl.read(&mut drain).await.unwrap_or(0) > 0 {}
+    };
+    tokio::select! {
+        _ = control => {}
+        _ = tx => {}
+        _ = rx => {}
+    }
     Ok(())
 }
 

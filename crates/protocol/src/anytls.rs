@@ -99,6 +99,13 @@ impl FrameHeader {
 
 /// 编码一帧 AnyTLS（`[cmd: 1 字节][stream_id: 4 字节][len: 2 字节][data]`）。
 pub fn encode_frame(cmd: u8, stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    append_frame(&mut out, cmd, stream_id, data)?;
+    Ok(out)
+}
+
+/// 向已有批次追加一帧。长度校验在写入前完成，失败时保留整个原批次。
+pub fn append_frame(out: &mut Vec<u8>, cmd: u8, stream_id: u32, data: &[u8]) -> Result<()> {
     if data.len() > u16::MAX as usize {
         bail!(
             "anytls frame payload exceeds u16::MAX ({} bytes)",
@@ -110,10 +117,10 @@ pub fn encode_frame(cmd: u8, stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
         stream_id,
         length: data.len() as u16,
     };
-    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + data.len());
+    out.reserve(FRAME_HEADER_LEN + data.len());
     out.extend_from_slice(&hdr.encode());
     out.extend_from_slice(data);
-    Ok(out)
+    Ok(())
 }
 
 /// 从 `reader` 读一帧 AnyTLS 的帧头和载荷。
@@ -279,7 +286,7 @@ impl PaddingShaper {
     /// 整形器还在缓冲，或还在套用最初的逐包填充规则时返回 `true`。
     /// 变成 `false` 之后，写入直接穿过，可以安全地合并发送。
     pub fn is_shaping(&self) -> bool {
-        self.send_padding || self.buffering
+        self.send_padding || self.buffering || !self.buffer.is_empty()
     }
 
     /// 按 `factory` 把出去的线上字节整形成一条或多条 TLS 写记录。
@@ -592,6 +599,21 @@ pub fn md5_hex(input: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn append_preserves_existing_batch_and_reuses_capacity() {
+        let mut batch = Vec::with_capacity(1024);
+        let ptr = batch.as_ptr();
+        append_frame(&mut batch, CMD_SYN, 8, &[]).unwrap();
+        append_frame(&mut batch, CMD_PSH, 8, b"tick").unwrap();
+        assert_eq!(ptr, batch.as_ptr());
+        let expected = [
+            CMD_SYN, 0, 0, 0, 8, 0, 0, CMD_PSH, 0, 0, 0, 8, 0, 4, b't', b'i', b'c', b'k',
+        ];
+        assert_eq!(batch, expected);
+        assert!(append_frame(&mut batch, CMD_PSH, 1, &vec![0; 65536]).is_err());
+        assert_eq!(batch, expected);
+    }
 
     #[test]
     fn md5_rfc1321_vectors() {
