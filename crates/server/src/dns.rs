@@ -52,9 +52,17 @@ fn should_negative_cache(kind: io::ErrorKind) -> bool {
 
 fn insert_cache(cache: &DnsCache, key: String, entry: CacheEntry) {
     if cache.len() >= CACHE_MAX_ENTRIES {
-        cache.retain(|_, (e, ts)| is_cache_fresh(e, *ts));
-        if cache.len() >= CACHE_MAX_ENTRIES {
-            cache.clear();
+        let mut sample: Vec<_> = cache
+            .iter()
+            .take(256)
+            .map(|entry| {
+                let (value, ts) = entry.value();
+                ((is_cache_fresh(value, *ts), *ts), entry.key().clone())
+            })
+            .collect();
+        sample.sort_unstable_by_key(|entry| entry.0);
+        for ((_, ts), stale) in sample.into_iter().take(64) {
+            cache.remove_if(&stale, |_, entry| entry.1 == ts);
         }
     }
     cache.insert(key, (entry, Instant::now()));
@@ -218,6 +226,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::task::JoinSet;
+
+    #[test]
+    fn capacity_pressure_preserves_most_live_answers() {
+        let cache = DnsCache::new();
+        let answer = CacheEntry::Positive(Arc::from([IpAddr::from([127, 0, 0, 1])]));
+        for i in 0..CACHE_MAX_ENTRIES {
+            cache.insert(i.to_string(), (answer.clone(), Instant::now()));
+        }
+        insert_cache(&cache, "new".into(), answer);
+        assert_eq!(cache.len(), CACHE_MAX_ENTRIES - 63);
+        assert!(cache.contains_key("new"));
+    }
 
     #[tokio::test]
     async fn ip_literals_bypass_dns_and_localhost_is_cached() {

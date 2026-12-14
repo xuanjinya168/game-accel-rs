@@ -15,6 +15,7 @@ const REDACTED: &str = "[REDACTED]";
 pub(crate) struct DiagnosticSnapshot {
     pub(crate) conn_state: ConnState,
     pub(crate) is_admin: bool,
+    pub(crate) transport: String,
     pub(crate) quality: Option<protocol::domain::LinkQuality>,
     pub(crate) last_recovery: Option<(u32, std::time::Duration)>,
     pub(crate) last_error: Option<String>,
@@ -153,6 +154,7 @@ fn build_summary(
          节点统计: 总计 {}（GACL {}, Hysteria2 {}, AnyTLS {}，当前协议 {}）\n\
          订阅数量: {}\n\
          自定义规则: 已启用 {} / 共 {} 条\n\
+         转发统计: {}\n\
          链路质量: {quality}\n\
          最近自动恢复: {recovery}\n\
          最近错误: {}\n",
@@ -176,6 +178,7 @@ fn build_summary(
         cfg.subscriptions.len(),
         enabled_rules,
         cfg.custom_rules.len(),
+        snapshot.transport,
         last_err,
     )
 }
@@ -492,6 +495,7 @@ mod tests {
             ..AppConfig::default()
         };
         let snap = DiagnosticSnapshot {
+            transport: client::relay::ClientStats::default().transport_summary(),
             conn_state: ConnState::Connected,
             quality: Some(protocol::domain::LinkQuality {
                 rtt_ms: 45,
@@ -505,6 +509,9 @@ mod tests {
             recent_ui_logs: vec![format!("[12:00:00] tried {secret}")],
         };
 
+        let summary = build_summary(&cfg, &snap, &collect_known_secrets(&cfg));
+        assert!(summary.contains("隧道 UDP 上行入队 0"));
+        assert!(summary.contains("副节点重试 0"));
         let zip_path = export_diagnostic_zip(&cfg, &snap, &log_path, &dir.join("out")).unwrap();
         let bytes = fs::read(&zip_path).unwrap();
         assert_eq!(&bytes[0..4], b"PK\x03\x04");

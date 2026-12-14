@@ -1196,11 +1196,16 @@ async fn exercise_udp_lanes(paced: bool) {
     let udp_rx_conn = udp_conn.clone();
     let srv_udp_watch = srv_udp_conn.clone();
     let srv_tcp_watch = srv_tcp_conn.clone();
+    const SAMPLE_COUNT: u16 = 160;
+    let clock_start = Instant::now();
     let rx_collector = tokio::spawn(async move {
         let mut h3_bytes = 0usize;
         let mut game_replies = HashSet::new();
+        let mut latencies = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && (h3_bytes < 4_000_000 || game_replies.len() < 20) {
+        while Instant::now() < deadline
+            && (h3_bytes < 4_000_000 || game_replies.len() < usize::from(SAMPLE_COUNT))
+        {
             assert_eq!(
                 inspect_server_conn_cc(&srv_udp_watch),
                 ServerLaneCc::PinnedBbr,
@@ -1216,12 +1221,18 @@ async fn exercise_udp_lanes(paced: bool) {
                 let f = UdpFrame::decode(raw).unwrap();
                 if f.flow_id == 1 {
                     h3_bytes += f.payload.len();
-                } else if f.flow_id == 2 {
-                    game_replies.insert(f.payload[0]);
+                } else if f.flow_id == 2 && game_replies.insert(f.payload[0]) {
+                    let sent_us = u64::from_be_bytes(f.payload[1..9].try_into().unwrap());
+                    latencies.push(
+                        clock_start
+                            .elapsed()
+                            .as_micros()
+                            .saturating_sub(sent_us as u128),
+                    );
                 }
             }
         }
-        (h3_bytes, game_replies)
+        (h3_bytes, game_replies, latencies)
     });
 
     // 在流 1 上触发 HTTP/3 UDP 下载，同时在流 2 上发送并发的游戏 UDP 帧
@@ -1240,7 +1251,9 @@ async fn exercise_udp_lanes(paced: bool) {
         .unwrap();
 
     let game_start = Instant::now();
-    for seq in 0u16..20 {
+    for seq in 0u16..SAMPLE_COUNT {
+        let mut payload = vec![seq as u8; 64];
+        payload[1..9].copy_from_slice(&(clock_start.elapsed().as_micros() as u64).to_be_bytes());
         udp_conn
             .send_datagram(
                 UdpFrame {
@@ -1248,7 +1261,7 @@ async fn exercise_udp_lanes(paced: bool) {
                     seq,
                     flags: FLAG_GAME_MODE,
                     addr: TargetAddr::Ip(game_addr),
-                    payload: Bytes::from(vec![seq as u8; 64]),
+                    payload: Bytes::from(payload),
                 }
                 .encode()
                 .unwrap(),
@@ -1259,11 +1272,24 @@ async fn exercise_udp_lanes(paced: bool) {
             ServerLaneCc::PinnedBbr,
             "server UDP lane switched away from BBR on tick {seq}"
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep_until(
+            (game_start + Duration::from_millis(5 * u64::from(seq + 1))).into(),
+        )
+        .await;
     }
 
     let game_end = Instant::now();
-    let (h3_bytes, replies) = rx_collector.await.unwrap();
+    let (h3_bytes, replies, mut latencies) = rx_collector.await.unwrap();
+    latencies.sort_unstable();
+    if !latencies.is_empty() {
+        let percentile = |p: usize| latencies[(latencies.len() * p).div_ceil(100) - 1];
+        eprintln!(
+            "small_udp_samples={} p95_us={} p99_us={}",
+            latencies.len(),
+            percentile(95),
+            percentile(99)
+        );
+    }
     let (sent, bulk_start, bulk_end) = tokio::time::timeout(Duration::from_secs(2), h3_task)
         .await
         .unwrap()
@@ -1276,7 +1302,7 @@ async fn exercise_udp_lanes(paced: bool) {
     let accepted = counters.bulk_quic_accepted.load(Ordering::Relaxed);
     let game_replies = replies.len();
     eprintln!(
-        "paced={paced} backend_sent={sent} nat_received={received} quic_accepted={accepted} client_received={} game_replies={game_replies}/20 overlap={overlap:?}",
+        "paced={paced} backend_sent={sent} nat_received={received} quic_accepted={accepted} client_received={} small_replies={game_replies}/{SAMPLE_COUNT} overlap={overlap:?}",
         h3_bytes / 1000
     );
     assert_eq!(
@@ -1303,7 +1329,7 @@ async fn exercise_udp_lanes(paced: bool) {
         "expected heavy HTTP/3 UDP download volume, got {h3_bytes} B"
     );
     assert!(
-        game_replies >= 10,
+        game_replies >= usize::from(SAMPLE_COUNT / 2),
         "expected concurrent game UDP replies, got {game_replies}"
     );
 }

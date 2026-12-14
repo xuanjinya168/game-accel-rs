@@ -9,9 +9,22 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-/// TUN、SOCKS5 和下行应答共用。DNS 和 HTTPS/QUIC 小包不触发游戏双发。
-pub fn game_packet_eligible(port: u16, len: usize) -> bool {
-    len < 200 && !matches!(port, 53 | 443)
+/// 只按原始载荷长度选择候选，是否实际发送副本由丢包率、配置和队列余量决定。
+pub fn small_datagram(len: usize) -> bool {
+    len < 200
+}
+
+pub const BULK_THRESHOLD: usize = 512;
+const DUP_RESERVE: usize = crate::DATAGRAM_SEND_BUFFER / 4;
+const ORIGINAL_RESERVE: usize = 2048;
+
+/// 共享入口不能等待。大包拥塞时为后续短报文保留少量空间，分片包整组判定。
+pub fn admit_datagram(payload_len: usize, encoded_len: usize, available: usize) -> bool {
+    payload_len < BULK_THRESHOLD || available >= encoded_len.saturating_add(ORIGINAL_RESERVE)
+}
+
+fn bulk_wait(rtt: Duration) -> Duration {
+    (rtt / 8).clamp(Duration::from_millis(1), Duration::from_millis(5))
 }
 
 const LOSS_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -19,7 +32,7 @@ const ADAPTIVE_HOLD_DURATION: Duration = Duration::from_secs(15);
 const MIN_LOST_PACKETS_TO_TRIGGER: u64 = 2;
 const LOSS_RATIO_THRESHOLD: f64 = 0.005; // 阈值 0.5%
 const PACER_QUEUE_CAP: usize = 2048;
-/// 已经晚了这么久的副本（例如运行时或链路卡住之后）对一个游戏帧没有价值，
+/// 已经晚了这么久的副本（例如运行时或链路卡住之后）对实时数据没有价值，
 /// 只会把新包从 128 KB 的数据报队列里挤出去。
 const STALE_DUP_THRESHOLD: Duration = Duration::from_millis(25);
 /// 每次 flush 最多发出的副本数，避免卡顿积压一次性灌进队列。
@@ -253,6 +266,10 @@ impl UdpDupPacer {
                         }
                     } => {
                         let alive = flush_due(&mut heap, Instant::now(), &mut stale_dropped, |pkt| {
+                            // 拥塞时先舍弃副本，不让它挤掉仍在排队的原包。
+                            if conn.datagram_send_buffer_space() < DUP_RESERVE + pkt.len() {
+                                return true;
+                            }
                             match conn.send_datagram(pkt) {
                                 Ok(()) => true,
                                 Err(SendDatagramError::ConnectionLost(_)) => false,
@@ -292,7 +309,7 @@ impl UdpDupPacer {
         self.loss_bps.load(Ordering::Relaxed)
     }
 
-    /// 干净链路和非游戏流直接转移所有权，只有确实需要双发时才增加引用。
+    /// 干净链路和大包直接转移所有权，只有确实需要双发时才增加引用。
     pub fn send(&self, conn: &Connection, pkt: Bytes, eligible: bool) -> DatagramSendOutcome {
         self.send_using(pkt, eligible, |pkt| send_datagram_outcome(conn, pkt))
     }
@@ -319,7 +336,7 @@ impl UdpDupPacer {
         if !self.dup_active.load(Ordering::Relaxed) {
             return;
         }
-        // 轻量 splitmix 风格抖动，落在 [2, 5] 毫秒（节奏不僵，且远小于一个游戏帧）
+        // 轻量 splitmix 风格抖动，落在 [2, 5] 毫秒（节奏不僵，且避免副本同时入队）
         let n = self.jitter_seq.fetch_add(1, Ordering::Relaxed);
         let mixed = n.wrapping_mul(0x517c_c1b7_2722_0a95);
         let delay_ms = 2 + ((mixed >> 32) % 4);
@@ -339,6 +356,8 @@ pub fn send_datagram_checked(conn: &Connection, pkt: Bytes) -> bool {
 pub enum DatagramSendOutcome {
     Accepted,
     Dropped,
+    QueueFull,
+    Oversized,
     Closed,
 }
 
@@ -347,11 +366,19 @@ pub fn send_datagram_outcome(conn: &Connection, pkt: Bytes) -> DatagramSendOutco
 }
 
 /// 仅用于独立的批量流接收任务，不能在共享转发循环中等待。
-/// 队列满时给 QUIC 一次短暂的排空机会，避免下载包挤掉已排队的游戏应答。
+/// 队列满时给 QUIC 一次短暂的排空机会，避免下载包挤掉已排队的小包。
 pub async fn send_bulk_datagram(conn: &Connection, pkt: Bytes) -> DatagramSendOutcome {
-    match tokio::time::timeout(Duration::from_millis(5), conn.send_datagram_wait(pkt)).await {
+    let send = conn.send_datagram_wait(pkt);
+    tokio::pin!(send);
+    // 快路径不创建计时器，仅在实际排队时读取 RTT。
+    if let std::task::Poll::Ready(result) =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await
+    {
+        return classify_send(conn, result);
+    }
+    match tokio::time::timeout(bulk_wait(conn.rtt()), send).await {
         Ok(result) => classify_send(conn, result),
-        Err(_) => DatagramSendOutcome::Dropped,
+        Err(_) => DatagramSendOutcome::QueueFull,
     }
 }
 
@@ -360,7 +387,7 @@ fn classify_send(conn: &Connection, result: Result<(), SendDatagramError>) -> Da
         Ok(()) => DatagramSendOutcome::Accepted,
         Err(SendDatagramError::ConnectionLost(_)) => DatagramSendOutcome::Closed,
         Err(SendDatagramError::TooLarge) => {
-            // 限速：游戏若持续发超大包，不限速会把日志打满。
+            // 限速：应用若持续发超大包，不限速会把日志打满。
             static DROPPED: AtomicU64 = AtomicU64::new(0);
             static LAST_WARN_SECS: AtomicU64 = AtomicU64::new(0);
             let dropped = DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -379,7 +406,7 @@ fn classify_send(conn: &Connection, result: Result<(), SendDatagramError>) -> Da
                     conn.max_datagram_size()
                 );
             }
-            DatagramSendOutcome::Dropped
+            DatagramSendOutcome::Oversized
         }
         Err(e) => {
             debug!("datagram send ignored: {e}");
@@ -393,11 +420,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn game_dup_excludes_dns_quic_and_large_packets() {
-        assert!(game_packet_eligible(3074, 199));
-        assert!(!game_packet_eligible(3074, 200));
-        assert!(!game_packet_eligible(53, 64));
-        assert!(!game_packet_eligible(443, 64));
+    fn congestion_policy_uses_size_and_path_delay() {
+        assert!(small_datagram(199));
+        assert!(!small_datagram(200));
+        assert!(admit_datagram(60, 82, 0));
+        assert!(!admit_datagram(512, 540, 2587));
+        assert!(admit_datagram(512, 540, 2588));
+        assert_eq!(bulk_wait(Duration::ZERO), Duration::from_millis(1));
+        assert_eq!(
+            bulk_wait(Duration::from_millis(24)),
+            Duration::from_millis(3)
+        );
+        assert_eq!(bulk_wait(Duration::from_secs(1)), Duration::from_millis(5));
     }
 
     #[test]

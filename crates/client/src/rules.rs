@@ -880,11 +880,11 @@ pub struct Router {
     domestic: Arc<DomesticEgressCell>,
     custom: Arc<CustomRulesCell>,
     data: Arc<RuleData>,
-    /// 主机名到第一个解析出的 IP（`None` 表示解析失败），给 GEOIP 回退用。
-    dns_cache: DashMap<String, (Option<IpAddr>, Instant)>,
+    /// GeoIP 采用首选地址，直连 UDP 可回退到其他地址族。
+    dns_cache: DashMap<String, (Arc<[IpAddr]>, Instant)>,
     /// 从 TUN 模式里看到的 DNS 应答学到的 IP 到域名，这样只有 IP 的 TUN
     /// 连接仍能拿域名名单来匹配。
-    dns_hints: DashMap<IpAddr, Arc<str>>,
+    dns_hints: DashMap<IpAddr, (Arc<str>, Instant)>,
     /// 直连流量用的、绑在物理网卡上的套接字。
     pub dialer: DirectDialer,
 }
@@ -933,6 +933,22 @@ enum DomainBucket {
     Local,
     Domestic,
     Foreign,
+}
+
+// 每次只对小批样本按时间淘汰，避免容量到顶后整张表失效。
+fn trim_dns<K: Eq + std::hash::Hash + Clone, V>(map: &DashMap<K, (V, Instant)>, limit: usize) {
+    if map.len() < limit {
+        return;
+    }
+    let mut sample: Vec<_> = map
+        .iter()
+        .take(256)
+        .map(|v| (v.key().clone(), v.value().1))
+        .collect();
+    sample.sort_unstable_by_key(|entry| entry.1);
+    for (key, timestamp) in sample.into_iter().take(64) {
+        map.remove_if(&key, |_, value| value.1 == timestamp);
+    }
 }
 
 impl Router {
@@ -1005,7 +1021,12 @@ impl Router {
     }
 
     pub fn has_dns_hint(&self, ip: IpAddr) -> bool {
-        self.dns_hints.contains_key(&ip)
+        self.dns_hint(ip).is_some()
+    }
+
+    fn dns_hint(&self, ip: IpAddr) -> Option<Arc<str>> {
+        let hint = self.dns_hints.get(&ip)?;
+        (hint.1.elapsed() < DNS_CACHE_TTL).then(|| hint.0.clone())
     }
 
     /// 从 DNS 响应载荷里学习 IP 到域名的提示。
@@ -1016,12 +1037,10 @@ impl Router {
         if ips.is_empty() || name.is_empty() {
             return;
         }
-        if self.dns_hints.len() >= DNS_HINTS_MAX {
-            self.dns_hints.clear();
-        }
         let name: Arc<str> = name.into();
         for ip in ips {
-            self.dns_hints.insert(ip, name.clone());
+            trim_dns(&self.dns_hints, DNS_HINTS_MAX);
+            self.dns_hints.insert(ip, (name.clone(), Instant::now()));
         }
     }
 
@@ -1114,7 +1133,7 @@ impl Router {
             return Route::Direct;
         }
         let custom = self.custom.snapshot();
-        let hint = self.dns_hints.get(&ip).map(|h| h.clone());
+        let hint = self.dns_hint(ip);
         // 最高优先级：用户自定义域名规则（借助 DNS 提示），然后是用户自定义 IP/CIDR 规则。
         if let Some(ref name) = hint {
             let norm = normalize_host(name);
@@ -1182,23 +1201,41 @@ impl Router {
     /// 用本地（运营商）解析器解析 `host`，带缓存；用于 GEOIP 回退，
     /// 也用于给直连 UDP 的域名目标定地址。
     pub async fn resolve_cached(&self, host: &str) -> Option<IpAddr> {
-        if let Some(hit) = self.dns_cache.get(host)
+        self.resolve_udp_addresses(host).await.first().copied()
+    }
+
+    pub(crate) async fn resolve_udp_addresses(&self, host: &str) -> Arc<[IpAddr]> {
+        let host = normalize_host(host);
+        if let Some(hit) = self.dns_cache.get(&host)
             && hit.1.elapsed() < DNS_CACHE_TTL
         {
-            return hit.0;
+            return hit.0.clone();
         }
-        let ip = tokio::time::timeout(GEOIP_RESOLVE_TIMEOUT, tokio::net::lookup_host((host, 0)))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .and_then(|mut it| it.next())
-            .map(|a| a.ip());
-        if self.dns_cache.len() >= DNS_CACHE_MAX {
-            self.dns_cache.clear();
+        let Ok(Ok(iter)) = tokio::time::timeout(
+            GEOIP_RESOLVE_TIMEOUT,
+            tokio::net::lookup_host((host.as_str(), 0)),
+        )
+        .await
+        else {
+            return Arc::from([]);
+        };
+        let mut addresses = Vec::new();
+        for address in iter {
+            let ip = address.ip().to_canonical();
+            if !addresses.contains(&ip) {
+                addresses.push(ip);
+            }
+            if addresses.len() == 8 {
+                break;
+            }
         }
-        self.dns_cache
-            .insert(host.to_string(), (ip, Instant::now()));
-        ip
+        let addresses: Arc<[IpAddr]> = addresses.into();
+        if !addresses.is_empty() {
+            trim_dns(&self.dns_cache, DNS_CACHE_MAX);
+            self.dns_cache
+                .insert(host, (addresses.clone(), Instant::now()));
+        }
+        addresses
     }
 }
 
@@ -1213,6 +1250,23 @@ fn normalize_host(host: &str) -> String {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    #[test]
+    fn stale_hints_expire_and_cache_pressure_keeps_recent_entries() {
+        let r = router(RouteMode::Rule);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        r.dns_hints
+            .insert(ip, ("old.example".into(), Instant::now() - DNS_CACHE_TTL));
+        assert!(!r.has_dns_hint(ip));
+        let cache = DashMap::new();
+        for k in 0..128 {
+            cache.insert(k, ((), Instant::now() - Duration::from_secs(k)));
+        }
+        trim_dns(&cache, 128);
+        assert_eq!(cache.len(), 64);
+        assert!(cache.contains_key(&0));
+        assert!(!cache.contains_key(&127));
+    }
 
     fn router(mode: RouteMode) -> Router {
         router_with(mode, DomesticEgress::Direct)

@@ -3,9 +3,31 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 
+const INITIAL_COPY_SIZE: usize = 8 * 1024;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 
-/// 以 64 KB 一块把字节从 `reader` 拷到 `writer`，每块结束就更新 `counter`，而不是等到 EOF。
+/// 空闲和短连接只分配 8 KiB，满读才逐级扩容。旧块已完整写出，不必复制。
+pub struct RelayBuffer(Vec<u8>);
+
+impl Default for RelayBuffer {
+    fn default() -> Self {
+        Self(vec![0; INITIAL_COPY_SIZE])
+    }
+}
+
+impl RelayBuffer {
+    pub fn bytes(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
+    pub fn consumed(&mut self, n: usize) {
+        if n == self.0.len() && n < COPY_BUF_SIZE {
+            self.0 = vec![0; (n * 2).min(COPY_BUF_SIZE)];
+        }
+    }
+}
+
+/// 以最大 64 KiB 一块把字节从 `reader` 拷到 `writer`，每块结束就更新 `counter`，而不是等到 EOF。
 /// 和 `tokio::io::copy` 不同，这里：
 /// 1. 长连接（HTTP/2、YouTube、WebSocket 这类 TCP 流）进行中，吞吐和流量计也是准的；
 /// 2. 对端重置连接时，已经传过的字节仍然保留。
@@ -14,15 +36,16 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut buf = RelayBuffer::default();
     let mut total = 0u64;
     loop {
-        match reader.read(&mut buf).await {
+        match reader.read(buf.bytes()).await {
             Ok(0) => break,
             Ok(n) => {
-                if writer.write_all(&buf[..n]).await.is_err() {
+                if writer.write_all(&buf.bytes()[..n]).await.is_err() {
                     break;
                 }
+                buf.consumed(n);
                 let n64 = n as u64;
                 counter.fetch_add(n64, Ordering::Relaxed);
                 total += n64;
@@ -91,18 +114,20 @@ async fn copy_half_close<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     peer_eof: &mut watch::Receiver<bool>,
     idle: Duration,
 ) -> u64 {
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut buf = RelayBuffer::default();
     let mut total = 0;
     loop {
-        match read_with_half_close_idle(reader, &mut buf, peer_eof, idle).await {
+        match read_with_half_close_idle(reader, buf.bytes(), peer_eof, idle).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let written =
-                    write_with_half_close_idle(writer, &buf[..n], counter, peer_eof, idle).await;
+                    write_with_half_close_idle(writer, &buf.bytes()[..n], counter, peer_eof, idle)
+                        .await;
                 total += written as u64;
                 if written < n {
                     break;
                 }
+                buf.consumed(n);
             }
         }
     }
@@ -148,6 +173,45 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Instant;
+
+    #[test]
+    fn relay_buffer_grows_only_on_full_reads_and_is_bounded() {
+        let mut buf = RelayBuffer::default();
+        buf.consumed(500);
+        assert_eq!(buf.bytes().len(), 8192);
+        for size in [8192, 16384, 32768, 65536] {
+            buf.consumed(size);
+            assert_eq!(buf.bytes().len(), (size * 2).min(65536));
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_relays_preserve_bytes_across_growth_and_eof() {
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..32u8 {
+            tasks.spawn(async move {
+                let data: Vec<u8> = (0..262147usize).map(|n| i.wrapping_add(n as u8)).collect();
+                let mut input = &data[..];
+                let mut output = Vec::new();
+                let count = AtomicU64::new(0);
+                let (_tx, mut rx) = watch::channel(false);
+                let copied = copy_with_counter_half_close(
+                    &mut input,
+                    &mut output,
+                    &count,
+                    &mut rx,
+                    Duration::from_secs(1),
+                )
+                .await;
+                assert_eq!(copied, data.len() as u64);
+                assert_eq!(count.load(Ordering::Relaxed), copied);
+                assert_eq!(data, output);
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+    }
     use tokio::io::duplex;
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use crate::AbortOnDrop;
 use crate::quic::{
     PROBE_TOTAL_TIMEOUT, build_rustls_client_config, race_candidates_within, resolve_server_addrs,
 };
-use crate::relay::UdpDispatchMap;
+use crate::relay::{ClientStats, UdpDispatchMap};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -20,6 +20,7 @@ use protocol::anytls::{
     PaddingFactory, UOT_V2_MAGIC_HOST, UotRequest, encode_uot_packet, read_uot_packet,
 };
 use protocol::frame::{TargetAddr, UdpFrame};
+use protocol::pacer::DatagramSendOutcome;
 use rustls::pki_types::ServerName;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -612,28 +613,30 @@ impl AnyTlsClient {
         dst: TargetAddr,
         payload: Bytes,
         udp_dispatch: &UdpDispatchMap,
-    ) -> bool {
+        stats: &Arc<ClientStats>,
+    ) -> DatagramSendOutcome {
         if self.is_closed() {
-            return false;
+            return DatagramSendOutcome::Closed;
         }
-        let Some((dst, payload)) = enqueue_existing_udp(&self.udp_flows, flow_id, (dst, payload))
-        else {
-            return true;
+        let (dst, payload) = match enqueue_existing_udp(&self.udp_flows, flow_id, (dst, payload)) {
+            UdpEnqueue::Rebuild(packet) => packet,
+            UdpEnqueue::Done(outcome) => return outcome,
         };
 
         // 仅新流查分发表，旧流迟到的回包不能交给复用同一 ID 的新消费者。
         let Some(reply) = udp_dispatch.get(&flow_id) else {
-            return true;
+            return DatagramSendOutcome::Dropped;
         };
         let mut entry = self.udp_flows.entry(flow_id);
         if self.is_closed() {
-            return false;
+            return DatagramSendOutcome::Closed;
         }
         // 另一发送方可能已在两次查表之间完成建流。
         let first = match &mut entry {
             dashmap::mapref::entry::Entry::Occupied(existing) => {
                 match existing.get().tx.try_send((dst, payload)) {
-                    Ok(()) | Err(TrySendError::Full(_)) => return true,
+                    Ok(()) => return DatagramSendOutcome::Accepted,
+                    Err(TrySendError::Full(_)) => return DatagramSendOutcome::QueueFull,
                     Err(TrySendError::Closed(packet)) => packet,
                 }
             }
@@ -650,17 +653,18 @@ impl AnyTlsClient {
         });
         let client = self.clone();
         let reply = reply.clone();
+        let stats = stats.clone();
         tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancelled => return,
-                _ = run_uot_flow(&client, flow_id, rx, reply) => {}
+                _ = run_uot_flow(&client, flow_id, rx, reply, &stats) => {}
             }
             client
                 .udp_flows
                 .remove_if(&flow_id, |_, flow| flow.generation == generation);
         });
-        true
+        DatagramSendOutcome::Accepted
     }
 
     pub(crate) fn release_udp_flow(&self, flow_id: u16) {
@@ -677,18 +681,21 @@ struct UdpFlow {
 
 type UdpFlows = DashMap<u16, UdpFlow>;
 
+#[derive(Debug, PartialEq, Eq)]
+enum UdpEnqueue {
+    Rebuild((TargetAddr, Bytes)),
+    Done(DatagramSendOutcome),
+}
+
 /// 已有流直接接收数据报的所有权。队列满时只丢当前包，流不存在或已关闭时交还原包用于重建。
-fn enqueue_existing_udp(
-    flows: &UdpFlows,
-    flow_id: u16,
-    packet: (TargetAddr, Bytes),
-) -> Option<(TargetAddr, Bytes)> {
+fn enqueue_existing_udp(flows: &UdpFlows, flow_id: u16, packet: (TargetAddr, Bytes)) -> UdpEnqueue {
     let Some(entry) = flows.get(&flow_id) else {
-        return Some(packet);
+        return UdpEnqueue::Rebuild(packet);
     };
     match entry.tx.try_send(packet) {
-        Ok(()) | Err(TrySendError::Full(_)) => None,
-        Err(TrySendError::Closed(packet)) => Some(packet),
+        Ok(()) => UdpEnqueue::Done(DatagramSendOutcome::Accepted),
+        Err(TrySendError::Full(_)) => UdpEnqueue::Done(DatagramSendOutcome::QueueFull),
+        Err(TrySendError::Closed(packet)) => UdpEnqueue::Rebuild(packet),
     }
 }
 
@@ -697,6 +704,7 @@ async fn run_uot_flow(
     flow_id: u16,
     mut rx: mpsc::Receiver<(TargetAddr, Bytes)>,
     reply: mpsc::Sender<UdpFrame>,
+    stats: &ClientStats,
 ) {
     let magic = TargetAddr::Domain(UOT_V2_MAGIC_HOST.to_string(), 0);
     let (mut send, mut recv) = match client.open_uot_stream(&magic).await {
@@ -718,13 +726,16 @@ async fn run_uot_flow(
     // 每个方向各保留一个 future。另一方向有进展时不重启尚未读完的 UoT 帧。
     let download = async {
         while let Ok((addr, payload)) = read_uot_packet(&mut recv, false, &zero_addr).await {
-            if let Err(TrySendError::Closed(_)) = reply.try_send(UdpFrame {
-                flow_id,
-                seq: 0,
-                flags: 0,
-                addr,
-                payload,
-            }) {
+            if !stats.dispatch_udp(
+                &reply,
+                UdpFrame {
+                    flow_id,
+                    seq: 0,
+                    flags: 0,
+                    addr,
+                    payload,
+                },
+            ) {
                 break;
             }
         }
@@ -828,7 +839,9 @@ mod tests {
                 Bytes::from_static(data),
             )
         };
-        let first = enqueue_existing_udp(&flows, 7, packet(b"first")).unwrap();
+        let UdpEnqueue::Rebuild(first) = enqueue_existing_udp(&flows, 7, packet(b"first")) else {
+            panic!("new flow needs a queue");
+        };
         let (tx, mut rx) = mpsc::channel(1);
         flows.insert(
             7,
@@ -838,13 +851,19 @@ mod tests {
                 _stop: oneshot::channel().0,
             },
         );
-        assert!(enqueue_existing_udp(&flows, 7, first).is_none());
-        assert!(enqueue_existing_udp(&flows, 7, packet(b"overflow")).is_none());
+        assert_eq!(
+            enqueue_existing_udp(&flows, 7, first),
+            UdpEnqueue::Done(DatagramSendOutcome::Accepted)
+        );
+        assert_eq!(
+            enqueue_existing_udp(&flows, 7, packet(b"overflow")),
+            UdpEnqueue::Done(DatagramSendOutcome::QueueFull)
+        );
         assert_eq!(rx.try_recv().unwrap(), packet(b"first"));
         drop(rx);
         assert_eq!(
             enqueue_existing_udp(&flows, 7, packet(b"retry")),
-            Some(packet(b"retry"))
+            UdpEnqueue::Rebuild(packet(b"retry"))
         );
     }
 
@@ -1323,7 +1342,16 @@ mod tests {
         dispatch.insert(7, tx);
         let dial = client.uot_dial_lock.lock().await;
         let dst = TargetAddr::Ip("127.0.0.1:53".parse().unwrap());
-        assert!(client.send_udp(7, dst, Bytes::from_static(b"query"), &dispatch));
+        assert_eq!(
+            client.send_udp(
+                7,
+                dst,
+                Bytes::from_static(b"query"),
+                &dispatch,
+                &Arc::new(ClientStats::default())
+            ),
+            DatagramSendOutcome::Accepted
+        );
         tokio::task::yield_now().await;
         client.release_udp_flow(7);
         dispatch.remove(&7);

@@ -693,6 +693,7 @@ impl GameAccelApp {
     pub(crate) fn export_diagnostic_bundle(&mut self) {
         let snapshot = crate::platform::diagnostics::DiagnosticSnapshot {
             conn_state: self.state,
+            transport: self.stats.transport_summary(),
             quality: (self.state == ConnState::Connected).then(|| self.stats.link_quality()),
             last_recovery: self.reconnect.last_recovery,
             is_admin: self.is_admin,

@@ -7,8 +7,10 @@ use crate::rules::{Route, Router};
 use crate::tunnel::{TunnelSession, Tunnels};
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use protocol::dedup::DedupWindow;
 use protocol::frame::{ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, TargetAddr, UdpFrame};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -197,6 +199,25 @@ impl Drop for SocksUdpLane {
     }
 }
 
+const MAX_DOMAIN_LOOKUPS: usize = 32;
+const MAX_PENDING_PER_TARGET: usize = 8;
+
+async fn route_domain(
+    router: &Router,
+    tunnels: &Tunnels,
+    dst: TargetAddr,
+) -> (TargetAddr, Route, Arc<[IpAddr]>) {
+    let route = router.decide(&dst).await;
+    let addresses = if let TargetAddr::Domain(host, _) = &dst
+        && tunnels.for_route_live_udp(route).is_none()
+    {
+        router.resolve_udp_addresses(host).await
+    } else {
+        Arc::from([])
+    };
+    (dst, route, addresses)
+}
+
 async fn handle_udp_associate(
     mut tcp_ctrl: TcpStream,
     tunnels: Arc<Tunnels>,
@@ -224,77 +245,134 @@ async fn handle_udp_associate(
         let mut buf = vec![0u8; 65_535];
         let mut primary_lane: Option<SocksUdpLane> = None;
         let mut secondary_lane: Option<SocksUdpLane> = None;
-        let mut direct: Option<(Arc<UdpSocket>, AbortOnDrop)> = None;
+        let mut direct = [None, None];
+        // 解析任务归属于本次 ASSOCIATE。同一目标合并查询，按到达顺序转发，IP 包不等待 DNS。
+        let mut lookups = FuturesUnordered::new();
+        let mut pending: HashMap<TargetAddr, VecDeque<Bytes>> = HashMap::new();
+        let mut ready = VecDeque::new();
         let mut errors = protocol::udp::RecvErrorTracker::new();
         loop {
-            let (n, src) = match udp_sock.recv_from(&mut buf).await {
-                Ok(packet) => {
-                    errors.on_ok();
-                    packet
-                }
-                Err(e) => match errors.on_err(&e) {
-                    protocol::udp::RecvErrorAction::Continue => continue,
-                    protocol::udp::RecvErrorAction::AbortSession => {
-                        debug!("SOCKS5 UDP receive failed: {e}");
-                        break;
-                    }
-                },
-            };
-            let Ok((dst, payload)) = parse_socks5_udp_packet(Bytes::copy_from_slice(&buf[..n]))
-            else {
-                continue;
-            };
-
-            if *client_udp_addr.read().await != Some(src) {
-                *client_udp_addr.write().await = Some(src);
-            }
-            let route = match &dst {
-                TargetAddr::Ip(SocketAddr::V6(_)) => Route::Primary,
-                TargetAddr::Ip(a) => router.decide_ip_sync(a.ip()),
-                TargetAddr::Domain(..) => router.decide(&dst).await,
-            };
-
-            let Some(tunnel) = tunnels.for_route_live_udp(route) else {
-                if direct.as_ref().is_none_or(|(_, g)| g.0.is_finished()) {
-                    direct = None;
-                    match router.dialer.bind_udp_v4() {
-                        Ok(s) => {
-                            let s = Arc::new(s);
-                            let pump = spawn_direct_udp_reply_pump(
-                                s.clone(),
-                                udp_sock.clone(),
-                                client_udp_addr.clone(),
-                            );
-                            direct = Some((s, AbortOnDrop(pump)));
+            let (dst, payload, route, addresses) = if let Some(packet) = ready.pop_front() {
+                packet
+            } else {
+                let packet = tokio::select! {
+                    Some((dst, route, ips)) = lookups.next(), if !lookups.is_empty() => {
+                        if let Some(queue) = pending.remove(&dst) {
+                            for payload in queue {
+                                ready.push_back((dst.clone(), payload, route, Some(Arc::clone(&ips))));
+                            }
                         }
-                        Err(e) => {
-                            warn!("bind direct udp socket failed: {e}");
-                            continue;
-                        }
+                        continue;
                     }
-                }
-                let dst_addr = match &dst {
-                    TargetAddr::Ip(a) => Some(*a),
-                    TargetAddr::Domain(h, p) => router
-                        .resolve_cached(&h.to_ascii_lowercase())
-                        .await
-                        .filter(IpAddr::is_ipv4)
-                        .map(|ip| SocketAddr::new(ip, *p)),
+                    result = udp_sock.recv_from(&mut buf) => result,
                 };
-                if let (Some((s, _)), Some(a)) = (&direct, dst_addr)
-                    && let protocol::udp::TrySend::Failed(e) =
-                        protocol::udp::try_send_to(s, &payload, a)
-                {
-                    debug!("direct udp send to {a} failed: {e}");
+                let (n, src) = match packet {
+                    Ok(packet) => {
+                        errors.on_ok();
+                        packet
+                    }
+                    Err(e) => match errors.on_err(&e) {
+                        protocol::udp::RecvErrorAction::Continue => continue,
+                        protocol::udp::RecvErrorAction::AbortSession => {
+                            debug!("SOCKS5 UDP receive failed: {e}");
+                            break;
+                        }
+                    },
+                };
+                let Ok((dst, payload)) = parse_socks5_udp_packet(Bytes::copy_from_slice(&buf[..n]))
+                else {
+                    continue;
+                };
+                if *client_udp_addr.read().await != Some(src) {
+                    *client_udp_addr.write().await = Some(src);
+                }
+                match dst {
+                    TargetAddr::Ip(a) => (dst, payload, router.decide_ip_sync(a.ip()), None),
+                    TargetAddr::Domain(..) => {
+                        if let Some(queue) = pending.get_mut(&dst) {
+                            if queue.len() < MAX_PENDING_PER_TARGET {
+                                queue.push_back(payload);
+                            } else {
+                                stats.udp_queue_drops.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if pending.len() < MAX_DOMAIN_LOOKUPS {
+                            pending.insert(dst.clone(), VecDeque::from([payload]));
+                            lookups.push(route_domain(&router, &tunnels, dst));
+                        } else {
+                            stats.udp_queue_drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                }
+            };
+            let Some(tunnel) = tunnels.for_route_live_udp(route) else {
+                let literal;
+                let (ips, port) = match &dst {
+                    TargetAddr::Ip(addr) => {
+                        literal = [addr.ip()];
+                        (literal.as_slice(), addr.port())
+                    }
+                    TargetAddr::Domain(_, port) => {
+                        (addresses.as_deref().unwrap_or_default(), *port)
+                    }
+                };
+                if ips.is_empty() {
+                    stats.udp_resolve_drops.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let mut failed = true;
+                for &ip in ips {
+                    let a = SocketAddr::new(ip, port);
+                    let lane: &mut Option<(Arc<UdpSocket>, AbortOnDrop)> =
+                        &mut direct[usize::from(a.is_ipv6())];
+                    if lane.as_ref().is_none_or(|(_, g)| g.0.is_finished()) {
+                        let socket = match router.dialer.bind_udp_for(a) {
+                            Ok(s) => Arc::new(s),
+                            Err(e) => {
+                                debug!("bind direct UDP for {a} failed: {e}");
+                                continue;
+                            }
+                        };
+                        let pump = spawn_direct_udp_reply_pump(
+                            socket.clone(),
+                            udp_sock.clone(),
+                            client_udp_addr.clone(),
+                        );
+                        *lane = Some((socket, AbortOnDrop(pump)));
+                    }
+                    let Some((socket, _)) = lane else { continue };
+                    match protocol::udp::try_send_to(socket, &payload, a) {
+                        protocol::udp::TrySend::Sent(_) => {
+                            failed = false;
+                            break;
+                        }
+                        protocol::udp::TrySend::WouldBlock => {
+                            stats.udp_queue_drops.fetch_add(1, Ordering::Relaxed);
+                            failed = false;
+                            break;
+                        }
+                        protocol::udp::TrySend::Failed(e) => {
+                            debug!("direct udp send to {a} failed: {e}")
+                        }
+                    }
+                }
+                if failed {
+                    stats.udp_send_drops.fetch_add(1, Ordering::Relaxed);
                 }
                 continue;
             };
-            let is_primary = Arc::ptr_eq(tunnel, tunnels.primary());
+            let is_primary = tunnels.is_primary(&tunnel);
             let lane = if is_primary {
                 &mut primary_lane
             } else {
                 &mut secondary_lane
             };
+            if lane
+                .as_ref()
+                .is_some_and(|flow| !Arc::ptr_eq(&flow.tunnel, &tunnel))
+            {
+                *lane = None;
+            }
             if lane.is_none() {
                 let (f_tx, f_rx) = mpsc::channel::<UdpFrame>(256);
                 let Some(id) = tunnel.reserve_socks_flow(&next_flow_id, f_tx) else {
@@ -315,23 +393,13 @@ async fn handle_udp_associate(
             let flow = lane.as_mut().expect("reserved UDP lane");
             let cur_seq = flow.next_seq;
             flow.next_seq = cur_seq.wrapping_add(1);
-            let port = match &dst {
-                TargetAddr::Ip(addr) => addr.port(),
-                TargetAddr::Domain(_, port) => *port,
-            };
-            let payload_len = payload.len();
-            let is_game_pkt = protocol::pacer::game_packet_eligible(port, payload_len);
-
-            if !tunnel.send_udp(flow.id, cur_seq, is_game_pkt, dst, payload) {
+            if !tunnel.send_udp(flow.id, cur_seq, dst, payload, &stats) {
                 if is_primary {
                     break;
                 }
                 *lane = None;
                 continue;
             }
-            stats
-                .tx_bytes
-                .fetch_add(payload_len as u64, Ordering::Relaxed);
         }
     };
     let rx = async {

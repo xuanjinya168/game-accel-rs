@@ -114,16 +114,68 @@ pub struct ClientStats {
     pub jitter_tenths_ms: AtomicU32,
     /// UDP 车道最近的丢包率，单位是基点（`100` 表示 `1.0%`）。
     pub loss_bps: AtomicU32,
-    /// 小于 200 字节的游戏包，自适应双发当前是否开启。
+    /// 小于 200 字节的 UDP 包，自适应双发当前是否开启。
     pub dup_active: AtomicBool,
     /// 当前隧道会话完成认证的 Unix 时间戳（秒）。
     pub connected_at_unix: AtomicU64,
     /// `Dual` 模式下可选国内（副）隧道的实时状态。
     pub secondary_connected: AtomicBool,
+    pub secondary_retries: AtomicU64,
+    pub udp_queue_drops: AtomicU64,
+    pub udp_resolve_drops: AtomicU64,
+    pub udp_send_drops: AtomicU64,
+    pub udp_oversize_drops: AtomicU64,
+    pub udp_accepted: AtomicU64,
     pub secondary_rtt_ms: AtomicU64,
 }
 
 impl ClientStats {
+    pub(crate) fn dispatch_udp(&self, tx: &mpsc::Sender<UdpFrame>, frame: UdpFrame) -> bool {
+        match tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.udp_queue_drops.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    pub fn transport_summary(&self) -> String {
+        let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        format!(
+            "TCP 活跃 {}，UDP 活跃 {}，隧道 UDP 上行入队 {}，队列丢弃 {}，超长 {}，解析丢弃 {}，其他发送丢弃 {}，副节点重试 {}",
+            load(&self.active_tcp),
+            load(&self.active_udp),
+            load(&self.udp_accepted),
+            load(&self.udp_queue_drops),
+            load(&self.udp_oversize_drops),
+            load(&self.udp_resolve_drops),
+            load(&self.udp_send_drops),
+            load(&self.secondary_retries)
+        )
+    }
+
+    pub(crate) fn record_udp_send(
+        &self,
+        result: protocol::pacer::DatagramSendOutcome,
+        len: usize,
+    ) -> bool {
+        use protocol::pacer::DatagramSendOutcome::*;
+        let counter = match result {
+            Accepted => {
+                self.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                &self.udp_accepted
+            }
+            QueueFull => &self.udp_queue_drops,
+            Oversized => &self.udp_oversize_drops,
+            Dropped => &self.udp_send_drops,
+            Closed => return false,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     pub fn reset(&self) {
         self.connected.store(false, Ordering::Relaxed);
         self.active_tcp.store(0, Ordering::Relaxed);
@@ -135,6 +187,12 @@ impl ClientStats {
         self.loss_bps.store(0, Ordering::Relaxed);
         self.dup_active.store(false, Ordering::Relaxed);
         self.connected_at_unix.store(0, Ordering::Relaxed);
+        self.secondary_retries.store(0, Ordering::Relaxed);
+        self.udp_queue_drops.store(0, Ordering::Relaxed);
+        self.udp_send_drops.store(0, Ordering::Relaxed);
+        self.udp_resolve_drops.store(0, Ordering::Relaxed);
+        self.udp_oversize_drops.store(0, Ordering::Relaxed);
+        self.udp_accepted.store(0, Ordering::Relaxed);
         self.secondary_connected.store(false, Ordering::Relaxed);
         self.secondary_rtt_ms.store(0, Ordering::Relaxed);
     }
@@ -309,17 +367,18 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; 32 * 1024];
+    let mut buf = protocol::io::RelayBuffer::default();
     let mut total = 0u64;
     loop {
-        let n = match reader.read(&mut buf).await {
+        let n = match reader.read(buf.bytes()).await {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
         activity.mark();
-        if writer.write_all(&buf[..n]).await.is_err() {
+        if writer.write_all(&buf.bytes()[..n]).await.is_err() {
             break;
         }
+        buf.consumed(n);
         let added = n as u64;
         total += added;
         global_counter.fetch_add(added, Ordering::Relaxed);

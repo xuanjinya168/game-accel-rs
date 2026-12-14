@@ -165,7 +165,7 @@ where
         .context("测速超时 (>4s)")?
 }
 
-/// 延迟探测用的 Happy Eyeballs 式竞速：先启动第一个候选，`stagger` 之后启动下一个
+/// 正式连接和延迟探测共用的 Happy Eyeballs 式竞速：先启动第一个候选，`stagger` 之后启动下一个
 ///（某次尝试失败则立刻启动），返回第一个成功。不可重试的错误（例如认证被拒绝）立刻结束竞速。
 /// 总时间由调用方自己的超时来限制。
 pub(crate) async fn race_candidates<T, F, Fut>(
@@ -179,8 +179,7 @@ where
 {
     use futures_util::stream::{FuturesUnordered, StreamExt};
 
-    let mut ordered = protocol::happy_eyeballs::interleave_by_family(candidates.to_vec());
-    ordered.truncate(MAX_CONNECT_CANDIDATES);
+    let ordered = attempt_plan(candidates, 1, MAX_CONNECT_CANDIDATES);
     if ordered.is_empty() {
         anyhow::bail!("节点无可用地址");
     }

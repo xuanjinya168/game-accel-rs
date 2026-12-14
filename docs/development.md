@@ -106,9 +106,9 @@ flowchart TD
 
 1. 装一个内部 shutdown。调用方把外部 shutdown 置位时记成「用户主动停」，最后返回 `Ok(())`，不进重连。
 2. macOS 在拨号前拿进程级 `local_session_lock`。新会话的 DNS 和握手不能走在旧 TUN 路由还没撤掉的时候。Windows 把这把锁留到拨号成功之后，用来串行本地监听端口、Wintun 和系统路由。
-3. 主节点必达。只有分流是双节点、并且国内出口选的是第二台节点时，才同时拨国内节点。国内节点失败或中途断开，只把**新的**国内连接改回直连，主会话继续。
+3. 主节点必达。只有分流是双节点、并且国内出口选的是第二台节点时，才同时拨国内节点。主节点失败时立即取消副节点拨号。主节点认证成功后最多再等 1.5 秒，副节点超时或断线时国内流量回退直连。双节点模式下独立重拨副节点，间隔从 1 秒翻倍到 30 秒，稳定运行 30 秒后重置。认证拒绝时停止重拨。恢复后新 TCP 连接和后续 UDP 数据报使用新隧道。
 4. 绑定 `listen` 上的混合代理。分流表在这里加载一次，TUN 和本地代理共用同一个 `Router` 和 `DirectDialer`。
-5. 需要接管系统时再申请 macOS 租约或创建 Wintun。TUN 起来之后，直连套接字钉到拨号前看到的物理网卡上，避免「直连」又被半默认路由吸回虚拟网卡。
+5. 需要接管系统时再申请 macOS 租约或创建 Wintun。Windows 和 macOS 都要等 TUN 转发任务就绪才发布已连接状态。直连套接字钉到拨号前看到的物理网卡上，避免「直连」又被半默认路由吸回虚拟网卡。
 6. `netwatch` 每秒看一次「访问主节点会选中的本机源地址」。基线取自 TUN 初始化之前。连续两次看到相同的新地址或无路由，或者两次采样的墙钟或单调钟间隔达到 16 秒（可能休眠），主动拆会话。这比干等 QUIC 空闲超时更早。
 7. 退出时先停看门狗，再等 TUN 任务结束。macOS 还要等租约 `finish` 确认路由和代理已经还原。还原失败变成 `ConnectError::NetworkCleanup`。切网、睡眠、强退和重复接管的实机步骤在 `docs/macos-network-acceptance.md` 第 5 节。
 
@@ -120,7 +120,9 @@ flowchart TD
 | `hysteria2` | 同样两条 QUIC。认证和 UDP 走 HTTP/3 | `protocol/src/hy2.rs` |
 | `anytls` | 控制连接、TCP 会话池和 UDP 共享连接分别使用 TLS，UoT 流共用 TCP 拥塞控制 | `client/src/anytls/` |
 
-QUIC 的两条连接故意分开。TCP 车道可以用 Brutal 限速（`brutal_mbps > 0`），UDP 车道永远是 BBR，避免下载把游戏包的 RTT 拖坏。游戏双发只作用于小于 200 字节、且不是 53/443 端口的 UDP，由 `protocol/src/pacer.rs` 按 UDP 车道自己的丢包决定开或关。
+三个协议都按 IPv4、IPv6 交错的顺序尝试最多 4 个地址，间隔 250 毫秒，单次握手上限 8 秒。失败时立即尝试下一个，认证拒绝时终止。单地址遇到可重试错误时再试一次。QUIC 必须在同一个候选地址上完成两条连接的认证。
+
+TCP 车道可以用 Brutal 限速（`brutal_mbps > 0`），UDP 车道使用 BBR。GACL 保留配置字段 `game_dup` 和帧标志 `FLAG_GAME_MODE`。打开开关后，小于 200 字节的 UDP 载荷都可参与自适应双发，包含端口 53 和 443。实际发送取决于该方向的丢包和发送队列余量。原包优先，余量不足 32 KiB 加副本长度时放弃副本。
 
 QUIC 的空闲超时是 `protocol::MAX_IDLE_TIMEOUT`（10 秒），保活间隔 3 秒。这是「路径已经黑了」的下限。切网和唤醒应由 `netwatch` 更早发现。
 
@@ -130,29 +132,34 @@ AnyTLS UoT 连接每 3 秒检查一次。仍有活动流、上次检查后开过
 
 Hysteria2 按会话 ID 和数据包 ID 重组 UDP 分片。每条连接只保留 512 组未完整的包，每组最多 65535 字节。收到新分片时清理超过 5 秒的旧组，容量不足时先淘汰最早的一组。完整包才进入目标解析。GACL 和 Hysteria2 的域名转发任务随数据报接收循环退出而取消，每条连接最多并发 32 个。
 
-TCP 双向转发在一端结束后对另一方向的每次读写计空闲时间。服务端等待 30 秒，成功写入部分数据也会重新计时。取消转发时同步释放两端，避免后台任务继续占用套接字。
+TCP 转发缓冲区每个方向初始 8 KiB，满读后逐级翻倍，最大 64 KiB。在一端结束后对另一方向的每次读写计空闲时间。服务端等待 30 秒，成功写入部分数据也会重新计时。取消转发时同步释放两端，避免后台任务继续占用套接字。
 
-GACL 服务端直接从 NAT 接收缓冲区编码回复。每个 NAT 流有独立接收任务。非游戏、非 DNS 且长度至少为 512 字节的回复最多等待 5 毫秒让 QUIC 发送队列排空，超时丢弃该包。游戏包和小包继续走立即发送路径。极端突发仍可能在内核接收队列丢包。
+QUIC 客户端在发送至少 512 字节的 UDP 载荷前检查队列，预留 2 KiB 给后续短报文。Hysteria2 按整组分片计算空间。GACL 服务端在独立 NAT 任务中发送至少 512 字节的应答，遇到拥塞时等待 RTT 的八分之一，限于 1 到 5 毫秒。4 毫秒内收到 16 个大包时尝试把该套接字的接收缓冲从 512 KiB 临时调到 4 MiB。系统可能限制实际大小。全进程最多同时扩容 8 个套接字，1 秒没有新突发或 QUIC 排队超时就尝试恢复。
 
-一个 UDP 包从游戏到节点的路径：
+SOCKS5 的每个 UDP ASSOCIATE 最多并发解析 32 个目标，每个目标最多暂存 8 包。同一目标合并查询并按到达顺序发送。IP 目标继续同步分流，IPv4 和 IPv6 分别复用直连套接字。客户端解析结果和 TUN 域名提示有效期为 120 秒，容量不足时从最多 256 条记录中淘汰较旧的 64 条。服务端优先淘汰样本里已过期的结果。
+
+诊断包的 `summary.txt` 和断线日志记录 UDP 入队数、队列丢弃、超长、解析失败、其他发送丢弃和副节点重试次数。入队只表示本地传输层接收了完整数据报。可用 `cargo test --locked -p server --lib udp_lane_ -- --include-ignored --nocapture --test-threads=1` 比较匀速与突发下行，分段看后端发包数、NAT 收包数、QUIC 接收数、客户端收包数，以及同一轮内成功返回的小包 RTT 分位数。
+
+UDP 从应用到节点的路径如下。
 
 ```mermaid
 flowchart LR
-  app["游戏进程"] --> ingress{"从哪进来"}
+  app["应用进程"] --> ingress{"从哪进来"}
   ingress -->|TUN| parse["tun_pkt 重组 IP 和 UDP"]
-  ingress -->|SOCKS 或 HTTP| proxy["socks5.rs 或 http_proxy.rs"]
+  ingress -->|SOCKS5| proxy["socks5.rs"]
   parse --> route["rules.rs 决定 Route"]
   proxy --> route
   route -->|Direct| nic["direct.rs 钉在物理网卡上发出"]
   route -->|Primary 或 Secondary| flow["tunnel.rs 按 flow id 送进对应 QUIC 或 AnyTLS"]
   flow --> node["节点 server"]
-  node --> nat["Full-Cone NAT 或 TCP 出口"]
+  node --> nat["UDP 出口"]
 ```
 
 TUN 读路径在 `tun_mode.rs` + `tun_pkt.rs`：
 
 - 虚拟网卡读出的 UDP（含 IPv4 分片）由 `TunIngressParser` 自己重组。不要把 UDP 再交回 `netstack-smoltcp`：它遇到分片会结束 UDP 流，整张网卡就哑了。TCP 仍进 smoltcp，拿到流之后再按分流结果转发。
 - 写回网卡时，大于 MTU 的 IPv4 UDP 在 `tun_pkt` 里分片。QUIC 模式的 MTU 是 `protocol::TUN_MTU`（1120），保证一整个 UDP 数据报塞得进 QUIC datagram。全是 AnyTLS 时用 `TUN_MTU_TCP`（1400）。
+- Windows 在安装首条路由前建立恢复日志并持有文件锁。每次添加成功都更新记录，按接口、前缀和下一跳撤销活动路由。回滚失败保留未清理的记录，下次启动时重试。
 - Windows 网卡地址是 `10.0.88.2/24`，网关 `10.0.88.1`。macOS `utun` 是 `198.18.1.1/30`，广播地址是 `198.18.1.3`（`macos_network` 的 `TUN_BROADCAST`）。两边不要共用同一个广播常量。
 - SOCKS UDP 的 flow id 用 `SOCKS_FLOW_MIN..SOCKS_FLOW_MAX`，TUN UDP 用 `TUN_FLOW_MIN..TUN_FLOW_MAX`。两段不能重叠。
 

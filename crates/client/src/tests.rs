@@ -313,6 +313,35 @@ async fn hy2_client_end_to_end_auth_tcp_and_udp_loopback() {
         assert_eq!(&rbuf[10..n], msg);
     }
 
+    // 同一 ASSOCIATE 在 IPv4、IPv6、域名间交替，直接验证真实本机 UDP 回包。
+    use protocol::frame::TargetAddr;
+    for addr in ["127.0.0.1:0", "[::1]:0", "127.0.0.1:0"] {
+        let backend = tokio::net::UdpSocket::bind(addr).await.unwrap();
+        let actual = backend.local_addr().unwrap();
+        let target = if actual.is_ipv6() {
+            TargetAddr::Ip(actual)
+        } else {
+            TargetAddr::Domain(actual.ip().to_string(), actual.port())
+        };
+        let mut pkt = bytes::BytesMut::from(&[0u8; 3][..]);
+        target.encode_into(&mut pkt).unwrap();
+        pkt.extend_from_slice(b"direct");
+        local_udp.send_to(&pkt, udp_relay).await.unwrap();
+        let mut buf = [0; 64];
+        let (n, src) = tokio::time::timeout(Duration::from_secs(2), backend.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"direct");
+        backend.send_to(b"ok", src).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), local_udp.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(buf[..n].ends_with(b"ok"));
+        assert_eq!(buf[3], if actual.is_ipv6() { 4 } else { 1 });
+    }
+    assert_eq!(stats.udp_accepted.load(Ordering::Relaxed), 2);
     let _ = shut_tx.send(true);
     let clean_exit = tokio::time::timeout(Duration::from_secs(3), client_task)
         .await
@@ -811,6 +840,12 @@ fn resolve_session_exit_preserves_tunnel_lost_when_tun_is_enabled() {
     let fp: Option<std::net::IpAddr> = Some("192.168.1.10".parse().unwrap());
 
     // 1. TUN 的 UDP 发送循环先发现主隧道关闭（`tun_err = TunnelLost`）。
+    let cleanup = ConnectError::NetworkCleanup {
+        detail: "test cleanup".into(),
+    };
+    let error =
+        resolve_session_exit(true, Ok(()), Some(cleanup.into()), None, None, fp, fp).unwrap_err();
+    assert!(classify(&error).is_network_cleanup());
     let tun_lost = tun_mode::classify_udp_tx_exit(Ok(true));
     let out1 = resolve_session_exit(false, Ok(()), Some(tun_lost), None, None, fp, fp);
     assert!(classify(&out1.unwrap_err()).is_tunnel_lost());
@@ -872,4 +907,188 @@ async fn stalled_secondary_cannot_block_primary_and_both_stop_together() {
             .unwrap()
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn primary_failure_cancels_secondary_and_slow_secondary_has_a_deadline() {
+    let primary = async { anyhow::bail!("failed") };
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        dial_pair::<u32>(primary, std::future::pending(), Duration::from_secs(30)),
+    )
+    .await;
+    assert!(result.unwrap().is_err());
+    let (primary, secondary) = tokio::time::timeout(
+        Duration::from_secs(1),
+        dial_pair(
+            async { Ok(Some(7)) },
+            std::future::pending(),
+            Duration::from_millis(10),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(primary, 7);
+    assert!(secondary.is_err());
+    let (primary, secondary) = dial_pair(
+        async { Ok(Some(1)) },
+        async { Ok(Some(2)) },
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!((primary, secondary.unwrap()), (1, Some(2)));
+}
+
+#[tokio::test]
+async fn tun_readiness_requires_success_and_a_live_session() {
+    let stats = ClientStats::default();
+    let (shutdown, rx) = watch::channel(false);
+    let (tx, ready) = tokio::sync::oneshot::channel();
+    let waiting = publish_ready(Some(ready), &stats, &rx);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+            .await
+            .is_err()
+    );
+    assert!(!stats.connected.load(Ordering::Acquire));
+    tx.send(()).unwrap();
+    assert!(waiting.await);
+    assert!(stats.connected.load(Ordering::Acquire));
+    stats.reset();
+    let (tx, ready) = tokio::sync::oneshot::channel();
+    drop(tx);
+    assert!(!publish_ready(Some(ready), &stats, &rx).await);
+    shutdown.send(true).unwrap();
+    assert!(!publish_ready(None, &stats, &rx).await);
+    assert!(!stats.connected.load(Ordering::Acquire));
+}
+
+#[test]
+fn udp_metrics_count_only_accepted_bytes_and_distinguish_drops() {
+    use protocol::pacer::DatagramSendOutcome::*;
+    let stats = ClientStats::default();
+    for status in [Accepted, Dropped, Oversized, QueueFull] {
+        assert!(stats.record_udp_send(status, 55));
+    }
+    assert!(!stats.record_udp_send(Closed, 55));
+    assert_eq!(stats.tx_bytes.load(Ordering::Relaxed), 55);
+    for count in [
+        &stats.udp_accepted,
+        &stats.udp_queue_drops,
+        &stats.udp_oversize_drops,
+        &stats.udp_send_drops,
+    ] {
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+    stats.reset();
+    assert_eq!(stats.udp_accepted.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secondary_reconnects_without_restarting_primary() {
+    let _serial = serial_client_session_test_guard().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let mut tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    let config = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    let endpoint = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server = endpoint.local_addr().unwrap().to_string();
+    let (accepted, mut connections) = mpsc::unbounded_channel();
+    let backend = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let accepted = accepted.clone();
+            tokio::spawn(async move {
+                let conn = incoming.await.unwrap();
+                let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+                let role = protocol::auth::read_auth_request(&mut rx).await.unwrap();
+                tx.write_all(&[AUTH_OK]).await.unwrap();
+                tx.finish().unwrap();
+                accepted.send((role, conn)).unwrap();
+            });
+        }
+    });
+    let node = |role: &str| UpstreamOptions {
+        server: server.clone(),
+        server_name: "localhost".into(),
+        token: role.into(),
+        protocol: NodeProtocol::Gacl,
+        game_dup: false,
+        insecure: true,
+        brutal_mbps: 0,
+    };
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let opts = ClientOptions {
+        primary: node("primary"),
+        secondary: Some(node("secondary")),
+        domestic: DomesticEgress::Secondary,
+        listen,
+        enable_tun: false,
+        route_mode: RouteModeCell::new(crate::rules::RouteMode::Dual),
+        custom_rules: CustomRulesCell::empty(),
+        rules_dir: None,
+    };
+    let stats = Arc::new(ClientStats::default());
+    let (stop, shutdown) = watch::channel(false);
+    let task = tokio::spawn(run_client_with_shutdown(
+        opts,
+        stats.clone(),
+        None,
+        shutdown,
+    ));
+    wait_for_client_ready(&stats, listen).await;
+    assert!(stats.secondary_connected.load(Ordering::Acquire));
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for _ in 0..4 {
+        let (role, conn) = connections.recv().await.unwrap();
+        if role == "secondary" {
+            secondary.push(conn);
+        } else {
+            primary.push(conn);
+        }
+    }
+    assert_eq!(primary.len(), 2);
+    secondary[0].close(0u32.into(), b"simulate disconnect");
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while stats.secondary_connected.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while !stats.secondary_connected.load(Ordering::Acquire) {
+            assert!(stats.connected.load(Ordering::Acquire));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..2 {
+            let (role, conn) = connections.recv().await.unwrap();
+            assert_eq!(role, "secondary");
+            secondary.push(conn);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(primary.iter().all(|c| c.close_reason().is_none()));
+    assert_eq!(stats.secondary_retries.load(Ordering::Relaxed), 1);
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    backend.abort();
 }

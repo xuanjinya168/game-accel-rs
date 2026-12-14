@@ -13,7 +13,9 @@ use crate::rules::Route;
 use anyhow::Result;
 use bytes::Bytes;
 use protocol::frame::{FLAG_GAME_MODE, TargetAddr, UdpFrame};
-use protocol::pacer::{DatagramSendOutcome, UdpDupPacer, send_datagram_checked};
+use protocol::pacer::{
+    DatagramSendOutcome, UdpDupPacer, admit_datagram, send_datagram_outcome, small_datagram,
+};
 use protocol::share::NodeProtocol;
 use quinn::Connection;
 use std::sync::Arc;
@@ -42,20 +44,38 @@ pub struct TunnelSession {
 /// 会话的两条上游隧道，按路由器的判定来取。
 pub struct Tunnels {
     primary: Arc<TunnelSession>,
-    secondary: Option<Arc<TunnelSession>>,
+    secondary: tokio::sync::watch::Sender<Option<Arc<TunnelSession>>>,
+    secondary_quic: bool,
 }
 
 impl Tunnels {
     pub fn new(primary: Arc<TunnelSession>, secondary: Option<Arc<TunnelSession>>) -> Arc<Self> {
-        Arc::new(Self { primary, secondary })
+        let quic = secondary.as_ref().is_some_and(|s| !s.is_tcp_transport());
+        Self::with_secondary(primary, secondary, quic)
+    }
+
+    pub(crate) fn with_secondary(
+        primary: Arc<TunnelSession>,
+        secondary: Option<Arc<TunnelSession>>,
+        secondary_quic: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            primary,
+            secondary: tokio::sync::watch::channel(secondary).0,
+            secondary_quic,
+        })
+    }
+
+    pub(crate) fn replace_secondary(&self, tunnel: Option<Arc<TunnelSession>>) {
+        self.secondary.send_replace(tunnel);
     }
 
     pub fn primary(&self) -> &Arc<TunnelSession> {
         &self.primary
     }
 
-    pub fn secondary(&self) -> Option<&Arc<TunnelSession>> {
-        self.secondary.as_ref()
+    pub fn secondary(&self) -> Option<Arc<TunnelSession>> {
+        self.secondary.borrow().clone()
     }
 
     pub fn is_primary(&self, tunnel: &Arc<TunnelSession>) -> bool {
@@ -66,7 +86,8 @@ impl Tunnels {
     /// 否则用 `TUN_MTU`（1120），让 QUIC/Hysteria2 的 UDP 数据报安全地低于 `DEFAULT_INITIAL_MTU`。
     pub fn preferred_tun_mtu(&self) -> u16 {
         let primary_tcp = self.primary.is_tcp_transport();
-        let secondary_tcp = self.secondary.as_ref().is_none_or(|s| s.is_tcp_transport());
+        // 暂时降级直连的 QUIC 副节点恢复后也必须适配既有网卡。
+        let secondary_tcp = !self.secondary_quic;
         if primary_tcp && secondary_tcp {
             protocol::TUN_MTU_TCP
         } else {
@@ -76,20 +97,20 @@ impl Tunnels {
 
     /// 应该承载 `route` 的隧道。`Direct` 得到 `None`；国内车道不在也得到 `None`，
     /// 这样调用方绝不会把国内流量送进境外节点。
-    pub fn for_route(&self, route: Route) -> Option<&Arc<TunnelSession>> {
+    pub fn for_route(&self, route: Route) -> Option<Arc<TunnelSession>> {
         match route {
-            Route::Primary => Some(&self.primary),
-            Route::Secondary => self.secondary.as_ref(),
+            Route::Primary => Some(self.primary.clone()),
+            Route::Secondary => self.secondary(),
             Route::Direct => None,
         }
     }
 
     /// 和 [`Self::for_route`] 一样，但副（国内）UDP 车道已经死了就立刻返回 `None`，
     /// 这样调用方可以把国内 UDP 降级成直连，不必等异步看门狗去改 `DomesticEgressCell`。
-    pub fn for_route_live_udp(&self, route: Route) -> Option<&Arc<TunnelSession>> {
+    pub fn for_route_live_udp(&self, route: Route) -> Option<Arc<TunnelSession>> {
         match route {
-            Route::Primary => Some(&self.primary),
-            Route::Secondary => self.secondary.as_ref().filter(|s| !s.is_udp_closed()),
+            Route::Primary => Some(self.primary.clone()),
+            Route::Secondary => self.secondary().filter(|s| !s.is_udp_closed()),
             Route::Direct => None,
         }
     }
@@ -227,20 +248,34 @@ impl TunnelSession {
 
     /// 在专用的低延迟 UDP QUIC 车道上发送一个被代理的 UDP 数据报（`GACL` 上对小于 200 字节开启自适应双发，
     /// `Hysteria2` 上自动分片数据报），或经 `AnyTLS` 的 sing-box UoT v2 发送。
-    /// 底层隧道已关闭时返回 `false`。
-    pub fn send_udp(
+    /// 按完整数据报统计，部分分片进入队列不算成功。
+    pub(crate) fn send_udp(
         &self,
         flow_id: u16,
         seq: u16,
-        is_game_pkt: bool,
         dst: TargetAddr,
         payload: Bytes,
+        stats: &Arc<ClientStats>,
     ) -> bool {
+        let len = payload.len();
+        let result = self.enqueue_udp(flow_id, seq, dst, payload, stats);
+        stats.record_udp_send(result, len)
+    }
+
+    fn enqueue_udp(
+        &self,
+        flow_id: u16,
+        seq: u16,
+        dst: TargetAddr,
+        payload: Bytes,
+        stats: &Arc<ClientStats>,
+    ) -> DatagramSendOutcome {
         match &self.transport {
             TunnelTransport::Quic {
                 udp_conn, pacer, ..
             } => {
-                let use_game_dup = self.game_dup && is_game_pkt;
+                let len = payload.len();
+                let use_game_dup = self.game_dup && small_datagram(len);
                 match self.protocol {
                     NodeProtocol::Gacl => {
                         let flags = if use_game_dup { FLAG_GAME_MODE } else { 0 };
@@ -251,11 +286,20 @@ impl TunnelSession {
                             addr: dst,
                             payload,
                         };
-                        if let Ok(encoded) = frame.encode() {
-                            return pacer.send(udp_conn, encoded, use_game_dup)
-                                != DatagramSendOutcome::Closed;
+                        let Ok(encoded) = frame.encode() else {
+                            return DatagramSendOutcome::Dropped;
+                        };
+                        if len >= protocol::pacer::BULK_THRESHOLD
+                            && udp_conn.close_reason().is_none()
+                            && !admit_datagram(
+                                len,
+                                encoded.len(),
+                                udp_conn.datagram_send_buffer_space(),
+                            )
+                        {
+                            return DatagramSendOutcome::QueueFull;
                         }
-                        true
+                        pacer.send(udp_conn, encoded, use_game_dup)
                     }
                     NodeProtocol::Hysteria2 => {
                         let max_dgram = udp_conn.max_datagram_size().unwrap_or(1150);
@@ -267,18 +311,32 @@ impl TunnelSession {
                             &payload,
                             max_dgram,
                         );
+                        if pkts.is_empty() {
+                            return DatagramSendOutcome::Oversized;
+                        }
+                        if len >= protocol::pacer::BULK_THRESHOLD
+                            && udp_conn.close_reason().is_none()
+                            && !admit_datagram(
+                                len,
+                                pkts.iter().map(Bytes::len).sum(),
+                                udp_conn.datagram_send_buffer_space(),
+                            )
+                        {
+                            return DatagramSendOutcome::QueueFull;
+                        }
                         for pkt in pkts {
-                            if !send_datagram_checked(udp_conn, pkt) {
-                                return false;
+                            let result = send_datagram_outcome(udp_conn, pkt);
+                            if result != DatagramSendOutcome::Accepted {
+                                return result;
                             }
                         }
-                        true
+                        DatagramSendOutcome::Accepted
                     }
-                    NodeProtocol::AnyTls => false,
+                    NodeProtocol::AnyTls => DatagramSendOutcome::Closed,
                 }
             }
             TunnelTransport::AnyTls { client } => {
-                client.send_udp(flow_id, dst, payload, &self.udp_dispatch)
+                client.send_udp(flow_id, dst, payload, &self.udp_dispatch, stats)
             }
         }
     }

@@ -453,7 +453,7 @@ impl GameAccelApp {
                     if ed.protocol == NodeProtocol::Gacl {
                         icons::pill_toggle(ui, &mut ed.game_dup, p);
                         ui.label(
-                            RichText::new("游戏小包双发")
+                            RichText::new("UDP 小包自适应双发")
                                 .size(FONT_BODY)
                                 .color(p.text_primary),
                         );

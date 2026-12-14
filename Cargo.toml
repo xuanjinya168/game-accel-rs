@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/gui"]
 
 [workspace.package]
-version = "0.4.32"
+version = "0.4.33"
 edition = "2024"
 
 [workspace.dependencies]

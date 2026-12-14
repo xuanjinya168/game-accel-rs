@@ -29,6 +29,97 @@ const SEQ_PAGE_LEN: usize = 1 << SEQ_PAGE_SHIFT; // 1024（每页惰性分配 2 
 const SEQ_PAGE_COUNT: usize = 65_536 / SEQ_PAGE_LEN; // 64（全部 65536 个流 ID 最多 128 KiB）
 /// 按流的 UDP 套接字缓冲（每个方向 512 KB；主 QUIC 监听器用 8 MB）。
 const NAT_SOCKET_BUFFER: usize = 512 * 1024;
+
+// 仅为突发下行临时扩大内核接收缓冲。全进程最多 8 个，避免按 NAT 容量预留。
+// 这是请求值，实际大小由系统限制。只扩接收端，QUIC 队列和发送缓冲不变。
+const BURST_RECV_BUFFER: usize = 4 * 1024 * 1024;
+static BURST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+const BURST_WINDOW: Duration = Duration::from_millis(4);
+const BURST_HOLD: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct BurstWindow {
+    start: Option<tokio::time::Instant>,
+    packets: u32,
+}
+
+impl BurstWindow {
+    fn observe(&mut self, now: tokio::time::Instant) -> bool {
+        if self
+            .start
+            .is_none_or(|start| now.duration_since(start) > BURST_WINDOW)
+        {
+            self.start = Some(now);
+            self.packets = 0;
+        }
+        self.packets += 1;
+        if self.packets < 16 {
+            return false;
+        }
+        self.start = None;
+        true
+    }
+}
+
+#[derive(Default)]
+struct BurstBuffer {
+    window: BurstWindow,
+    permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    // 扩容中为到期时间，未扩容时为下一次允许申请的时间。
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl BurstBuffer {
+    fn observe_bulk(&mut self, socket: &UdpSocket) {
+        let now = tokio::time::Instant::now();
+        if !self.window.observe(now) {
+            return;
+        }
+        if self.permit.is_some() {
+            self.deadline = Some(now + BURST_HOLD);
+            return;
+        }
+        if self.deadline.is_some_and(|until| now < until) {
+            return;
+        }
+        self.deadline = Some(now + BURST_HOLD);
+        let Ok(permit) = BURST_SLOTS.try_acquire() else {
+            return;
+        };
+        match socket2::SockRef::from(socket).set_recv_buffer_size(BURST_RECV_BUFFER) {
+            Ok(()) => self.permit = Some(permit),
+            Err(e) => debug!("UDP burst buffer unavailable: {e}"),
+        }
+    }
+
+    fn cool_down(&mut self, socket: &UdpSocket) {
+        self.deadline = Some(tokio::time::Instant::now() + BURST_HOLD);
+        if self.permit.is_some() {
+            match socket2::SockRef::from(socket).set_recv_buffer_size(NAT_SOCKET_BUFFER) {
+                Ok(()) => self.permit = None,
+                Err(e) => debug!("UDP burst buffer reset failed: {e}"),
+            }
+        }
+    }
+
+    async fn receive(
+        &mut self,
+        socket: &UdpSocket,
+        buf: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr)> {
+        while self.permit.is_some() {
+            let deadline = self.deadline.expect("active burst has a deadline");
+            if tokio::time::Instant::now() < deadline
+                && let Ok(result) = tokio::time::timeout_at(deadline, socket.recv_from(buf)).await
+            {
+                return result;
+            }
+            self.cool_down(socket);
+        }
+        socket.recv_from(buf).await
+    }
+}
+
 /// 按流的接收缓冲。GACL 把每个应答放在一个 QUIC 数据报里（不分片 UDP），
 /// 所以大于 `max_datagram_size`（大约 1.2 到 1.45 KB）的本来就会被 `send_datagram_checked` 丢掉。
 /// 2 KB 让 1024 条流大约占 2 MB，而不是 64 KB 缓冲时的大约 64 MB。
@@ -148,7 +239,7 @@ impl FlowSeqTable {
 struct FlowMeta {
     last_active: AtomicU64,
     idle_timeout_secs: AtomicU64,
-    game_mode: AtomicBool,
+    dup_enabled: AtomicBool,
     dedup: Mutex<DedupWindow>,
 }
 
@@ -319,7 +410,7 @@ impl FullConeNat {
             .idle_timeout_secs
             .fetch_max(idle_timeout_for_port(target_port), Ordering::Relaxed);
 
-        let is_game = (frame.flags & FLAG_GAME_MODE) != 0;
+        let allow_dup = (frame.flags & FLAG_GAME_MODE) != 0;
 
         let is_new = {
             let mut dedup = entry.meta.dedup.lock().unwrap_or_else(|e| e.into_inner());
@@ -329,7 +420,10 @@ impl FullConeNat {
             return Ok(());
         }
 
-        entry.meta.game_mode.store(is_game, Ordering::Relaxed);
+        // 旧版线上标志仍有效。大包不再撤销同一流已声明的小包冗余能力。
+        if allow_dup {
+            entry.meta.dup_enabled.store(true, Ordering::Relaxed);
+        }
         let dst = match &frame.addr {
             TargetAddr::Ip(addr) => *addr,
             TargetAddr::Domain(host, port) => {
@@ -421,6 +515,7 @@ impl FullConeNat {
                 let last = meta.last_active.load(Ordering::Relaxed);
                 if now.saturating_sub(last) >= meta.idle_timeout_secs.load(Ordering::Relaxed) {
                     *meta.dedup.lock().unwrap_or_else(|e| e.into_inner()) = DedupWindow::new();
+                    meta.dup_enabled.store(false, Ordering::Relaxed);
                     meta.idle_timeout_secs.store(idle, Ordering::Relaxed);
                 } else {
                     meta.idle_timeout_secs.fetch_max(idle, Ordering::Relaxed);
@@ -431,7 +526,7 @@ impl FullConeNat {
                 Arc::new(FlowMeta {
                     last_active: AtomicU64::new(now),
                     idle_timeout_secs: AtomicU64::new(idle),
-                    game_mode: AtomicBool::new(false),
+                    dup_enabled: AtomicBool::new(false),
                     dedup: Mutex::new(DedupWindow::new()),
                 })
             });
@@ -491,6 +586,7 @@ impl FullConeNat {
         let handle = tokio::spawn(async move {
             let _alive_guard = NatAliveGuard(alive);
             let mut buf = vec![0u8; NAT_RECV_BUF];
+            let mut burst = BurstBuffer::default();
             let mut err_tracker = protocol::udp::RecvErrorTracker::new();
             loop {
                 #[cfg(test)]
@@ -505,7 +601,7 @@ impl FullConeNat {
                     }
                 }
 
-                match socket.recv_from(&mut buf).await {
+                match burst.receive(&socket, &mut buf).await {
                     Ok((n, _)) if n >= buf.len() => {
                         err_tracker.on_ok();
                         // 可能被截断（Linux）：绝不转发一个损坏的数据报。
@@ -520,16 +616,21 @@ impl FullConeNat {
                             SocketAddr::new(src_addr.ip().to_canonical(), src_addr.port());
                         meta.last_active.store(now_secs(), Ordering::Relaxed);
                         counters_rx.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        let is_game = meta.game_mode.load(Ordering::Relaxed);
+                        let duplicate = meta.dup_enabled.load(Ordering::Relaxed)
+                            && protocol::pacer::small_datagram(n);
+                        let bulk = n >= protocol::pacer::BULK_THRESHOLD;
+                        if bulk {
+                            burst.observe_bulk(&socket);
+                        }
                         #[cfg(test)]
-                        if !is_game {
+                        if bulk {
                             counters_rx
                                 .bulk_udp_received
                                 .fetch_add(1, Ordering::Relaxed);
                         }
                         let seq = tx_seqs_rx.next_seq(flow_id);
 
-                        let flags = if is_game { FLAG_GAME_MODE } else { 0 };
+                        let flags = if duplicate { FLAG_GAME_MODE } else { 0 };
                         if let Ok(encoded) = UdpFrame::encode_parts(
                             flow_id,
                             seq,
@@ -537,24 +638,19 @@ impl FullConeNat {
                             &TargetAddr::Ip(src_addr),
                             &buf[..n],
                         ) {
-                            let outcome = if !is_game && n >= 512 && src_addr.port() != 53 {
+                            let outcome = if bulk {
                                 protocol::pacer::send_bulk_datagram(&conn, encoded).await
                             } else {
-                                pacer.send(
-                                    &conn,
-                                    encoded,
-                                    is_game
-                                        && protocol::pacer::game_packet_eligible(
-                                            src_addr.port(),
-                                            n,
-                                        ),
-                                )
+                                pacer.send(&conn, encoded, duplicate)
                             };
                             #[cfg(test)]
-                            if !is_game && outcome == DatagramSendOutcome::Accepted {
+                            if bulk && outcome == DatagramSendOutcome::Accepted {
                                 counters_rx
                                     .bulk_quic_accepted
                                     .fetch_add(1, Ordering::Relaxed);
+                            }
+                            if outcome == DatagramSendOutcome::QueueFull {
+                                burst.cool_down(&socket);
                             }
                             if outcome == DatagramSendOutcome::Closed {
                                 break;
@@ -594,6 +690,37 @@ impl FullConeNat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn burst_buffer_has_a_cooldown_and_releases_its_permit() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut burst = super::BurstBuffer::default();
+        for _ in 0..16 {
+            burst.observe_bulk(&socket);
+        }
+        assert!(burst.permit.is_some());
+        burst.cool_down(&socket);
+        assert!(burst.permit.is_none());
+        for _ in 0..16 {
+            burst.observe_bulk(&socket);
+        }
+        assert!(burst.permit.is_none());
+    }
+
+    #[test]
+    fn burst_window_needs_sustained_fast_arrivals() {
+        let mut window = super::BurstWindow::default();
+        let now = tokio::time::Instant::now();
+        for n in 0..64 {
+            assert!(!window.observe(now + super::BURST_WINDOW * n));
+        }
+        let now = now + super::BURST_WINDOW * 65;
+        for _ in 0..15 {
+            assert!(!window.observe(now));
+        }
+        assert!(window.observe(now + super::BURST_WINDOW));
+        assert!(!window.observe(now + super::BURST_WINDOW));
+    }
 
     #[tokio::test]
     async fn domain_tasks_are_bounded_and_cancelled_on_disconnect() {
